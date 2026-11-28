@@ -631,7 +631,7 @@ jobs:
           LIBFABRIC_COMMIT: ${{ needs.versions.outputs.libfabric_commit }}
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q libibverbs-dev libnuma-dev
+          sudo apt-get install -y -q libibverbs-dev libnuma-dev libhwloc-dev
           git clone --quiet --depth 1 --branch "$LIBFABRIC_TAG" https://github.com/ofiwg/libfabric.git "$RUNNER_TEMP/libfabric-src"
           test "$(git -C "$RUNNER_TEMP/libfabric-src" rev-parse HEAD)" = "$LIBFABRIC_COMMIT"
           ./ci/efa_fabtests.sh "$RUNNER_TEMP/libfabric-src" "$RUNNER_TEMP/efa-fabtests"
