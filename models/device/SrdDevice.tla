@@ -7,8 +7,9 @@
 (*                                                                         *)
 (* What the device is allowed to do is the next-state relation: it places  *)
 (* any packet on the wire next (SRD keeps no order), places each packet    *)
-(* once, gives the sender a transmit completion only after the target took *)
-(* the whole operation in, and raises a write's remote completion only     *)
+(* once, acknowledges an operation to the sender only after the target    *)
+(* took the whole of it in, gives the sender a transmit completion only    *)
+(* after that acknowledgement, and raises a write's remote completion only *)
 (* after all of its data is placed.                                        *)
 (*                                                                         *)
 (* Each operator named after a record (EFA_RMA_002 for EFA-RMA-002) checks *)
@@ -36,10 +37,11 @@ VARIABLES
     wire,       \* packets <<o, k>> posted and not yet placed
     order,      \* packets in the order the target placed them
     matched,    \* sends, in the order the target matched them to receives
+    acked,      \* operations the target acknowledged to the sender
     txdone,     \* operations with a transmit completion at the sender
     rxdone      \* writes with immediate data whose completion the target raised
 
-vars == <<posted, before, wire, order, matched, txdone, rxdone>>
+vars == <<posted, before, wire, order, matched, acked, txdone, rxdone>>
 
 Pkts(o) == {<<o, k>> : k \in 1..Packets[o]}
 Range(s) == {s[i] : i \in DOMAIN s}
@@ -54,6 +56,7 @@ Init ==
     /\ wire = {}
     /\ order = <<>>
     /\ matched = <<>>
+    /\ acked = {}
     /\ txdone = {}
     /\ rxdone = {}
 
@@ -64,14 +67,14 @@ Post ==
         /\ posted' = o
         /\ before' = [before EXCEPT ![o] = txdone]
         /\ wire' = wire \cup Pkts(o)
-    /\ UNCHANGED <<order, matched, txdone, rxdone>>
+    /\ UNCHANGED <<order, matched, acked, txdone, rxdone>>
 
 \* The device places any packet on the wire: SRD keeps no order between packets or operations.
 Place(p) ==
     /\ p \in wire
     /\ wire' = wire \ {p}
     /\ order' = Append(order, p)
-    /\ UNCHANGED <<posted, before, matched, txdone, rxdone>>
+    /\ UNCHANGED <<posted, before, matched, acked, txdone, rxdone>>
 
 \* The target matches a send whose data has all arrived to the next posted receive.
 Match(o) ==
@@ -80,16 +83,23 @@ Match(o) ==
     /\ AllPlaced(o)
     /\ o \notin Range(matched)
     /\ matched' = Append(matched, o)
-    /\ UNCHANGED <<posted, before, wire, order, txdone, rxdone>>
+    /\ UNCHANGED <<posted, before, wire, order, acked, txdone, rxdone>>
 
-\* The sender's transmit completion comes after the target took the whole operation in.
-TxComplete(o) ==
+\* The target acknowledges an operation once it took the whole of it in.
+Ack(o) ==
     /\ o \in 1..posted
-    /\ o \notin txdone
+    /\ o \notin acked
     /\ AllPlaced(o)
     /\ Kind[o] = "send" => o \in Range(matched)
+    /\ acked' = acked \cup {o}
+    /\ UNCHANGED <<posted, before, wire, order, matched, txdone, rxdone>>
+
+\* The sender's transmit completion comes after the target's acknowledgement.
+TxComplete(o) ==
+    /\ o \in acked
+    /\ o \notin txdone
     /\ txdone' = txdone \cup {o}
-    /\ UNCHANGED <<posted, before, wire, order, matched, rxdone>>
+    /\ UNCHANGED <<posted, before, wire, order, matched, acked, rxdone>>
 
 \* A write with immediate data raises its completion at the target once all of its data is placed.
 RxComplete(o) ==
@@ -98,12 +108,12 @@ RxComplete(o) ==
     /\ AllPlaced(o)
     /\ o \notin rxdone
     /\ rxdone' = rxdone \cup {o}
-    /\ UNCHANGED <<posted, before, wire, order, matched, txdone>>
+    /\ UNCHANGED <<posted, before, wire, order, matched, acked, txdone>>
 
 Next ==
     \/ Post
     \/ \E p \in wire : Place(p)
-    \/ \E o \in Ops : Match(o) \/ TxComplete(o) \/ RxComplete(o)
+    \/ \E o \in Ops : Match(o) \/ Ack(o) \/ TxComplete(o) \/ RxComplete(o)
 
 Spec == Init /\ [][Next]_vars
 
@@ -113,7 +123,7 @@ Spec == Init /\ [][Next]_vars
 TypeOK ==
     /\ posted \in 0..N
     /\ wire \subseteq UNION {Pkts(o) : o \in Ops}
-    /\ txdone \subseteq Ops /\ rxdone \subseteq Ops
+    /\ acked \subseteq Ops /\ txdone \subseteq acked /\ rxdone \subseteq Ops
 
 \* Each packet is placed at most once, and never while it is still on the wire.
 PlacedOnce ==
