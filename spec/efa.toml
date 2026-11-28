@@ -18,7 +18,7 @@ sources = [
   { source = "fi_endpoint", quote = "message send operations, including tagged sends, are transmitted in the order submitted relative to other message send." },
   { source = "efa_prov_info", quote = "EFA RDM endpoint supports ordered two-sided/atomic by putting messages by software reorder buffer" },
 ]
-checked_by = ["test:fi_transfer_sendrecv", "test:fi_transfer_tagged", "test:fi_provider"]
+checked_by = ["test:fi_transfer_sendrecv", "test:fi_transfer_tagged", "test:fi_provider", "model:models/provider/ReorderBuffer.tla#EFA_MSG_001"]
 srdsim = { status = "conforms", note = "A send's pieces are released only after every earlier send to the same peer (srdsim_eligible), on one ordered stream per peer." }
 
 [[guarantee]]

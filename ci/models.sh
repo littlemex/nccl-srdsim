@@ -34,22 +34,25 @@ for cfg in "$ROOT"/models/*/*.cfg; do
     fi
     rm -f "$log"
 done
-# mutate DIR CFG INVARIANT SED: the model in DIR changed by SED must violate INVARIANT under CFG.
+# mutate DIR CFG PROPERTY SED WHAT: the model in DIR changed by SED must violate PROPERTY (an invariant, or a
+# temporal property) under CFG.
 mutate() {
-    local dir=$1 cfg=$2 inv=$3 expr=$4 tmp log
+    local dir=$1 cfg=$2 prop=$3 expr=$4 tmp log mc
     tmp=$(mktemp -d)
     cp "$ROOT/models/$dir"/*.tla "$ROOT/models/$dir/$cfg" "$tmp/"
     sed -i "$expr" "$tmp"/*.tla
-    if cmp -s "$tmp/SrdDevice.tla" "$ROOT/models/$dir/SrdDevice.tla"; then
-        echo "FAIL mutation '$expr' changed nothing"; fail=1; return
+    if [ "$(cat "$tmp"/*.tla | sha256sum)" = "$(cat "$ROOT/models/$dir"/*.tla | sha256sum)" ]; then
+        echo "FAIL mutation '$expr' changed nothing"; fail=1; rm -rf "$tmp"; return
     fi
+    mc=$(basename "$(ls "$tmp"/MC_*.tla)" .tla)
     log="$tmp/log"
     (cd "$tmp" && java -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -workers auto -deadlock -metadir "$tmp/meta" \
-        -config "$cfg" MC_SrdDevice) > "$log" 2>&1 || true
-    if grep -q "Invariant $inv is violated" "$log"; then
-        echo "PASS mutation caught: $inv violated when $5"
+        -config "$cfg" "$mc") > "$log" 2>&1 || true
+    if grep -qE "Invariant $prop is violated|Temporal properties were violated" "$log" \
+        && { grep -q "Invariant $prop is violated" "$log" || ! grep -q "Invariant .* is violated" "$log"; }; then
+        echo "PASS mutation caught: $prop violated when $5"
     else
-        echo "FAIL mutation not caught: $inv still holds when $5"; tail -20 "$log"; fail=1
+        echo "FAIL mutation not caught: $prop still holds when $5"; tail -20 "$log"; fail=1
     fi
     rm -rf "$tmp"
 }
@@ -57,4 +60,10 @@ mutate device forbids.cfg EFA_CQD_001 '/^RxComplete(o) ==/,/^$/{/AllPlaced(o)/d}
     "a write's remote completion may come before its data has landed"
 mutate device forbids.cfg EFA_RMA_002 '/^Ack(o) ==/,/^$/{/AllPlaced(o)/d}' \
     "the target may acknowledge an operation before it took the whole of it in"
+mutate provider small.cfg EFA_MSG_001 's/^        IF id = exp THEN$/        IF TRUE THEN/' \
+    "the receiver hands a message up as soon as it arrives"
+mutate provider small.cfg AllDelivered 's/^    IF e % W = 0 THEN/    IF FALSE THEN/' \
+    "the overflow list is never moved back into the window"
+mutate provider wrap.cfg NeverAlready 's/^Signed(d) == .*/Signed(d) == d % M/' \
+    "msg_ids are compared as unsigned numbers, so the ones after the wrap read as processed"
 exit "$fail"
