@@ -1,0 +1,108 @@
+# SPDX-License-Identifier: Apache-2.0
+# How the GPUs and EFA devices of a g7.48xlarge sit in PCIe and NUMA, as read on two hosts on 2026-11-27:
+# /sys/bus/pci/devices/*/numa_node, nvidia-smi topo -m and lspci -tv, identical on both. Every device is
+# alone under a PCI root of its own, so no bridge is shared between a GPU and an EFA device; only the NUMA
+# node groups them.
+#
+# tools/hwloc_xml.py turns this into the hwloc XML topology that HWLOC_XMLFILE loads, and
+# SRDSIM_DEVICE_PCI gives the device stand-in the same EFA addresses, so libraries that choose a NIC for a
+# GPU from the topology can be run against this machine's layout on a host that has neither.
+
+instance_type = "g7.48xlarge"
+numa_nodes = 2
+
+# path: the PCI root bus, then the bridges from it down to the device, as lspci -tv shows them.
+[[device]]
+kind = "gpu"
+bus = "0000:57:00.0"
+numa = 0
+vendor = 0x10de
+device = 0x2c3a
+path = ["0000:56", "0000:56:00.0"]
+
+[[device]]
+kind = "gpu"
+bus = "0000:59:00.0"
+numa = 0
+vendor = 0x10de
+device = 0x2c3a
+path = ["0000:58", "0000:58:00.0"]
+
+[[device]]
+kind = "gpu"
+bus = "0000:5b:00.0"
+numa = 0
+vendor = 0x10de
+device = 0x2c3a
+path = ["0000:5a", "0000:5a:00.0"]
+
+[[device]]
+kind = "gpu"
+bus = "0000:5d:00.0"
+numa = 0
+vendor = 0x10de
+device = 0x2c3a
+path = ["0000:5c", "0000:5c:00.0"]
+
+[[device]]
+kind = "efa"
+name = "rdmap83s0"
+bus = "0000:53:00.0"
+numa = 0
+vendor = 0x1d0f
+device = 0xefa3
+path = ["0000:44", "0000:44:00.0", "0000:45:00.0", "0000:46:01.4"]
+
+[[device]]
+kind = "gpu"
+bus = "0000:b4:00.0"
+numa = 1
+vendor = 0x10de
+device = 0x2c3a
+path = ["0000:b3", "0000:b3:00.0"]
+
+[[device]]
+kind = "gpu"
+bus = "0000:b6:00.0"
+numa = 1
+vendor = 0x10de
+device = 0x2c3a
+path = ["0000:b5", "0000:b5:00.0"]
+
+[[device]]
+kind = "gpu"
+bus = "0000:b8:00.0"
+numa = 1
+vendor = 0x10de
+device = 0x2c3a
+path = ["0000:b7", "0000:b7:00.0"]
+
+[[device]]
+kind = "gpu"
+bus = "0000:ba:00.0"
+numa = 1
+vendor = 0x10de
+device = 0x2c3a
+path = ["0000:b9", "0000:b9:00.0"]
+
+[[device]]
+kind = "efa"
+name = "rdmap176s0"
+bus = "0000:b0:00.0"
+numa = 1
+vendor = 0x1d0f
+device = 0xefa3
+path = ["0000:a1", "0000:a1:00.0", "0000:a2:00.0", "0000:a3:01.4"]
+
+# What NIXL's libfabric topology gives each GPU on this layout (ci/nixl_topology.sh), the same at every
+# commit in versions.env: the one EFA device on the GPU's NUMA node. On the hardware, NIXL 1.1.0's log
+# said the same, and the other device carried no traffic.
+[expect.nixl]
+"0000:57:00.0" = ["rdmap83s0-rdm"]
+"0000:59:00.0" = ["rdmap83s0-rdm"]
+"0000:5b:00.0" = ["rdmap83s0-rdm"]
+"0000:5d:00.0" = ["rdmap83s0-rdm"]
+"0000:b4:00.0" = ["rdmap176s0-rdm"]
+"0000:b6:00.0" = ["rdmap176s0-rdm"]
+"0000:b8:00.0" = ["rdmap176s0-rdm"]
+"0000:ba:00.0" = ["rdmap176s0-rdm"]

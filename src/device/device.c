@@ -123,6 +123,65 @@ static int mkdirs(const char *path)
 /* Short enough that every path below it fits in ibv_device.ibdev_path. */
 static char sysfs_root[160];
 
+/*
+ * Each device's name and PCI address. SRDSIM_DEVICE_PCI lists the addresses, comma separated, and then
+ * also says how many devices there are; SRDSIM_DEVICE_NAMES lists the names. Without them the devices are
+ * srdsim0, srdsim1, ... at 0000:00:10.0, 0000:00:11.0, ... A machine's own layout (a profile in
+ * profiles/, through tools/hwloc_xml.py --device-pci) lets a library that picks a NIC by PCI address see that machine's.
+ */
+struct sd_ident {
+	char name[IBV_SYSFS_NAME_MAX];
+	char pci[16];
+};
+
+static struct sd_ident ids[32];
+
+/* The n-th comma-separated field of list into out, or 0 when list has fewer. */
+static int field(const char *list, int n, char *out, size_t len)
+{
+	const char *f = list, *end;
+
+	while (n-- > 0) {
+		f = strchr(f, ',');
+		if (!f)
+			return 0;
+		f++;
+	}
+	end = strchr(f, ',');
+	if (!end)
+		end = f + strlen(f);
+	if (end == f || (size_t)(end - f) >= len)
+		return 0;
+	memcpy(out, f, (size_t)(end - f));
+	out[end - f] = '\0';
+	return 1;
+}
+
+static int device_count(void);
+
+static int identify(void)
+{
+	const char *pci = getenv("SRDSIM_DEVICE_PCI"), *names = getenv("SRDSIM_DEVICE_NAMES");
+	int n = 0, i;
+
+	if (pci && *pci)
+		while (n < 32 && field(pci, n, ids[n].pci, sizeof(ids[n].pci)))
+			n++;
+	else
+		n = device_count();
+	for (i = 0; i < n; i++) {
+		unsigned d, b, s2, f;
+
+		if (!(pci && *pci))
+			snprintf(ids[i].pci, sizeof(ids[i].pci), "0000:00:%02x.0", 0x10 + i);
+		else if (sscanf(ids[i].pci, "%x:%x:%x.%x", &d, &b, &s2, &f) != 4)
+			return -1;
+		if (!(names && *names && field(names, i, ids[i].name, sizeof(ids[i].name))))
+			snprintf(ids[i].name, sizeof(ids[i].name), "srdsim%d", i);
+	}
+	return n;
+}
+
 static const char *sysfs_tree(int ndev)
 {
 	char p[1024], t[1024];
@@ -145,7 +204,7 @@ static const char *sysfs_tree(int ndev)
 	for (i = 0; i < ndev; i++) {
 		char dev[512];
 
-		snprintf(dev, sizeof(dev), "%s/devices/pci0000:00/0000:00:%02x.0", sysfs_root, 0x10 + i);
+		snprintf(dev, sizeof(dev), "%s/devices/pci%.7s/%.15s", sysfs_root, ids[i].pci, ids[i].pci);
 		if (mkdirs(dev))
 			return NULL;
 		snprintf(p, sizeof(p), "%s/vendor", dev);
@@ -158,10 +217,10 @@ static const char *sysfs_tree(int ndev)
 		snprintf(t, sizeof(t), "%s/bus/pci/drivers/efa", sysfs_root);
 		if (link_to(t, p))
 			return NULL;
-		snprintf(p, sizeof(p), "%s/class/infiniband/srdsim%d", sysfs_root, i);
+		snprintf(p, sizeof(p), "%s/class/infiniband/%.63s", sysfs_root, ids[i].name);
 		if (mkdirs(p))
 			return NULL;
-		snprintf(p, sizeof(p), "%s/class/infiniband/srdsim%d/device", sysfs_root, i);
+		snprintf(p, sizeof(p), "%s/class/infiniband/%.63s/device", sysfs_root, ids[i].name);
 		if (link_to(dev, p))
 			return NULL;
 	}
@@ -195,8 +254,15 @@ static pthread_mutex_t devices_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static int make_devices(void)
 {
-	int n = device_count(), i;
-	const char *root = sysfs_tree(n);
+	int n = identify(), i;
+	const char *root;
+
+	if (n < 0) {
+		dlog("SRDSIM_DEVICE_PCI holds an address that is not DOMAIN:BUS:DEV.FN");
+		errno = EINVAL;
+		return -1;
+	}
+	root = sysfs_tree(n);
 
 	if (!root) {
 		dlog("cannot write the sysfs tree under %s", sysfs_root);
@@ -213,10 +279,10 @@ static int make_devices(void)
 		d->index = i;
 		d->dev.node_type = IBV_NODE_UNSPECIFIED;
 		d->dev.transport_type = IBV_TRANSPORT_UNSPECIFIED;
-		snprintf(d->dev.name, sizeof(d->dev.name), "srdsim%d", i);
+		snprintf(d->dev.name, sizeof(d->dev.name), "%.63s", ids[i].name);
 		snprintf(d->dev.dev_name, sizeof(d->dev.dev_name), "uverbs%d", i);
 		snprintf(d->dev.dev_path, sizeof(d->dev.dev_path), "/nonexistent/srdsim/uverbs%d", i);
-		snprintf(d->dev.ibdev_path, sizeof(d->dev.ibdev_path), "%s/class/infiniband/srdsim%d", root, i);
+		snprintf(d->dev.ibdev_path, sizeof(d->dev.ibdev_path), "%.160s/class/infiniband/%.63s", root, ids[i].name);
 		devices[i] = d;
 	}
 	ndevices = n;

@@ -191,4 +191,6 @@ for s in sendrecv tagged inject truncate read badkey writedata reorder; do
     fi_test test_fi_transfer "$s"
 done
 fi_test test_fi_multipeer
+# NIXL's choice of EFA devices for each GPU, on recorded machine layouts.
+"$ROOT/ci/nixl_topology.sh" "$WORK/libfabric" "$WORK/nixl" || fail=1
 exit "$fail"
