@@ -66,6 +66,31 @@ def ctest_names():
     return names
 
 
+def model_ref_errors(ref: str, kind: str) -> list:
+    """What is wrong with model:PATH#OPERATOR for a record of this kind, or nothing.
+
+    The operator must be defined in the module at PATH, and a configuration next to it must check it as an
+    invariant with the outcome the kind calls for: a "forbids" record's operator must hold ("\\* expect:
+    holds"), and a "permits" record's operator must be a Witness_ that is violated ("\\* expect: violated").
+    """
+    path, _, op = ref.partition("#")
+    module = ROOT / path
+    if not op or not module.is_file():
+        return [f"{ref}: model:PATH#OPERATOR, with PATH a module in this repository"]
+    if not re.search(rf"^{re.escape(op)}\s*==", module.read_text(), re.M):
+        return [f"{ref}: {path} does not define {op}"]
+    if kind == "permits" and not op.startswith("Witness_"):
+        return [f"{ref}: a permits record is checked by a Witness_ operator that the model must violate"]
+    want = "violated" if kind == "permits" else "holds"
+    for cfg in module.parent.glob("*.cfg"):
+        text = cfg.read_text()
+        first = text.splitlines()[0] if text else ""
+        invariants = re.findall(r"^INVARIANTS?\s+(.*)$", text, re.M)
+        if first.strip() == f"\\* expect: {want}" and any(op in line.split() for line in invariants):
+            return []
+    return [f"{ref}: no configuration in {path.rsplit('/', 1)[0]} checks {op} expecting it {want}"]
+
+
 def normalise(text: str) -> str:
     """Compare quotes and sources without Markdown emphasis, line breaks or repeated spaces."""
     return re.sub(r"\s+", " ", text.replace("*", "").replace("`", "").replace("\\\n", " ")).strip()
@@ -113,7 +138,9 @@ def check(offline: bool) -> int:
             if kind == "test":
                 if name not in tests:
                     errors.append(f"{where}: checked_by names {ref}, which CMakeLists.txt does not register")
-            elif kind in ("model", "fact"):
+            elif kind == "model":
+                errors.extend(f"{where}: {e}" for e in model_ref_errors(name, r.get("kind")))
+            elif kind == "fact":
                 notes.append(f"{where}: {ref} is not resolved yet")
             else:
                 errors.append(f"{where}: checked_by entries are test:, model: or fact:, not {ref}")
