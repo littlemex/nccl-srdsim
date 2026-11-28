@@ -12,16 +12,7 @@
 # versions.env pins. Needs java 11 or later.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-# shellcheck disable=SC1091
-. "$ROOT/versions.env"
-CACHE=${1:-$HOME/.cache/srdsim}
-JAR=$CACHE/tla2tools-$TLA2TOOLS_VERSION.jar
-mkdir -p "$CACHE"
-if ! echo "$TLA2TOOLS_SHA256  $JAR" | sha256sum -c --status 2>/dev/null; then
-    curl -sfL -o "$JAR.part" "https://github.com/tlaplus/tlaplus/releases/download/$TLA2TOOLS_VERSION/tla2tools.jar"
-    echo "$TLA2TOOLS_SHA256  $JAR.part" | sha256sum -c --status || { echo "tla2tools.jar does not match TLA2TOOLS_SHA256"; exit 1; }
-    mv "$JAR.part" "$JAR"
-fi
+JAR=$("$ROOT/ci/tla2tools.sh" "${1:-$HOME/.cache/srdsim}")
 fail=0
 for cfg in "$ROOT"/models/*/*.cfg; do
     dir=$(dirname "$cfg")
@@ -64,6 +55,6 @@ mutate() {
 }
 mutate device forbids.cfg EFA_CQD_001 '/^RxComplete(o) ==/,/^$/{/AllPlaced(o)/d}' \
     "a write's remote completion may come before its data has landed"
-mutate device forbids.cfg EFA_RMA_002 '/^TxComplete(o) ==/,/^$/{/AllPlaced(o)/d}' \
-    "a transmit completion may come before the target took the operation in"
+mutate device forbids.cfg EFA_RMA_002 '/^Ack(o) ==/,/^$/{/AllPlaced(o)/d}' \
+    "the target may acknowledge an operation before it took the whole of it in"
 exit "$fail"

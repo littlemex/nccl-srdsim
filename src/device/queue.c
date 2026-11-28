@@ -32,6 +32,8 @@
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -47,6 +49,48 @@
 #define dlog sd_log
 #define SD_CHUNK 32768u			/* bytes of RDMA data per frame */
 #define SD_MAX_SGE_ANY 8
+
+/*
+ * The trace (SRDSIM_DEVICE_TRACE=FILE): one line per step that models/device/SrdDevice.tla names, so that
+ * tools/trace_check.py can ask TLC whether what the stand-in did is a behaviour of the model. Every line is
+ * one write to a file opened with O_APPEND, so lines from several processes never interleave, and each is
+ * written before the step can cause another (a post before its first frame leaves, a placement before the
+ * acknowledgement that completes it), so the file's order respects causality.
+ *
+ *   post SRC DST ID KIND PACKETS IMM    the sender posted operation ID (send, write or read)
+ *   place SRC DST ID K                   the target placed packet K (from 1) of operation ID
+ *   match SRC DST ID                     the target matched send ID to a receive
+ *   ack SRC DST ID STATUS                the target acknowledged ID with device status STATUS
+ *   rx SRC DST ID                        the target raised write ID's completion with immediate data
+ *   tx SRC DST ID STATUS                 the sender completed ID with device status STATUS
+ *
+ * SRC and DST are DEVICE:QPN of the sending and the receiving QP.
+ */
+static int trace_fd = -2;
+
+static void trace(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void trace(const char *fmt, ...)
+{
+	char line[160];
+	va_list ap;
+	int n;
+
+	if (trace_fd == -2) {
+		const char *path = getenv("SRDSIM_DEVICE_TRACE");
+
+		trace_fd = path && *path ? open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644) : -1;
+	}
+	if (trace_fd < 0)
+		return;
+	va_start(ap, fmt);
+	n = vsnprintf(line, sizeof(line) - 1, fmt, ap);
+	va_end(ap);
+	if (n < 0 || n >= (int)sizeof(line) - 1)
+		return;
+	line[n++] = '\n';
+	if (write(trace_fd, line, (size_t)n) != n)
+		dlog("trace write: %s", strerror(errno));
+}
 
 static void use(atomic_int *n, int d)
 {
@@ -1065,6 +1109,7 @@ struct sd_rxw {
 	uint32_t src_dev, src_qpn;
 	uint64_t op_id, got;
 	uint16_t status;
+	bool acked;		/* only under SD_MUTATION_EARLY_ACK */
 };
 
 struct sd_agent {
@@ -1114,6 +1159,12 @@ static void tx_append(struct sd_context *ctx, struct sd_op *op)
 
 		op->next = NULL;
 		op->id = ++ag->next_op_id;
+		if (op->ah)
+			trace("post %d:%u %d:%u %llu %s %llu %d", ctx->device->index, op->qp->ex.qp_base.qp_num,
+			      sd_gid_device(&op->ah->gid), op->dst_qpn, (unsigned long long)op->id,
+			      op->kind == SD_OP_SEND ? "send" : op->kind == SD_OP_WRITE ? "write" : "read",
+			      op->kind == SD_OP_WRITE && op->len ? (unsigned long long)((op->len + SD_CHUNK - 1) / SD_CHUNK) : 1ull,
+			      op->has_imm);
 		if (!t) {
 			free_op(op);	/* never completes; the caller's queue depth stays taken */
 			op = next;
@@ -1139,6 +1190,10 @@ static void complete_op(struct sd_op *op, enum sd_status st)
 		.slid = 0xffff,
 	};
 
+	if (op->ah)
+		trace("tx %d:%u %d:%u %llu %d", sd_ctx(op->qp->ex.qp_base.context)->device->index,
+		      op->qp->ex.qp_base.qp_num, sd_gid_device(&op->ah->gid), op->dst_qpn,
+		      (unsigned long long)op->id, st);
 	cq_push(op->qp->ex.qp_base.send_cq, &e);
 	op->qp->sq_outstanding--;
 	free_op(op);
@@ -1426,6 +1481,9 @@ static void reply(struct sd_context *ctx, struct sd_qp *from, const struct sd_fr
 		dlog("no memory for an answer to qpn %u", req->src_qpn);
 		return;
 	}
+	if (kind == SD_TX_ACK)
+		trace("ack %u:%u %d:%u %llu %d", req->src_dev, req->src_qpn, ctx->device->index,
+		      from->ex.qp_base.qp_num, (unsigned long long)req->op_id, st);
 	t->kind = kind;
 	t->from = from;
 	t->dev = (int)req->src_dev;
@@ -1503,6 +1561,8 @@ static void deliver_send(struct sd_context *ctx, struct sd_qp *qp, const struct 
 		reply(ctx, qp, f, SD_TX_ACK, SD_ST_REMOTE_ABORT, NULL, 0);	/* assumed */
 	} else {
 		sge_copy(r->sge, r->nsge, 0, (void *)f->data, f->len, true);
+		trace("match %u:%u %d:%u %llu", f->src_dev, f->src_qpn, ctx->device->index, qp->ex.qp_base.qp_num,
+		      (unsigned long long)f->op_id);
 		recv_cqe(ctx, qp, f, r->wr_id, SD_ST_OK, IBV_WC_RECV, f->len, false);
 		reply(ctx, qp, f, SD_TX_ACK, SD_ST_OK, NULL, 0);
 	}
@@ -1511,6 +1571,8 @@ static void deliver_send(struct sd_context *ctx, struct sd_qp *qp, const struct 
 
 static void deliver_write_imm(struct sd_context *ctx, struct sd_qp *qp, const struct sd_frame *f, struct sd_recv *r)
 {
+	trace("rx %u:%u %d:%u %llu", f->src_dev, f->src_qpn, ctx->device->index, qp->ex.qp_base.qp_num,
+	      (unsigned long long)f->op_id);
 	recv_cqe(ctx, qp, f, r ? r->wr_id : 0, SD_ST_OK, IBV_WC_RECV_RDMA_WITH_IMM, (uint32_t)f->total, !r);
 	reply(ctx, qp, f, SD_TX_ACK, SD_ST_OK, NULL, 0);
 	free(r);
@@ -1598,6 +1660,8 @@ static void handle(struct sd_context *ctx, struct sd_qp *qp, struct sd_frame *f,
 			reply(ctx, qp, f, SD_TX_ACK, SD_ST_REMOTE_BAD_DEST_QPN, NULL, 0);	/* assumed */
 			return;
 		}
+		trace("place %u:%u %d:%u %llu 1", f->src_dev, f->src_qpn, ctx->device->index, qp->ex.qp_base.qp_num,
+		      (unsigned long long)f->op_id);
 		if (qp->held || !qp->rq)
 			hold(qp, f, size, 0);	/* assumed: the device retries until a receive is posted */
 		else
@@ -1612,16 +1676,31 @@ static void handle(struct sd_context *ctx, struct sd_qp *qp, struct sd_frame *f,
 		if (!w->status) {
 			unsigned char *dst = remote_range(ctx, f->rkey, f->raddr, f->len, IBV_ACCESS_REMOTE_WRITE);
 
-			if (dst)
+			if (dst) {
 				memcpy(dst, f->data, f->len);
-			else
+				trace("place %u:%u %d:%u %llu %llu", f->src_dev, f->src_qpn, ctx->device->index,
+				      qp->ex.qp_base.qp_num, (unsigned long long)f->op_id,
+				      (unsigned long long)(f->offset / SD_CHUNK + 1));
+			} else
 				w->status = SD_ST_REMOTE_BAD_ADDRESS;
 		}
 		w->got += f->len;
+#ifdef SD_MUTATION_EARLY_ACK
+		/* Wrong on purpose, for the trace check's mutation control: a write is acknowledged when its
+		 * first packet lands, before the target has the rest. */
+		if (w->got == f->len && w->got < f->total && !w->status && !(f->flags & SD_FF_IMM)) {
+			reply(ctx, qp, f, SD_TX_ACK, SD_ST_OK, NULL, 0);
+			w->acked = true;
+		}
+#endif
 		if (w->got < f->total)
 			return;
 		st = w->status;
 		rxw_get(ag, f, true);
+		if (w->acked) {
+			free(w);
+			return;
+		}
 		free(w);
 		if (st || !(f->flags & SD_FF_IMM))
 			reply(ctx, qp, f, SD_TX_ACK, (enum sd_status)st, NULL, 0);
