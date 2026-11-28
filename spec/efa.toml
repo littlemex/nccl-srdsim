@@ -33,7 +33,7 @@ sources = [
   { source = "fi_efa", quote = "As mentioned earlier, it doesn't provide SAS guarantees" },
   { source = "efa_prov_info", quote = "#define EFA_MSG_ORDER (0)" },
 ]
-checked_by = []
+checked_by = ["model:models/device/SrdDevice.tla#Witness_EFA_MSG_002"]
 unchecked = "fi_transfer_directsend checks that every message arrives whole and once whatever the order, not that a reordering is ever produced."
 srdsim = { status = "conforms", note = "efa-direct endpoints release sends without the per-peer ordering of EFA-MSG-001. That a reordering is actually produced is not tested." }
 
@@ -68,7 +68,7 @@ sources = [
   { source = "efa_prov_info", quote = "prov_info_rdm->tx_attr->msg_order = FI_ORDER_SAS | FI_ORDER_ATOMIC_RAR | FI_ORDER_ATOMIC_RAW | FI_ORDER_ATOMIC_WAR | FI_ORDER_ATOMIC_WAW;" },
   { source = "efa_prov_info", quote = "#define EFA_MSG_ORDER (0)" },
 ]
-checked_by = ["test:fi_transfer_reorder", "test:fi_transfer_reorder_inorder", "test:fi_provider"]
+checked_by = ["test:fi_transfer_reorder", "test:fi_transfer_reorder_inorder", "test:fi_provider", "model:models/device/SrdDevice.tla#Witness_EFA_RMA_001"]
 srdsim = { status = "conforms", note = "Under SRDSIM_MODE=srd the units of all pending writes are released in a random order and each waits at the target for a random time; fi_transfer_reorder shows a later write's completion overtaking an earlier write." }
 
 [[guarantee]]
@@ -83,7 +83,7 @@ basis_note = "The man page states this of the device. Whether it holds for opera
 sources = [
   { source = "fi_efa", quote = "By default, the EFA device issues all data transactions to a memory region (RDMA reads, RDMA writes, and receives) with strict ordering, so that the TX completion of an operation guarantees that subsequent operations to the same endpoint appear at the target after it." },
 ]
-checked_by = []
+checked_by = ["model:models/device/SrdDevice.tla#EFA_RMA_002"]
 unchecked = "No test posts an operation after another's transmit completion and checks the order they landed in."
 srdsim = { status = "conforms", note = "Follows from the design rather than from a test: a transmit completion is reported only once the target has applied the whole operation (EFA-TXC-001). Bringing that completion closer to the hardware's would make this record need a mechanism of its own." }
 
@@ -171,7 +171,7 @@ layer = "device"
 basis = "assumed"
 basis_note = "Neither fi_efa(7) nor fi_rma(3) states when the target completion is raised. The provider maps it to the device's RDMA write with immediate (IBV_WC_RECV_RDMA_WITH_IMM), whose completion follows the data placement in the verbs semantics; that is the assumption, and a hardware fact (issue #81) would establish it. Writes the efa fabric emulates in software take another path and need their own record."
 sources = []
-checked_by = ["test:fi_transfer_writedata", "test:fi_transfer_writedata_early"]
+checked_by = ["test:fi_transfer_writedata", "test:fi_transfer_writedata_early", "model:models/device/SrdDevice.tla#EFA_CQD_001"]
 srdsim = { status = "conforms", note = "The remote completion with CQ data is raised once every byte of the write has landed; SRDSIM_FI_CQ_DATA_EARLY=1 breaks that on purpose as the negative control." }
 
 [[guarantee]]
