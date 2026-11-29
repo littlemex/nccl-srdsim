@@ -7,11 +7,17 @@
  *
  * One process opens two endpoints on the same domain, sends COUNT numbered messages from the first to
  * the second, sizes alternating between one that fits a packet and one that does not, and checks that
- * the i-th receive holds message i. Two endpoints on one host would use shm unless
- * FI_EFA_ENABLE_SHM_TRANSFER=0, which the caller sets so that the messages cross the device.
+ * the i-th receive holds message i, whole: its length, and a marker at its start and end that no other
+ * message and no untouched buffer has. Every receive is posted with room for the larger size, so a message
+ * taken by the wrong receive shows as out of order, not as truncated. Each operation has its own context,
+ * as FI_CONTEXT asks, and each receive completion must name a receive and give its message's length. Two
+ * endpoints on one host would use shm unless FI_EFA_ENABLE_SHM_TRANSFER=0, which the caller sets so that
+ * the messages cross the device.
  * Exits 0 when every message arrived in order, 1 when one did not, 2 on any other failure.
  */
 #include <inttypes.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,7 +43,7 @@ struct side {
 
 static void open_side(struct fid_domain *dom, struct fi_info *info, struct side *s)
 {
-	struct fi_cq_attr cq_attr = { .format = FI_CQ_FORMAT_CONTEXT, .size = 4 * WINDOW };
+	struct fi_cq_attr cq_attr = { .format = FI_CQ_FORMAT_MSG, .size = 4 * WINDOW };
 	struct fi_av_attr av_attr = { .type = FI_AV_TABLE };
 
 	CHECK(fi_endpoint(dom, info, &s->ep, NULL));
@@ -53,11 +59,23 @@ static size_t size_of(long i)
 	return i % 2 ? LARGE : SMALL;
 }
 
-/* Returns the number of completions read, after reporting an error completion. */
-static int drain(struct fid_cq *cq, long *done)
+static struct fi_context *rctx;
+static long count;
+
+/* The marker of message i: never 0, so a buffer nothing was written to does not pass for message 0. */
+static uint64_t marker(long i)
 {
-	struct fi_cq_entry e[16];
-	ssize_t n = fi_cq_read(cq, e, 16);
+	return 0x5352444d00000000ull | (uint64_t)(i + 1);
+}
+
+/*
+ * Reads completions into *done, after checking each receive completion (recv true) names a receive and
+ * gives the length its message has; exits 2 on an error completion or a completion that does not.
+ */
+static int drain(struct fid_cq *cq, long *done, bool recv)
+{
+	struct fi_cq_msg_entry e[16];
+	ssize_t n = fi_cq_read(cq, e, 16), k;
 
 	if (n == -FI_EAVAIL) {
 		struct fi_cq_err_entry err = { 0 };
@@ -66,6 +84,23 @@ static int drain(struct fid_cq *cq, long *done)
 		fprintf(stderr, "completion error: %s (prov %d)\n", fi_strerror(err.err), err.prov_errno);
 		exit(2);
 	}
+	if (n < 0 && n != -FI_EAGAIN) {
+		fprintf(stderr, "fi_cq_read: %s\n", fi_strerror((int)-n));
+		exit(2);
+	}
+	for (k = 0; recv && k < n; k++) {
+		long i = (struct fi_context *)e[k].op_context - rctx;
+
+		if (i < 0 || i >= count || !(e[k].flags & FI_RECV)) {
+			fprintf(stderr, "a receive completion that names no receive\n");
+			exit(2);
+		}
+		/* the length is the message's that the receive took, which need not be message i's */
+		if (e[k].len != SMALL && e[k].len != LARGE) {
+			fprintf(stderr, "receive %ld completed with %zu bytes\n", i, e[k].len);
+			exit(2);
+		}
+	}
 	if (n > 0)
 		*done += n;
 	return n > 0 ? (int)n : 0;
@@ -73,7 +108,7 @@ static int drain(struct fid_cq *cq, long *done)
 
 int main(int argc, char **argv)
 {
-	long count = argc > 1 ? atol(argv[1]) : 2000, sent = 0, send_done = 0, posted = 0, recv_done = 0;
+	long sent = 0, send_done = 0, posted = 0, recv_done = 0;
 	struct fi_info *hints = fi_allocinfo(), *info;
 	struct fid_fabric *fab;
 	struct fid_domain *dom;
@@ -82,7 +117,10 @@ int main(int argc, char **argv)
 	size_t len = sizeof(name);
 	fi_addr_t to_b;
 	char **rbuf, **sbuf;
+	struct fi_context *sctx;
 	long i, bad = 0;
+
+	count = argc > 1 ? atol(argv[1]) : 2000;
 
 	hints->caps = FI_MSG;
 	hints->ep_attr->type = FI_EP_RDM;
@@ -104,20 +142,24 @@ int main(int argc, char **argv)
 	/* A buffer per message, so that up to WINDOW sends are in flight and SRD can reorder them. */
 	rbuf = calloc((size_t)count, sizeof(*rbuf));
 	sbuf = calloc((size_t)count, sizeof(*sbuf));
-	if (!rbuf || !sbuf)
+	rctx = calloc((size_t)count, sizeof(*rctx));
+	sctx = calloc((size_t)count, sizeof(*sctx));
+	if (!rbuf || !sbuf || !rctx || !sctx)
 		return 2;
 	for (i = 0; i < count; i++) {
-		rbuf[i] = calloc(1, size_of(i));
+		uint64_t m = marker(i);
+
+		rbuf[i] = calloc(1, LARGE);
 		sbuf[i] = calloc(1, size_of(i));
 		if (!rbuf[i] || !sbuf[i])
 			return 2;
-		memcpy(sbuf[i], &i, sizeof(i));
-		memcpy(sbuf[i] + size_of(i) - sizeof(i), &i, sizeof(i));
+		memcpy(sbuf[i], &m, sizeof(m));
+		memcpy(sbuf[i] + size_of(i) - sizeof(m), &m, sizeof(m));
 	}
 
 	while (recv_done < count || send_done < count) {
 		while (posted < count && posted - recv_done < WINDOW) {
-			ssize_t r = fi_recv(b.ep, rbuf[posted], size_of(posted), NULL, FI_ADDR_UNSPEC, NULL);
+			ssize_t r = fi_recv(b.ep, rbuf[posted], LARGE, NULL, FI_ADDR_UNSPEC, &rctx[posted]);
 
 			if (r == -FI_EAGAIN)
 				break;
@@ -125,25 +167,26 @@ int main(int argc, char **argv)
 			posted++;
 		}
 		while (sent < count && sent - send_done < WINDOW && sent < posted) {
-			ssize_t r = fi_send(a.ep, sbuf[sent], size_of(sent), NULL, to_b, NULL);
+			ssize_t r = fi_send(a.ep, sbuf[sent], size_of(sent), NULL, to_b, &sctx[sent]);
 
 			if (r == -FI_EAGAIN)
 				break;
 			CHECK(r);
 			sent++;
 		}
-		drain(a.cq, &send_done);
-		drain(b.cq, &recv_done);
+		drain(a.cq, &send_done, false);
+		drain(b.cq, &recv_done, true);
 	}
 
 	for (i = 0; i < count; i++) {
-		long head, tail;
+		uint64_t head, tail;
 
 		memcpy(&head, rbuf[i], sizeof(head));
 		memcpy(&tail, rbuf[i] + size_of(i) - sizeof(tail), sizeof(tail));
-		if (head != i || tail != i) {
+		if (head != marker(i) || tail != marker(i)) {
 			if (bad < 5)
-				fprintf(stderr, "receive %ld holds message %ld (tail %ld)\n", i, head, tail);
+				fprintf(stderr, "receive %ld holds message %lld (tail %lld)\n", i,
+					(long long)(head & 0xffffffffu) - 1, (long long)(tail & 0xffffffffu) - 1);
 			bad++;
 		}
 	}
@@ -164,5 +207,7 @@ int main(int argc, char **argv)
 	}
 	free(rbuf);
 	free(sbuf);
+	free(rctx);
+	free(sctx);
 	return bad ? 1 : 0;
 }

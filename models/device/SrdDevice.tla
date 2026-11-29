@@ -125,6 +125,9 @@ TypeOK ==
     /\ wire \subseteq UNION {Pkts(o) : o \in Ops}
     /\ acked \subseteq Ops /\ txdone \subseteq acked /\ rxdone \subseteq Ops
 
+\* The target acknowledges only what it took the whole of in.
+AckAfterPlaced == \A o \in acked : AllPlaced(o)
+
 \* Each packet is placed at most once, and never while it is still on the wire.
 PlacedOnce ==
     /\ Len(order) = Cardinality(Placed)

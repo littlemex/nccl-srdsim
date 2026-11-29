@@ -38,20 +38,26 @@ make -C "$ROOT/src/device" OUT="$WORK/device" > "$WORK/device-build.log" 2>&1 ||
 "$ROOT/ci/device_symbols.sh" "$TEST" "$WORK/device"
 make -s -C "$ROOT/src/device" features
 
-# run OUT LIBRARY_PATH: cmocka writes JUnit XML to stdout; a crash still leaves the cases that finished.
+# run OUT LIBRARY_PATH: cmocka writes JUnit XML to stdout, and the exit status goes to OUT.status, so that a run
+# cut short by a crash is not read as the cases that finished before it.
 run() {
-    LD_LIBRARY_PATH=$2 CMOCKA_MESSAGE_OUTPUT=xml timeout 1500 "$TEST" > "$1" 2> "$1.stderr" || true
+    local st=0
+    LD_LIBRARY_PATH=$2 CMOCKA_MESSAGE_OUTPUT=xml timeout 1500 "$TEST" > "$1" 2> "$1.stderr" || st=$?
+    echo "$st" > "$1.status"
 }
 
 run "$WORK/without-device.xml" "$CMOCKA/lib"
-python3 "$ROOT/tools/efa_unit_tests.py" no-device "$WORK/without-device.xml"
+python3 "$ROOT/tools/efa_unit_tests.py" no-device "$WORK/without-device.xml" "$WORK/without-device.xml.status" \
+    "$ROOT/tests/efa_unit/device_free"
 
 run "$WORK/with-device.xml" "$WORK/device:$CMOCKA/lib"
 LD_LIBRARY_PATH="$WORK/device:$CMOCKA/lib" ldd "$TEST" | grep -E 'libibverbs|libefa'
-python3 "$ROOT/tools/efa_unit_tests.py" check "$WORK/with-device.xml" "$ROOT/tests/efa_unit/expected"
+python3 "$ROOT/tools/efa_unit_tests.py" check "$WORK/with-device.xml" "$WORK/with-device.xml.status" \
+    "$ROOT/tests/efa_unit/expected" "$ROOT/tests/efa_unit/skipped" "$SRC/prov/efa/test/efa_unit_tests.c"
 
 make -C "$ROOT/src/device" OUT="$WORK/device-mutated" MUTATION=-DSD_MUTATION_CQ_IN_USE > "$WORK/device-mutated-build.log" 2>&1 \
     || { cat "$WORK/device-mutated-build.log"; exit 1; }
 run "$WORK/mutated.xml" "$WORK/device-mutated:$CMOCKA/lib"
-python3 "$ROOT/tools/efa_unit_tests.py" fails "$WORK/mutated.xml" test_efa_cq_close_returns_ebusy_with_bound_ep \
+python3 "$ROOT/tools/efa_unit_tests.py" fails "$WORK/with-device.xml" "$WORK/mutated.xml" "$WORK/mutated.xml.status" \
+    test_efa_cq_close_returns_ebusy_with_bound_ep \
     || { echo "the upstream tests did not notice a CQ destroyed while in use"; exit 1; }
