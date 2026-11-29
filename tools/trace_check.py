@@ -2,16 +2,26 @@
 # SPDX-License-Identifier: Apache-2.0
 """Checks a device stand-in trace against models/device/SrdDevice.tla.
 
-    tools/trace_check.py TRACE TLA2TOOLS_JAR [--max-ops N]
+    tools/trace_check.py TRACE TLA2TOOLS_JAR [--max-ops N] [--require KIND]... [--explain]
 
 TRACE is what the stand-in wrote under SRDSIM_DEVICE_TRACE (the format is described in src/device/queue.c).
 It is split by pair of sending and receiving QP; in each pair, reads (which the model does not have) and
-operations that completed with an error are dropped, the rest are renumbered 1..N in the order they were
-posted, and TLC replays the pair's events through SrdDeviceTrace. A pair passes when the whole of it is a
-behaviour of the model. At most --max-ops operations of each pair are checked (default 40), the first ones
-posted, because TLC's work grows with the operations in flight at once.
+operations that completed with an error are set aside, the rest are renumbered 1..N in the order they were
+posted, and TLC replays the pair's events through SrdDeviceTrace. At most --max-ops operations of each pair
+are checked (default 40), the first ones posted, because TLC's work grows with the operations in flight at
+once. What was set aside is reported.
 
-Exits 0 when every pair passes, 1 when one does not, 2 on a malformed trace.
+A pair passes when the whole of it is a behaviour of the model and every operation checked finished: its
+transmit completion reached the sender's CQ (tx), and for a write with immediate data, its completion
+reached the target's CQ too (rx). The model allows a trace to stop anywhere, so a trace cut short would
+otherwise pass. The run passes when every pair passes, at least one operation was checked, and each KIND
+given with --require (send or write) is among the operations checked.
+
+With --explain, a pair that is not a behaviour of the model is replayed again on ever shorter prefixes to
+find the first event the model does not allow, which is printed as "stuck at event K: ACTION of operation
+ID" (ID as in the trace), so a test can tell which step was rejected.
+
+Exits 0 when the run passes, 1 when it does not, 2 on a malformed trace.
 """
 import collections
 import pathlib
@@ -30,53 +40,64 @@ def parse(path):
         if not f:
             continue
         if f[0] not in ("post", "place", "match", "ack", "rx", "tx") or len(f) < 4:
-            sys.exit(f"{path}:{n}: not a trace line: {line.strip()}")
+            print(f"{path}:{n}: not a trace line: {line.strip()}", file=sys.stderr)
+            sys.exit(2)
         pairs[(f[1], f[2])].append((f[0], int(f[3]), f[4:]))
     return pairs
 
 
-def renumber(events, max_ops):
-    """The pair's events for the model: posted sends and writes that did not fail, numbered by post order."""
-    kind, packets, imm, failed, number = {}, {}, {}, set(), {}
-    for a, op, rest in events:
-        if a == "post":
-            kind[op], packets[op], imm[op] = rest[0], int(rest[1]), rest[2] == "1"
-        elif a in ("ack", "tx") and rest[0] != "0":
-            failed.add(op)
-    for a, op, _ in events:
-        if a == "post" and kind[op] != "read" and op not in failed and len(number) < max_ops:
-            number[op] = len(number) + 1
-    trace = []
-    for a, op, rest in events:
-        if op not in number:
-            continue
-        o = number[op]
-        if a == "place":
-            trace.append(f'[a |-> "place", o |-> {o}, k |-> {int(rest[0])}]')
-        else:
-            trace.append(f'[a |-> "{a}", o |-> {o}, k |-> 0]')
-    ops = sorted(number, key=number.get)
-    return ops, kind, packets, imm, trace
+class Pair:
+    """The events of one pair of QPs, as the model takes them, and what was set aside."""
+
+    def __init__(self, events, max_ops):
+        self.kind, self.packets, self.imm, failed, self.number = {}, {}, {}, set(), {}
+        for a, op, rest in events:
+            if a == "post":
+                self.kind[op], self.packets[op], self.imm[op] = rest[0], int(rest[1]), rest[2] == "1"
+            elif a in ("ack", "tx") and rest[0] != "0":
+                failed.add(op)
+        reads = [op for op in self.kind if self.kind[op] == "read"]
+        rest = [op for op in self.kind if self.kind[op] != "read" and op not in failed]
+        for op in rest[:max_ops]:
+            self.number[op] = len(self.number) + 1
+        self.set_aside = {"reads": len(reads), "failed": len(failed & set(self.kind)),
+                          "beyond --max-ops": max(0, len(rest) - max_ops)}
+        self.events = [(a, op, rest) for a, op, rest in events if op in self.number]
+        self.trace = [f'[a |-> "place", o |-> {self.number[op]}, k |-> {int(rest[0])}]' if a == "place"
+                      else f'[a |-> "{a}", o |-> {self.number[op]}, k |-> 0]' for a, op, rest in self.events]
+        self.ops = sorted(self.number, key=self.number.get)
+
+    def unfinished(self):
+        """Operations checked whose completions the trace does not show."""
+        seen = collections.defaultdict(set)
+        for a, op, _ in self.events:
+            seen[op].add(a)
+        out = []
+        for op in self.ops:
+            if "tx" not in seen[op]:
+                out.append(f"{op} has no transmit completion")
+            elif self.kind[op] == "write" and self.imm[op] and "rx" not in seen[op]:
+                out.append(f"{op} has no completion at the target")
+        return out
 
 
 def tla_fn(values):
     return " @@ ".join(f"{i} :> {v}" for i, v in enumerate(values, 1)) or "<<>>"
 
 
-def check_pair(jar, name, events, max_ops):
-    ops, kind, packets, imm, trace = renumber(events, max_ops)
-    if not ops:
-        return True, f"{name}: no sends or writes"
+def replay(jar, pair, length):
+    """True when the first length events are a behaviour of the model, False when not, None if TLC failed."""
+    ops = pair.ops
     with tempfile.TemporaryDirectory() as d:
         for f in ("SrdDevice.tla", "SrdDeviceTrace.tla"):
             (pathlib.Path(d) / f).write_text((MODELS / f).read_text())
         (pathlib.Path(d) / "MC_Trace.tla").write_text(
             "---- MODULE MC_Trace ----\nEXTENDS SrdDeviceTrace, TLC\n"
             f"MCN == {len(ops)}\n"
-            f"MCKind == {tla_fn([chr(34) + kind[o] + chr(34) for o in ops])}\n"
-            f"MCPackets == {tla_fn([packets[o] for o in ops])}\n"
-            f"MCImm == {tla_fn(['TRUE' if imm[o] else 'FALSE' for o in ops])}\n"
-            f"MCTrace == <<{', '.join(trace)}>>\n====\n")
+            f"MCKind == {tla_fn([chr(34) + pair.kind[o] + chr(34) for o in ops])}\n"
+            f"MCPackets == {tla_fn([pair.packets[o] for o in ops])}\n"
+            f"MCImm == {tla_fn(['TRUE' if pair.imm[o] else 'FALSE' for o in ops])}\n"
+            f"MCTrace == <<{', '.join(pair.trace[:length])}>>\n====\n")
         (pathlib.Path(d) / "MC_Trace.cfg").write_text(
             "CONSTANTS\n    N <- MCN\n    Kind <- MCKind\n    Packets <- MCPackets\n    Imm <- MCImm\n"
             "    Trace <- MCTrace\nSPECIFICATION TSpec\nINVARIANT NotDone\n")
@@ -85,24 +106,81 @@ def check_pair(jar, name, events, max_ops):
                            cwd=d, capture_output=True, text=True)
         out = r.stdout + r.stderr
     if "Invariant NotDone is violated" in out:
-        return True, f"{name}: {len(ops)} operations, {len(trace)} events, a behaviour of the model"
+        return True
     if "No error has been found" in out:
-        return False, f"{name}: {len(ops)} operations, {len(trace)} events, NOT a behaviour of the model"
-    return False, f"{name}: TLC failed:\n{out[-2000:]}"
+        return False
+    print(f"TLC failed:\n{out[-2000:]}", file=sys.stderr)
+    return None
+
+
+def stuck_at(jar, pair):
+    """The index of the first event the model does not allow: the longest prefix it accepts, by bisection."""
+    lo, hi = 0, len(pair.trace)	# the prefix of lo events is accepted, that of hi is not
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        ok = replay(jar, pair, mid)
+        if ok is None:
+            return None
+        lo, hi = (mid, hi) if ok else (lo, mid)
+    return lo
+
+
+def check_pair(jar, name, pair, explain):
+    if not pair.ops:
+        return True, f"{name}: no sends or writes"
+    ok = replay(jar, pair, len(pair.trace))
+    if ok is None:
+        return False, f"{name}: TLC failed"
+    size = f"{len(pair.ops)} operations, {len(pair.trace)} events"
+    if not ok:
+        msg = f"{name}: {size}, NOT a behaviour of the model"
+        if explain:
+            k = stuck_at(jar, pair)
+            if k is not None:
+                a, op, _ = pair.events[k]
+                msg += f"; stuck at event {k + 1}: {a} of operation {op}"
+        return False, msg
+    missing = pair.unfinished()
+    if missing:
+        return False, f"{name}: {size}, a behaviour of the model but unfinished: " + "; ".join(missing[:3])
+    return True, f"{name}: {size}, a behaviour of the model"
 
 
 def main(argv):
-    if len(argv) not in (3, 5) or (len(argv) == 5 and argv[3] != "--max-ops"):
+    args, max_ops, require, explain = [], 40, set(), False
+    it = iter(argv[1:])
+    for a in it:
+        if a == "--max-ops":
+            max_ops = int(next(it))
+        elif a == "--require":
+            require.add(next(it))
+        elif a == "--explain":
+            explain = True
+        else:
+            args.append(a)
+    if len(args) != 2:
         print(__doc__, file=sys.stderr)
         return 2
-    max_ops = int(argv[4]) if len(argv) == 5 else 40
-    pairs = parse(argv[1])
-    bad = 0
+    trace, jar = args
+    bad, checked, kinds = 0, 0, set()
+    aside = collections.Counter()
+    pairs = parse(trace)
     for (src, dst), events in sorted(pairs.items()):
-        ok, msg = check_pair(argv[2], f"{src} -> {dst}", events, max_ops)
+        pair = Pair(events, max_ops)
+        ok, msg = check_pair(jar, f"{src} -> {dst}", pair, explain)
         print(("PASS " if ok else "FAIL ") + msg)
         bad += not ok
-    print(f"{len(pairs)} QP pairs, {bad} not a behaviour of the model")
+        checked += len(pair.ops)
+        kinds |= {pair.kind[o] for o in pair.ops}
+        aside.update(pair.set_aside)
+    print(f"{len(pairs)} QP pairs, {checked} operations checked, {bad} pairs failed; set aside: "
+          + ", ".join(f"{v} {k}" for k, v in aside.items()))
+    if not checked:
+        print("FAIL no operation was checked")
+        return 1
+    if require - kinds:
+        print(f"FAIL no {' or '.join(sorted(require - kinds))} operation was checked")
+        return 1
     return 1 if bad else 0
 
 

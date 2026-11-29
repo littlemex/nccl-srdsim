@@ -1,0 +1,48 @@
+# The efa unit tests that skip themselves on this stand-in, each with the reason. A test that skips and is not
+# listed here fails the run, as does one listed here that passes or fails instead.
+# Each skip is the test's own, on a condition of the build (headers, accelerator libraries) or of the
+# device (wide WQE), so none hides a failure.
+test_efa_cntr_open_uses_hw_cntr built without HAVE_EFADV_CREATE_COMP_CNTR: these efadv headers have no hardware counters
+test_efa_cq_next_poll_stale_cur_wq_segv_on_ep_close built without HAVE_EFA_DATA_PATH_DIRECT: these efadv headers lack the direct data path
+test_efa_data_path_direct_64_bit_comp_detection built without HAVE_EFA_DATA_PATH_DIRECT: these efadv headers lack the direct data path
+test_efa_data_path_direct_64_bit_cqe_finalize_no_pool built without HAVE_EFA_DATA_PATH_DIRECT: these efadv headers lack the direct data path
+test_efa_data_path_direct_64_bit_req_id_roundtrip built without HAVE_EFA_DATA_PATH_DIRECT: these efadv headers lack the direct data path
+test_efa_data_path_direct_dev_req_id_roundtrip built without HAVE_EFA_DATA_PATH_DIRECT: these efadv headers lack the direct data path
+test_efa_data_path_direct_qp_gen_increments_across_qps built without HAVE_EFA_DATA_PATH_DIRECT: these efadv headers lack the direct data path
+test_efa_data_path_direct_qp_gen_initialization built without HAVE_EFA_DATA_PATH_DIRECT: these efadv headers lack the direct data path
+test_efa_data_path_direct_rdma_read_multiple_sge_fail built without HAVE_EFA_DATA_PATH_DIRECT: these efadv headers lack the direct data path
+test_efa_data_path_direct_rdma_write_multiple_sge_fail built without HAVE_EFA_DATA_PATH_DIRECT: these efadv headers lack the direct data path
+test_efa_data_path_direct_stale_completion_detected built without HAVE_EFA_DATA_PATH_DIRECT: these efadv headers lack the direct data path
+test_efa_data_path_direct_write_high_pps_hint_set built without HAVE_EFA_DATA_PATH_DIRECT: these efadv headers lack the direct data path
+test_efa_direct_mr_reg_cuda_memory built without CUDA, or CUDA not initialized (HAVE_CUDA / hmem_ops[FI_HMEM_CUDA])
+test_efa_ep_data_path_direct_equal_to_cq_data_path_direct_happy built without HAVE_EFA_DATA_PATH_DIRECT: these efadv headers lack the direct data path
+test_efa_ep_data_path_direct_equal_to_cq_data_path_direct_unhappy built without HAVE_EFA_DATA_PATH_DIRECT: these efadv headers lack the direct data path
+test_efa_hmem_info_check_p2p_cuda_ctx_create_destroy_on_memalloc_fail built without CUDA, or CUDA not initialized (HAVE_CUDA / hmem_ops[FI_HMEM_CUDA])
+test_efa_hmem_info_disable_p2p_cuda built without CUDA, or CUDA not initialized (HAVE_CUDA / hmem_ops[FI_HMEM_CUDA])
+test_efa_hmem_info_p2p_disabled_neuron built without HAVE_NEURON
+test_efa_hmem_info_p2p_disabled_synapse built without HAVE_SYNAPSEAI
+test_efa_hmem_info_p2p_dmabuf_assumed_neuron built without HAVE_NEURON
+test_efa_hw_cntr_add built without HAVE_EFADV_CREATE_COMP_CNTR: these efadv headers have no hardware counters
+test_efa_hw_cntr_adderr built without HAVE_EFADV_CREATE_COMP_CNTR: these efadv headers have no hardware counters
+test_efa_hw_cntr_bind_ep built without HAVE_EFADV_CREATE_COMP_CNTR: these efadv headers have no hardware counters
+test_efa_hw_cntr_bind_ep_attach_fail built without HAVE_EFADV_CREATE_COMP_CNTR: these efadv headers have no hardware counters
+test_efa_hw_cntr_open_ibv_fail built without HAVE_EFADV_CREATE_COMP_CNTR: these efadv headers have no hardware counters
+test_efa_hw_cntr_open_max_cntr_value_exceeded built without HAVE_EFADV_CREATE_COMP_CNTR: these efadv headers have no hardware counters
+test_efa_hw_cntr_open_returns_eopnotsupp_with_wait_fd built without HAVE_EFADV_CREATE_COMP_CNTR: these efadv headers have no hardware counters
+test_efa_hw_cntr_open_returns_eopnotsupp_with_wait_yield built without HAVE_EFADV_CREATE_COMP_CNTR: these efadv headers have no hardware counters
+test_efa_hw_cntr_open_unsupported_type_bytes built without HAVE_EFADV_CREATE_COMP_CNTR: these efadv headers have no hardware counters
+test_efa_hw_cntr_open_use_hw_cntr_disabled built without HAVE_EFADV_CREATE_COMP_CNTR: these efadv headers have no hardware counters
+test_efa_hw_cntr_read built without HAVE_EFADV_CREATE_COMP_CNTR: these efadv headers have no hardware counters
+test_efa_hw_cntr_readerr built without HAVE_EFADV_CREATE_COMP_CNTR: these efadv headers have no hardware counters
+test_efa_hw_cntr_set built without HAVE_EFADV_CREATE_COMP_CNTR: these efadv headers have no hardware counters
+test_efa_hw_cntr_seterr built without HAVE_EFADV_CREATE_COMP_CNTR: these efadv headers have no hardware counters
+test_efa_hw_cntr_wait_returns_einval_with_wait_none built without HAVE_EFADV_CREATE_COMP_CNTR: these efadv headers have no hardware counters
+test_efa_hw_cntr_wait_success built without HAVE_EFADV_CREATE_COMP_CNTR: these efadv headers have no hardware counters
+test_efa_ibv_post_write_processing_hints_with_high_pps built without HAVE_EFADV_WR_PROCESSING_HINTS
+test_efa_ibv_post_write_processing_hints_without_high_pps built without HAVE_EFADV_WR_PROCESSING_HINTS
+test_efa_rdm_ep_data_path_direct_equal_to_cq_data_path_direct_happy built without HAVE_EFA_DATA_PATH_DIRECT: these efadv headers lack the direct data path
+test_efa_rdm_ep_data_path_direct_equal_to_cq_data_path_direct_unhappy built without HAVE_EFA_DATA_PATH_DIRECT: these efadv headers lack the direct data path
+test_efa_rdm_mr_reg_cuda_memory built without CUDA, or CUDA not initialized (HAVE_CUDA / hmem_ops[FI_HMEM_CUDA])
+test_efa_rma_writemsg_with_wide_wqe_inject skips unless efa_device_support_wide_wqe(): the stand-in offers no wide WQE
+test_info_check_hmem_cuda_support_on_api_ge_1_18 built without CUDA, or CUDA not initialized (HAVE_CUDA / hmem_ops[FI_HMEM_CUDA])
+test_info_check_hmem_cuda_support_on_api_lt_1_18 built without CUDA, or CUDA not initialized (HAVE_CUDA / hmem_ops[FI_HMEM_CUDA])

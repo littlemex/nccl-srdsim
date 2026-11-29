@@ -21,7 +21,7 @@ TInit == Init /\ i = 1
 TNext ==
     /\ i <= Len(Trace)
     /\ LET e == Trace[i] IN
-        \/ e.a = "post" /\ Post
+        \/ e.a = "post" /\ e.o = posted + 1 /\ Post
         \/ e.a = "place" /\ Place(<<e.o, e.k>>)
         \/ e.a = "match" /\ Match(e.o)
         \/ e.a = "ack" /\ Ack(e.o)

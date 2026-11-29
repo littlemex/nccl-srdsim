@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Model-checks every configuration in models/*/ with TLC and fails unless each ends as its first line says:
-# "\* expect: holds" (no invariant is violated) or "\* expect: violated" (the invariant, a Witness_ for a
-# "permits" record, is violated, so the permitted behaviour is reachable). Then, as mutation controls, checks
-# that models broken on purpose violate the invariant each break should: an invariant that a broken model
-# still satisfies checks nothing.
+# "\* expect: holds" (no invariant or property is violated) or "\* expect: violated" (the one invariant the
+# configuration names, a Witness_ for a "permits" record, is violated, so the permitted behaviour is reachable;
+# another invariant breaking does not count). Then, as mutation controls, checks that models broken on purpose
+# violate the property each break should, checked alone so that no other property can take the credit: a
+# property that a broken model still satisfies checks nothing.
 #
 #   ci/models.sh [CACHE_DIR]
 #
@@ -22,8 +23,11 @@ for cfg in "$ROOT"/models/*/*.cfg; do
     log=$(mktemp)
     (cd "$dir" && java -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -workers auto -deadlock -metadir "$(mktemp -d)" \
         -config "$(basename "$cfg")" "$(basename "$module" .tla)") > "$log" 2>&1 || true
+    invariants=$(sed -n 's/^INVARIANT //p' "$cfg")
     if grep -q 'Model checking completed. No error has been found.' "$log"; then got=holds
-    elif grep -q 'is violated' "$log"; then got=violated
+    elif [ "$expect" = violated ] && [ "$(wc -w <<< "$invariants")" -eq 1 ] \
+        && ! grep -q '^PROPERTY' "$cfg" && grep -q "Invariant $invariants is violated" "$log"; then got=violated
+    elif grep -qE 'is violated|properties were violated' "$log"; then got="a violation other than the one expected"
     else got=error; fi
     states=$(grep -oE '[0-9,]+ distinct states found' "$log" | tail -1 | cut -d' ' -f1 || true)
     name="${cfg#"$ROOT"/}"
@@ -35,21 +39,28 @@ for cfg in "$ROOT"/models/*/*.cfg; do
     rm -f "$log"
 done
 # mutate DIR CFG PROPERTY SED WHAT: the model in DIR changed by SED must violate PROPERTY (an invariant, or a
-# temporal property) under CFG.
+# temporal property, as CFG names it) when CFG's constants are checked with PROPERTY alone.
 mutate() {
-    local dir=$1 cfg=$2 prop=$3 expr=$4 tmp log mc
+    local dir=$1 cfg=$2 prop=$3 expr=$4 tmp log mc want
     tmp=$(mktemp -d)
-    cp "$ROOT/models/$dir"/*.tla "$ROOT/models/$dir/$cfg" "$tmp/"
+    cp "$ROOT/models/$dir"/*.tla "$tmp/"
     sed -i "$expr" "$tmp"/*.tla
     if [ "$(cat "$tmp"/*.tla | sha256sum)" = "$(cat "$ROOT/models/$dir"/*.tla | sha256sum)" ]; then
         echo "FAIL mutation '$expr' changed nothing"; fail=1; rm -rf "$tmp"; return
     fi
+    grep -vE '^(INVARIANT|PROPERTY) ' "$ROOT/models/$dir/$cfg" > "$tmp/$cfg"
+    if grep -qE "^PROPERTY .*\\b$prop\\b" "$ROOT/models/$dir/$cfg"; then
+        echo "PROPERTY $prop" >> "$tmp/$cfg"; want="Temporal properties were violated"
+    elif grep -qE "^INVARIANT .*\\b$prop\\b" "$ROOT/models/$dir/$cfg"; then
+        echo "INVARIANT $prop" >> "$tmp/$cfg"; want="Invariant $prop is violated"
+    else
+        echo "FAIL $cfg does not check $prop"; fail=1; rm -rf "$tmp"; return
+    fi
     mc=$(basename "$(ls "$tmp"/MC_*.tla)" .tla)
     log="$tmp/log"
-    (cd "$tmp" && java -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -workers auto -deadlock -metadir "$tmp/meta" \
+    (cd "$tmp" && java -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -workers 1 -deadlock -metadir "$tmp/meta" \
         -config "$cfg" "$mc") > "$log" 2>&1 || true
-    if grep -qE "Invariant $prop is violated|Temporal properties were violated" "$log" \
-        && { grep -q "Invariant $prop is violated" "$log" || ! grep -q "Invariant .* is violated" "$log"; }; then
+    if grep -q "$want" "$log"; then
         echo "PASS mutation caught: $prop violated when $5"
     else
         echo "FAIL mutation not caught: $prop still holds when $5"; tail -20 "$log"; fail=1
@@ -58,12 +69,32 @@ mutate() {
 }
 mutate device forbids.cfg EFA_CQD_001 '/^RxComplete(o) ==/,/^$/{/AllPlaced(o)/d}' \
     "a write's remote completion may come before its data has landed"
-mutate device forbids.cfg EFA_RMA_002 '/^Ack(o) ==/,/^$/{/AllPlaced(o)/d}' \
+mutate device forbids.cfg AckAfterPlaced '/^Ack(o) ==/,/^$/{/AllPlaced(o)/d}' \
     "the target may acknowledge an operation before it took the whole of it in"
+mutate device forbids.cfg EFA_RMA_002 '/^Ack(o) ==/,/^$/{/AllPlaced(o)/d}' \
+    "the target may acknowledge an operation before it took the whole of it in, so a later one can land first"
 mutate provider small.cfg EFA_MSG_001 's/^        IF id = exp THEN$/        IF TRUE THEN/' \
     "the receiver hands a message up as soon as it arrives"
 mutate provider small.cfg AllDelivered 's/^    IF e % W = 0 THEN/    IF FALSE THEN/' \
     "the overflow list is never moved back into the window"
-mutate provider wrap.cfg NeverAlready 's/^Signed(d) == .*/Signed(d) == d % M/' \
+mutate provider wrap.cfg NeverAlready 's/^Gt(x, y) == .*/Gt(x, y) == x > y/; s/^Ge(x, y) == .*/Ge(x, y) == x >= y/' \
     "msg_ids are compared as unsigned numbers, so the ones after the wrap read as processed"
+# The same mutation where msg_ids do not wrap must not be caught: what is caught above is the wrap.
+unwrapped() {
+    local tmp
+    tmp=$(mktemp -d)
+    cp "$ROOT/models/provider"/*.tla "$tmp/"
+    sed -i 's/^Gt(x, y) == .*/Gt(x, y) == x > y/; s/^Ge(x, y) == .*/Ge(x, y) == x >= y/' "$tmp"/ReorderBuffer.tla
+    grep -vE '^(INVARIANT|PROPERTY) ' "$ROOT/models/provider/small.cfg" > "$tmp/small.cfg"
+    echo "INVARIANT NeverAlready" >> "$tmp/small.cfg"
+    (cd "$tmp" && java -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -workers 1 -deadlock -metadir "$tmp/meta" \
+        -config small.cfg MC_ReorderBuffer) > "$tmp/log" 2>&1 || true
+    if grep -q 'No error has been found' "$tmp/log"; then
+        echo "PASS unsigned comparison is harmless while msg_ids do not wrap, so the wrap is what the mutation tests"
+    else
+        echo "FAIL unsigned comparison breaks NeverAlready even without a wrap"; tail -20 "$tmp/log"; fail=1
+    fi
+    rm -rf "$tmp"
+}
+unwrapped
 exit "$fail"
