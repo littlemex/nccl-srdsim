@@ -14,6 +14,7 @@
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <ftw.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stddef.h>
@@ -60,15 +61,15 @@ void sd_log(const char *fmt, ...)
  *
  * The provider reads the driver name, the PCI address and the verbs ABI
  * version from sysfs, below SYSFS_PATH as rdma-core does. The stand-in
- * writes a small tree of its own and, when SYSFS_PATH is not set, points
- * SYSFS_PATH at it.
+ * writes a small tree of its own in a new private directory, points
+ * SYSFS_PATH at it, and removes it when the process that made it exits.
+ * Processes it starts inherit SYSFS_PATH and use the same tree, which a
+ * marker file names as the stand-in's; two runs never share one. A
+ * SYSFS_PATH set to any other tree is refused, since the provider would
+ * read that tree and not the devices the stand-in offers.
  */
 
-/*
- * Several processes build the same tree at once (a test forks, or two ranks start together), and each
- * may be reading what another is writing, so every file and link is made under a private name and
- * renamed into place, which replaces it in one step.
- */
+/* Every file and link is made under a private name and renamed into place, so no reader sees half of one. */
 static int write_file(const char *path, const char *text)
 {
 	char tmp[1100];
@@ -182,18 +183,48 @@ static int identify(void)
 	return n;
 }
 
+#define SD_SYSFS_MARKER "srdsim-device-tree"
+
+static pid_t sysfs_owner;
+
+static int rm_entry(const char *path, const struct stat *st, int flag, struct FTW *ftw)
+{
+	(void)st; (void)flag; (void)ftw;
+	return remove(path);
+}
+
+static void sysfs_remove(void)
+{
+	/* a forked child that exits leaves the tree to the process that made it */
+	if (getpid() == sysfs_owner && *sysfs_root)
+		nftw(sysfs_root, rm_entry, 16, FTW_DEPTH | FTW_PHYS);
+}
+
 static const char *sysfs_tree(int ndev)
 {
 	char p[1024], t[1024];
-	const char *tmp = getenv("TMPDIR");
+	const char *tmp = getenv("TMPDIR"), *set = getenv("SYSFS_PATH");
 	int i;
 
-	if (!*sysfs_root &&
-	    snprintf(sysfs_root, sizeof(sysfs_root), "%s/srdsim-sysfs-%u",
-		     tmp && *tmp ? tmp : "/tmp", (unsigned)getuid()) >= (int)sizeof(sysfs_root)) {
+	if (set && *set) {
+		struct stat st;
+
+		snprintf(p, sizeof(p), "%s/" SD_SYSFS_MARKER, set);
+		if (strlen(set) >= sizeof(sysfs_root) || lstat(p, &st) || !S_ISREG(st.st_mode) ||
+		    st.st_uid != getuid()) {
+			dlog("SYSFS_PATH=%s is not a device tree the stand-in made; unset it", set);
+			return NULL;
+		}
+		snprintf(sysfs_root, sizeof(sysfs_root), "%s", set);
+		return sysfs_root;	/* made by the process that started this one */
+	}
+	if (snprintf(sysfs_root, sizeof(sysfs_root), "%s/srdsim-sysfs-XXXXXX", tmp && *tmp ? tmp : "/tmp") >=
+	    (int)sizeof(sysfs_root) || !mkdtemp(sysfs_root)) {
 		*sysfs_root = '\0';
 		return NULL;
 	}
+	sysfs_owner = getpid();
+	atexit(sysfs_remove);
 	snprintf(p, sizeof(p), "%s/class/infiniband_verbs", sysfs_root);
 	snprintf(t, sizeof(t), "%s/bus/pci/drivers/efa", sysfs_root);
 	if (mkdirs(p) || mkdirs(t))
@@ -209,10 +240,12 @@ static const char *sysfs_tree(int ndev)
 			return NULL;
 		snprintf(p, sizeof(p), "%s/vendor", dev);
 		snprintf(t, sizeof(t), "0x%04x\n", SD_VENDOR_ID);
-		write_file(p, t);
+		if (write_file(p, t))
+			return NULL;
 		snprintf(p, sizeof(p), "%s/device", dev);
 		snprintf(t, sizeof(t), "0x%04x\n", SD_VENDOR_PART_ID);
-		write_file(p, t);
+		if (write_file(p, t))
+			return NULL;
 		snprintf(p, sizeof(p), "%s/driver", dev);
 		snprintf(t, sizeof(t), "%s/bus/pci/drivers/efa", sysfs_root);
 		if (link_to(t, p))
@@ -224,10 +257,12 @@ static const char *sysfs_tree(int ndev)
 		if (link_to(dev, p))
 			return NULL;
 	}
-	if (!getenv("SYSFS_PATH")) {
-		setenv("SYSFS_PATH", sysfs_root, 0);
-		dlog("SYSFS_PATH=%s", sysfs_root);
-	}
+	/* last, so a process started from this one finds the tree whole or not at all */
+	snprintf(p, sizeof(p), "%s/" SD_SYSFS_MARKER, sysfs_root);
+	if (write_file(p, "\n"))
+		return NULL;
+	setenv("SYSFS_PATH", sysfs_root, 1);
+	dlog("SYSFS_PATH=%s", sysfs_root);
 	return sysfs_root;
 }
 
@@ -273,6 +308,10 @@ static int make_devices(void)
 		struct sd_device *d = calloc(1, sizeof(*d));
 
 		if (!d) {
+			while (i-- > 0) {
+				free(devices[i]);
+				devices[i] = NULL;
+			}
 			errno = ENOMEM;
 			return -1;
 		}
@@ -363,6 +402,14 @@ EXPORT int ibv_close_device(struct ibv_context *c)
 	struct sd_context *sc = ctx_of(c);
 
 	dlog("close_device ctx %p", (void *)c);
+	pthread_mutex_lock(&sc->lock);
+	if (sc->qps || sc->mrs || sc->ahs) {
+		pthread_mutex_unlock(&sc->lock);
+		/* freeing it would leave those objects pointing at freed memory */
+		dlog("close_device ctx %p -> EBUSY: QPs, MRs or AHs remain", (void *)c);
+		return EBUSY;
+	}
+	pthread_mutex_unlock(&sc->lock);
 	sd_agent_stop(sc);
 	if (c->cmd_fd >= 0)
 		close(c->cmd_fd);
@@ -425,7 +472,12 @@ static int sd_query_port(struct ibv_context *c, uint8_t port, struct ibv_port_at
 #undef ibv_query_port
 EXPORT int ibv_query_port(struct ibv_context *c, uint8_t port, struct _compat_ibv_port_attr *a)
 {
-	return sd_query_port(c, port, (struct ibv_port_attr *)a, sizeof(struct ibv_port_attr));
+	/*
+	 * This symbol is for callers built with the older, smaller struct, which rdma-core keeps as
+	 * _compat_ibv_port_attr (libibverbs/verbs.c, not installed): struct ibv_port_attr up to link_layer and
+	 * flags, without the fields added since. Only that much is theirs to write.
+	 */
+	return sd_query_port(c, port, (struct ibv_port_attr *)a, offsetof(struct ibv_port_attr, port_cap_flags2));
 }
 
 EXPORT int ibv_query_gid(struct ibv_context *c, uint8_t port, int index, union ibv_gid *gid)
@@ -582,6 +634,16 @@ EXPORT int efadv_query_mr(struct ibv_mr *ibvmr, struct efadv_mr_attr *attr, uint
 
 /* ---- AH ------------------------------------------------------------------- */
 
+static bool ahn_live(struct sd_context *sc, uint16_t ahn)
+{
+	struct sd_ah *a;
+
+	for (a = sc->ahs; a; a = a->next)
+		if (a->ahn == ahn)
+			return true;
+	return false;
+}
+
 EXPORT struct ibv_ah *ibv_create_ah(struct ibv_pd *pd, struct ibv_ah_attr *attr)
 {
 	struct sd_context *sc = ctx_of(pd->context);
@@ -607,7 +669,14 @@ EXPORT struct ibv_ah *ibv_create_ah(struct ibv_pd *pd, struct ibv_ah_attr *attr)
 		for (o = sc->ahs; o; o = o->next)
 			if (o->ah.pd == pd && !memcmp(o->gid.raw, a->gid.raw, sizeof(a->gid.raw)))
 				break;
-		a->ahn = o ? o->ahn : sc->next_ahn++;
+		if (o) {
+			a->ahn = o->ahn;
+		} else {
+			/* 0xffff means "no AH" in a completion; a number still in use is skipped */
+			do {
+				a->ahn = sc->next_ahn++;
+			} while (a->ahn == 0 || a->ahn == 0xffff || ahn_live(sc, a->ahn));
+		}
 	}
 	a->next = sc->ahs;
 	sc->ahs = a;
