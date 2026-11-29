@@ -8,7 +8,8 @@
     tools/hwloc_xml.py --numa-nodes PROFILE
 
 The first form writes what HWLOC_XMLFILE loads: one package and NUMA node per NUMA node of the profile,
-and under each, one PCI root per device of that node with the bridges the profile lists, the device last
+and under each, the PCI roots and bridges the profile lists for that node's devices, each once, so that
+devices the profile puts behind the same bridge share it, and every device below the last bridge of its path
 (an EFA device with its rdmap OS device, a GPU with nothing below it). CPUs are two cores per package,
 standing for however many the machine has: what this file is for is which devices share a NUMA node and
 which bridges, not how many CPUs there are.
@@ -46,6 +47,53 @@ def bus_of(addr):
     return int(addr.split(":")[1], 16)
 
 
+def tree(devices):
+    """The PCI tree below one NUMA node: {root: {bridge: {...}}}, with each device under the last bridge of its
+    path in the key "": devices that the profile puts behind the same bridge share it."""
+    t = {}
+    for d in devices:
+        node = t
+        for b in d["path"]:
+            node = node.setdefault(b, {})
+        node.setdefault("", []).append(d)
+    return t
+
+
+def buses(node):
+    """Every bus number below node: its devices' and its bridges'."""
+    out = [bus_of(d["bus"]) for d in node.get("", [])]
+    for k, v in node.items():
+        if k:
+            out += [bus_of(k)] + buses(v)
+    return out
+
+
+def emit(w, depth, node, level):
+    """The bridges and devices of node, one object each, nested as the profile's paths nest them."""
+    for b, below in ((k, v) for k, v in node.items() if k):
+        under = buses(below)
+        children = [bus_of(k) for k in below if k] + [bus_of(d["bus"]) for d in below.get("", [])]
+        rng = f"{b.split(':')[0]}:[{min(children):02x}-{max(under):02x}]"
+        if level == 0:
+            w.open(depth, {"type": "Bridge", "gp_index": w.gp_index(), "bridge_type": "0-1", "depth": 0,
+                           "bridge_pci": f"{b.split(':')[0]}:[{bus_of(b):02x}-{max(under):02x}]"})
+        else:
+            w.open(depth, {"type": "Bridge", "gp_index": w.gp_index(), "bridge_type": "1-1", "depth": level,
+                           "bridge_pci": rng, "pci_busid": b, "pci_type": "0604 [1d0f:0200] [1d0f:0200] 00",
+                           "pci_link_speed": "15.753846"})
+        emit(w, depth + 1, below, level + 1)
+        w.close(depth)
+    for d in node.get("", []):
+        ids = f"[{d['vendor']:04x}:{d['device']:04x}]"
+        w.open(depth, {"type": "PCIDev", "gp_index": w.gp_index(), "pci_busid": d["bus"],
+                       "pci_type": f"{CLASS[d['kind']]} {ids} {ids} 00", "pci_link_speed": "15.753846"},
+               close=d["kind"] != "efa")
+        if d["kind"] == "efa":
+            w.open(depth + 1, {"type": "OSDev", "gp_index": w.gp_index(), "name": d["name"], "osdev_type": 3},
+                   close=True)
+            w.close(depth)
+
+
 def write(profile):
     p = tomllib.load(open(profile, "rb"))
     nodes = p["numa_nodes"]
@@ -71,31 +119,7 @@ def write(profile):
             w.open(3, {"type": "Core", "os_index": 2 * n + c, **one, "gp_index": w.gp_index()})
             w.open(4, {"type": "PU", "os_index": 2 * n + c, **one, "gp_index": w.gp_index()}, close=True)
             w.close(3)
-        for d in (d for d in p["device"] if d["numa"] == n):
-            root, bridges = d["path"][0], d["path"][1:]
-            dev_bus = bus_of(d["bus"])
-            depth = 3
-            w.open(depth, {"type": "Bridge", "gp_index": w.gp_index(), "bridge_type": "0-1", "depth": 0,
-                           "bridge_pci": f"{root.split(':')[0]}:[{bus_of(root):02x}-{dev_bus:02x}]"})
-            for i, b in enumerate(bridges):
-                secondary = bus_of(bridges[i + 1]) if i + 1 < len(bridges) else dev_bus
-                depth += 1
-                w.open(depth, {"type": "Bridge", "gp_index": w.gp_index(), "bridge_type": "1-1", "depth": i + 1,
-                               "bridge_pci": f"{b.split(':')[0]}:[{secondary:02x}-{dev_bus:02x}]",
-                               "pci_busid": b, "pci_type": "0604 [1d0f:0200] [1d0f:0200] 00",
-                               "pci_link_speed": "15.753846"})
-            depth += 1
-            ids = f"[{d['vendor']:04x}:{d['device']:04x}]"
-            w.open(depth, {"type": "PCIDev", "gp_index": w.gp_index(), "pci_busid": d["bus"],
-                           "pci_type": f"{CLASS[d['kind']]} {ids} {ids} 00", "pci_link_speed": "15.753846"},
-                   close=d["kind"] != "efa")
-            if d["kind"] == "efa":
-                w.open(depth + 1, {"type": "OSDev", "gp_index": w.gp_index(), "name": d["name"],
-                                   "osdev_type": 3}, close=True)
-                w.close(depth)
-            while depth > 3:
-                depth -= 1
-                w.close(depth)
+        emit(w, 3, tree(d for d in p["device"] if d["numa"] == n), 0)
         w.close(2)
     w.close(1)
     w.lines.append("</topology>")
