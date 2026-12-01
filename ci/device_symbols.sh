@@ -7,14 +7,26 @@
 #   ci/device_symbols.sh LIBFABRIC_SO DEVICE_DIR
 set -euo pipefail
 [ $# -eq 2 ] || { echo "usage: $0 LIBFABRIC_SO DEVICE_DIR" >&2; exit 2; }
+# objdump -T gives an undefined symbol without a binding column, so *UND* is matched anywhere in the line.
 want=$(nm -D --undefined-only "$1" | awk '{print $NF}' | grep -E '^(ibv_|efadv_)' | sort -u)
 have=$(for l in "$2/libibverbs.so.1" "$2/libefa.so.1"; do
-    objdump -T "$l" | awk '$4 != "*UND*" && $NF ~ /^(ibv_|efadv_)/ {print $NF "@" $(NF-1)}'
+    objdump -T "$l" | awk '!/\*UND\*/ && $NF ~ /^(ibv_|efadv_)/ {print $NF "@" $(NF-1)}'
 done | sort -u)
 missing=$(comm -23 <(echo "$want") <(echo "$have"))
 if [ -n "$missing" ]; then
     echo "the stand-in does not define what $1 links against:"
     echo "$missing"
+    exit 1
+fi
+# libefa.so.1 must only pass efadv calls on to libibverbs.so.1: a definition there of any of the stand-in's own
+# functions or data, exported or not, would be a second copy of the device's state. The symbol table is read, not
+# the exports, since a hidden copy is the one that splits the state; the stand-in is built with it.
+nm "$2/libefa.so.1" > /dev/null 2>&1 && [ -n "$(nm "$2/libefa.so.1" | grep -m1 ' efadv_')" ] \
+    || { echo "libefa.so.1 has no symbol table to check"; exit 1; }
+extra=$(nm --defined-only "$2/libefa.so.1" | awk '$3 ~ /^(ibv_|sd_|create_|cq_|qp_|agent_|trace|devices|ids$)/ {print $3}')
+if [ -n "$extra" ]; then
+    echo "libefa.so.1 defines more than the efadv calls:"
+    echo "$extra"
     exit 1
 fi
 echo "the stand-in defines all $(echo "$want" | wc -l) libibverbs and libefa symbols $1 links against"
