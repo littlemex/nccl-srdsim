@@ -21,7 +21,8 @@ FEATURES := \
 	-DSD_HAVE_IBV_QUERY_QP_DATA_IN_ORDER=$(call probe,int f(struct ibv_qp *q) { return ibv_query_qp_data_in_order(q, IBV_WR_SEND, 0); }) \
 	-DSD_HAVE_EFADV_QP_FLAGS=$(call probe,int f(struct efadv_qp_init_attr *a) { return a->flags & EFADV_QP_FLAGS_UNSOLICITED_WRITE_RECV; })
 
-SOURCES := $(addprefix $(SRC),device.c queue.c device.h profile.h libibverbs.map libefa.map)
+VERBS_SRC := $(addprefix $(SRC),device.c cq.c qp.c agent.c trace.c)
+SOURCES := $(VERBS_SRC) $(addprefix $(SRC),efadv.c device.h queue.h profile.h libibverbs.map libefa.map)
 
 ALL_CFLAGS := $(CFLAGS) $(MUTATION) -std=gnu11 -fPIC -Wall -Wextra -Werror -fvisibility=hidden $(FEATURES)
 
@@ -32,11 +33,12 @@ $(OUT):
 
 $(OUT)/libibverbs.so.1: $(SOURCES) | $(OUT)
 	$(CC) $(ALL_CFLAGS) -shared -Wl,-soname,libibverbs.so.1 -Wl,--version-script=$(SRC)libibverbs.map \
-		-o $@ $(SRC)device.c $(SRC)queue.c -lpthread
+		-o $@ $(VERBS_SRC) -lpthread
 
+# libefa.so.1 holds only the efadv calls and passes each to libibverbs.so.1 (efadv.c), so the two share one state.
 $(OUT)/libefa.so.1: $(SOURCES) | $(OUT)
 	$(CC) $(ALL_CFLAGS) -shared -Wl,-soname,libefa.so.1 -Wl,--version-script=$(SRC)libefa.map \
-		-o $@ $(SRC)device.c $(SRC)queue.c -lpthread
+		-o $@ $(SRC)efadv.c -ldl
 
 features:
 	@echo $(FEATURES)
