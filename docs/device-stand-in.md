@@ -1,0 +1,72 @@
+# The device stand-in
+
+**English** | [日本語](device-stand-in.ja.md)
+
+`src/device` builds `libibverbs.so.1` and `libefa.so.1`, two libraries that take the place of rdma-core's on a host with no EFA device. The efa provider of an unmodified libfabric loads them as it would load rdma-core's, finds EFA devices, and moves data through them between processes of one host, reordering it as SRD may. Code above libfabric, such as fabtests and the efa provider's own unit tests, then runs on the real efa provider without the hardware, and NIXL's choice of EFA devices can be checked on a recorded machine layout.
+
+This differs from [the libfabric provider](libfabric-provider.md): that one replaces the efa provider, this one keeps it and replaces what is below it. What either can show is bounded by what it replaces.
+
+## Building and running
+
+```bash
+make -C src/device OUT="$HOME/srdsim-device"
+export LD_LIBRARY_PATH="$HOME/srdsim-device:$LIBFABRIC_PREFIX/lib"
+export FI_EFA_ENABLE_SHM_TRANSFER=0
+fi_info -p efa
+```
+
+`LIBFABRIC_PREFIX` is a libfabric built with the efa provider (`--enable-efa=yes`). The build needs the verbs and efadv headers (`libibverbs-dev`). The Makefile probes those headers for five optional verbs and efadv calls and builds the stand-in's versions of the ones present, so that it matches a provider built against the same headers; `make -C src/device features` prints the result, and `ci/device_symbols.sh` checks that every verbs and efadv symbol a given provider binary imports is defined. `FI_EFA_ENABLE_SHM_TRANSFER=0` keeps two processes of one host on the device, not on shared memory.
+
+CI runs it under the libfabric release `versions.env` pins, and only that one.
+
+## Settings
+
+| Variable | Default | Effect |
+|---|---|---|
+| `SRDSIM_DEVICE_COUNT` | `1` | How many EFA devices there are (at most 32), when `SRDSIM_DEVICE_PCI` is not set |
+| `SRDSIM_DEVICE_PCI` | `0000:00:10.0`, `0000:00:11.0`, ... | The devices' PCI addresses, comma separated; also says how many there are |
+| `SRDSIM_DEVICE_NAMES` | `srdsim0`, `srdsim1`, ... | The devices' names, comma separated, in the same order |
+| `SRDSIM_MODE` | `srd` | `srd`: each device context sends its queued work, and the chunks of each RDMA operation, in a random order within a window. `inorder`: in the order they were queued |
+| `SRDSIM_SEED` | from the process id | The seed of each context's `srd` choices. The choices also depend on timing, so a seed does not replay a run exactly |
+| `SRDSIM_RUN_DIR` | `/tmp/srdsim-EUID` | The directory of the QP sockets, at most 79 bytes. Processes reach each other only through the same one, so two runs of one user that must not meet set different ones |
+| `SRDSIM_EFA_DEVICE_CAPS` | see `profile.h` | The efadv device capability bits reported |
+| `SRDSIM_DEVICE_LOG` | unset | Log the verbs calls that create, change or destroy objects, and every frame, to stderr |
+| `SRDSIM_DEVICE_STATS` | unset | Append one line per device context at close: frames handled, frames that overtook an earlier operation of the same QP to the same destination, and chunks drawn out of order |
+| `SRDSIM_DEVICE_TRACE` | unset | Write the trace that `tools/trace_check.py` checks against the device model |
+
+`tools/hwloc_xml.py --device-pci PROFILE` and `--device-names PROFILE` give the values that put the devices of a machine in `profiles/` at that machine's addresses and names.
+
+## How it works
+
+Each device context has one thread, the agent, that does what the hardware does on its own: it sends the frames of posted work, places incoming sends in posted receives and incoming RDMA in registered memory, answers reads, and writes completions. Every QP owns an AF_UNIX datagram socket, a file named by its device and QP number in `SRDSIM_RUN_DIR`.
+
+- **Order.** Under `srd`, the next frame is drawn from the first 16 queued items, and the next chunk of an RDMA operation (32 KiB each) from its first 16 unsent chunks. Messages between two QPs, and the chunks of one operation, therefore arrive out of order, as SRD allows.
+- **Memory.** Every local SGE and remote range is checked against an MR of the QP's protection domain that allows the access, and translated through the MR's IOVA. The memory an SGE names is read when its frame leaves, not when the work was posted, so a buffer changed before it was sent arrives changed, as it would from a device; inline data is copied when it is posted, as its definition requires. A read's answer reads the target's memory through its key, chunk by chunk. DMA-BUF registration (`ibv_reg_dmabuf_mr`) is not supported.
+- **Completions.** They follow rdma-core's libefa: `vendor_err` is the device status, a completed RDMA read reads as `IBV_WC_SEND`, `slid` is the receiver's AH number for the sender or `0xffff`, and the source GID is given only when `slid` is `0xffff`. Posting follows libefa's checks: a send needs the QP in RTS (or SQD), every WR must be signaled unless `sq_sig_all` is set, only `IBV_SEND_SIGNALED` and `IBV_SEND_INLINE` are accepted, and a full queue says `ENOMEM`. Sends are posted through `ibv_wr_*`, as the efa provider does; `ibv_post_send` returns `EOPNOTSUPP`.
+- **Isolation.** `SRDSIM_RUN_DIR` is created with mode `0700` and used only if this user owns it and no one else can enter it, so another user can neither bind a QP's name nor send to one. A frame must also come from the socket of the QP it names as its source, from a process of the same user. The sysfs tree the provider reads is made in a private directory by the first process that needs it, used by the processes it starts, and removed when that first process exits normally. A `SYSFS_PATH` that points elsewhere is refused.
+
+## What it does not do
+
+- **No loss, duplication or delay of its own.** Frames reorder but arrive once. A send that finds no posted receive waits for one with no limit, and so does the completion of a write with immediate data. The provider's retransmission, RNR and timeout paths are therefore not exercised, although the capability bits report RNR retry.
+- **A full CQ drops completions.** An entry that does not fit is counted as an overrun and lost, as the stand-in's log reports; the trace then has no completion for it, which trace validation rejects.
+- **No direct data path.** `efadv_query_cq` and `efadv_query_qp_wqs`, where the headers have them, return `EOPNOTSUPP`, so the provider's `efa-direct` data path, which writes the device's queue rings itself, never runs. Tests on the `efa-direct` fabric exercise the paths that go through verbs calls.
+- **UD QPs move no data.** They can be created and destroyed, which the `efa-dgram` fabric's setup needs, but their receives would start with a GRH and their delivery is unreliable, neither of which is modelled.
+- **One host.** QPs reach each other through one directory of one host.
+- **Assumed values.** The limits and statuses marked `assumed` in `profile.h` and in the code (for example the status of a send to a QP nobody listens on) have no hardware record yet ([#81](https://github.com/littlemex/nccl-srdsim/issues/81)). A test whose result depends on one of them checks the stand-in's choice, not the device's.
+
+## How it is checked
+
+All of these run in CI on a host with no EFA device. Those whose passing could come from the stand-in doing nothing come with a control that must fail.
+
+| Check | What it shows | Control |
+|---|---|---|
+| `ci/efa_unit_tests.sh`: libfabric's efa unit tests | The provider's object lifecycle and error handling run on the stand-in. This build of libfabric replaces the provider's data path with the tests' stubs, so these tests say nothing about data movement. Every failure and skip must be one `tests/efa_unit/expected` or `tests/efa_unit/skipped` lists with its reason, every registered test must run, and a crash or a timeout fails the run | Without the stand-in only the tests in `tests/efa_unit/device_free` pass; a stand-in that reports a CQ in use as destroyed turns exactly the upstream test of that rule from passing to failing |
+| `ci/efa_fabtests.sh`: fabtests with `-v` | Messages, tagged messages, RMA writes, writes with data and reads move correct data through the unmodified provider on the `efa` fabric; messages, writes and reads on `efa-direct`. This project's own provider tests (`test_fi_transfer`, `test_fi_multipeer`) run on it too | |
+| `tests/device/msg_order.c` | Every receive holds the message sent in that place, whole (EFA-MSG-001), while the stand-in's counter shows it reordered them | A provider built not to restore the order fails with the test's out-of-order exit status under `srd` and passes under `inorder` |
+| 1 MiB writes under `srd` | 1 MiB writes check (`-v`) while the stand-in's counter shows chunks drawn out of order | A target that places each chunk where the next in order would go fails under `srd` and passes under `inorder` |
+| Trace validation (`tools/trace_check.py`) | The order of the stand-in's events for sends and writes is a behaviour of `models/device/SrdDevice.tla`, and every operation checked finished | A trace with one write's acknowledgement moved before its last placement, and a stand-in that acknowledges writes early, are rejected at an acknowledgement |
+| Other-user check | A client run as another user is refused this user's QP directory, and the transfer does not complete. Runs only with passwordless sudo | |
+| `ci/nixl_topology.sh` | NIXL's choice of EFA devices for each GPU, at the NIXL commits `versions.env` names, on the machine layouts in `profiles/`, and the rails its rail manager makes, compared with what libfabric offers for NIXL's hints. No data moves through NIXL here | With the EFA devices' NUMA nodes exchanged, the choice must follow |
+| `ci/models.sh` | The device model's forbids-invariants hold and its permits-witnesses are reachable; the provider's reorder buffer model delivers in order and strands nothing | Each guard removed on purpose breaks the property it protects, checked alone |
+
+What trace validation covers is narrower than its name: it checks that the order of the events the stand-in reports (post, place, match, acknowledgement, completion) is one the model allows, for the first 40 sends and writes of each sending and receiving QP, leaving out reads and operations that ended in an error, and requires each checked operation's completions. It does not see the data or the completion's fields. The model's guarantees are inputs taken from the records in `spec/efa.toml`, not results about hardware.

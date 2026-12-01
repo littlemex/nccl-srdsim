@@ -20,7 +20,7 @@ NCCL's GIN proxy backend (`NCCL_GIN_TYPE=2`) routes every device-initiated put, 
 | Contract violations injected on purpose, to show a test can fail | Libraries built on NVSHMEM |
 | | Wire encoding, doorbells, PCIe ordering, and anything measured in seconds |
 
-Code that reaches EFA through libfabric rather than NCCL's RMA interface, such as aws-ofi-nccl and NIXL's libfabric backend, is served by a second front end, a libfabric provider named `efa`. It is being built; what it does so far is in [docs/libfabric-provider.md](docs/libfabric-provider.md).
+Code that reaches EFA through libfabric rather than NCCL's RMA interface, such as aws-ofi-nccl and NIXL's libfabric backend, is served by a second front end, a libfabric provider named `efa`. It is being built; what it does so far is in [docs/libfabric-provider.md](docs/libfabric-provider.md). A third, below libfabric, keeps the real efa provider and replaces the EFA device itself: [docs/device-stand-in.md](docs/device-stand-in.md).
 
 ## Delivery modes
 
