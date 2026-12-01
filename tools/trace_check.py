@@ -3,6 +3,7 @@
 """Checks a device stand-in trace against models/device/SrdDevice.tla.
 
     tools/trace_check.py TRACE TLA2TOOLS_JAR [--max-ops N] [--require KIND]... [--explain]
+    tools/trace_check.py --ack-early TRACE EDITED
 
 TRACE is what the stand-in wrote under SRDSIM_DEVICE_TRACE (the format is described in src/device/trace.c).
 It is split by pair of sending and receiving QP; in each pair, reads (which the model does not have) and
@@ -20,6 +21,11 @@ given with --require (send or write) is among the operations checked.
 With --explain, a pair that is not a behaviour of the model is replayed again on ever shorter prefixes to
 find the first event the model does not allow, which is printed as "stuck at event K: ACTION of operation
 ID" (ID as in the trace), so a test can tell which step was rejected.
+
+--ack-early writes EDITED, a copy of TRACE in which the acknowledgement of the first write posted that travels as
+several packets is moved to just before its last placement, its transmit completion left after it, so that only
+the acknowledgement is out of place. It prints the line a check of EDITED with --explain must print for that
+write, as a regular expression. It is the negative control of trace validation.
 
 Exits 0 when the run passes, 1 when it does not, 2 on a malformed trace.
 """
@@ -146,7 +152,25 @@ def check_pair(jar, name, pair, explain):
     return True, f"{name}: {size}, a behaviour of the model"
 
 
+def ack_early(path, out):
+    """Moves one multi-packet write's acknowledgement before its last placement; the expected rejection."""
+    lines = open(path).read().splitlines()
+    f = [line.split() for line in lines]
+    key = next((tuple(x[1:4]) for x in f if x and x[0] == "post" and x[4] == "write" and int(x[5]) > 1), None)
+    if key is None:
+        print(f"{path}: no write of several packets to edit", file=sys.stderr)
+        return 2
+    ack = next(i for i, x in enumerate(f) if x and x[0] == "ack" and tuple(x[1:4]) == key)
+    last = max(i for i, x in enumerate(f) if x and x[0] == "place" and tuple(x[1:4]) == key)
+    lines.insert(last, lines.pop(ack))
+    open(out, "w").write("\n".join(lines) + "\n")
+    print(f"^FAIL {key[0]} -> {key[1]}: .*stuck at event [0-9]*: ack of operation {key[2]}$")
+    return 0
+
+
 def main(argv):
+    if len(argv) == 4 and argv[1] == "--ack-early":
+        return ack_early(argv[2], argv[3])
     args, max_ops, require, explain = [], 40, set(), False
     it = iter(argv[1:])
     for a in it:

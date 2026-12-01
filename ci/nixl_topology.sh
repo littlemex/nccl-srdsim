@@ -8,7 +8,7 @@
 # The machine's layout reaches NIXL from both of its sources: hwloc reads the profile as XML
 # (HWLOC_XMLFILE, written by tools/hwloc_xml.py), and the efa provider of the libfabric in LIBFABRIC_PREFIX
 # reports the device stand-in's EFA devices at the profile's PCI addresses and names. libnuma is answered
-# from the profile too (tests/nixl/topology_harness.cpp), as NIXL's own topology test does. NIXL's topology
+# from the profile too (tests/nixl/numa_profile.cpp), as NIXL's own topology test does. NIXL's topology
 # code is compiled alone, with its logging replaced by tests/nixl/shim. Needs g++, libhwloc-dev and
 # libnuma-dev.
 #
@@ -44,7 +44,7 @@ for commit in $NIXL_COMMITS; do
     s=$src/src
     g++ -std=c++20 -O1 -I"$ROOT/tests/nixl/shim" -I"$s/utils" -I"$s/api/cpp" -I"$s/infra" -I"$s/core" -I"$LF/include" \
         "$s/utils/libfabric/libfabric_topology.cpp" "$s/utils/libfabric/libfabric_common.cpp" \
-        "$ROOT/tests/nixl/topology_harness.cpp" \
+        "$ROOT/tests/nixl/topology_harness.cpp" "$ROOT/tests/nixl/numa_profile.cpp" \
         -Wl,--wrap=numa_max_node,--wrap=numa_num_configured_nodes,--wrap=numa_distance \
         -L"$LF/lib" -lfabric -lhwloc -lnuma -o "$WORK/topology-${commit:0:12}" > "$WORK/build-${commit:0:12}.log" 2>&1 \
         || { echo "FAIL building NIXL ${commit:0:12}'s topology"; grep -m5 error "$WORK/build-${commit:0:12}.log"; fail=1; }
@@ -54,7 +54,7 @@ for commit in $NIXL_COMMITS; do
         -I"$s/infra" -I"$s/core" -I"$s" -I"$LF/include" $(find "$s/utils/serdes" -name '*.cpp') \
         "$s/utils/libfabric/libfabric_topology.cpp" "$s/utils/libfabric/libfabric_common.cpp" \
         "$s/utils/libfabric/libfabric_rail_manager.cpp" "$s/utils/libfabric/libfabric_rail.cpp" $dmabuf \
-        "$ROOT/tests/nixl/rails_harness.cpp" \
+        "$ROOT/tests/nixl/rails_harness.cpp" "$ROOT/tests/nixl/numa_profile.cpp" \
         -Wl,--wrap=numa_max_node,--wrap=numa_num_configured_nodes,--wrap=numa_distance \
         -L"$LF/lib" -lfabric -lhwloc -lnuma -lpthread -o "$WORK/rails-${commit:0:12}" > "$WORK/build-rails-${commit:0:12}.log" 2>&1 \
         || { echo "FAIL building NIXL ${commit:0:12}'s rail manager"; grep -m5 error "$WORK/build-rails-${commit:0:12}.log"; fail=1; }
@@ -63,68 +63,26 @@ done
 # run PROFILE SWAP COMMIT OUT: the harness's MAP lines for every GPU of PROFILE, with the EFA devices' NUMA
 # nodes exchanged when SWAP is 1.
 run() {
-    local profile=$1 swap=$2 commit=$3 out=$4 p
-    p=$WORK/profile.toml
-    python3 - "$profile" "$swap" "$p" <<'PY'
-import sys, tomllib
-src, swap, dst = sys.argv[1], sys.argv[2] == "1", sys.argv[3]
-text = open(src).read()
-if swap:
-    d = tomllib.loads(text)
-    numas = [x["numa"] for x in d["device"] if x["kind"] == "efa"]
-    lines, efa, i = text.splitlines(), False, 0
-    for n, l in enumerate(lines):
-        if l.startswith("kind = "):
-            efa = l == 'kind = "efa"'
-        if efa and l.startswith("numa = "):
-            lines[n] = f"numa = {numas[::-1][i]}"
-            i += 1
-    text = "\n".join(lines) + "\n"
-    # the edit is line by line, so check it did what it says on the parsed result
-    got = [x["numa"] for x in tomllib.loads(text)["device"] if x["kind"] == "efa"]
-    if got != numas[::-1] or got == numas:
-        sys.exit(f"exchanging the EFA devices' NUMA nodes in {src} gave {got} from {numas}: no control")
-open(dst, "w").write(text)
-PY
-    python3 "$ROOT/tools/hwloc_xml.py" "$p" > "$WORK/topology.xml"
-    local gpus
-    gpus=$(python3 -c 'import sys,tomllib; print(" ".join(d["bus"] for d in tomllib.load(open(sys.argv[1],"rb"))["device"] if d["kind"]=="gpu"))' "$p")
-    # shellcheck disable=SC2086
-    HWLOC_XMLFILE="$WORK/topology.xml" FI_PROVIDER=efa SRDSIM_NUMA_NODES=$(python3 "$ROOT/tools/hwloc_xml.py" --numa-nodes "$p") \
-        SRDSIM_DEVICE_PCI=$(python3 "$ROOT/tools/hwloc_xml.py" --device-pci "$p") \
-        SRDSIM_DEVICE_NAMES=$(python3 "$ROOT/tools/hwloc_xml.py" --device-names "$p") \
-        LD_LIBRARY_PATH="$WORK/device:$LF/lib" timeout 60 "$WORK/topology-${commit:0:12}" $gpus > "$out" 2> "$out.log"
+    local profile=$1 commit=$3 out=$4
+    local -a sw=()
+    [ "$2" = 1 ] && sw=(--swap-efa-numa)
+    hx() { python3 "$ROOT/tools/hwloc_xml.py" "${sw[@]}" "$@"; }
+    hx "$profile" > "$WORK/topology.xml" || return 1
+    # shellcheck disable=SC2046
+    HWLOC_XMLFILE="$WORK/topology.xml" FI_PROVIDER=efa SRDSIM_NUMA_NODES=$(hx --numa-nodes "$profile") \
+        SRDSIM_DEVICE_PCI=$(hx --device-pci "$profile") SRDSIM_DEVICE_NAMES=$(hx --device-names "$profile") \
+        LD_LIBRARY_PATH="$WORK/device:$LF/lib" timeout 60 "$WORK/topology-${commit:0:12}" $(hx --gpus "$profile") \
+        > "$out" 2> "$out.log"
 }
 
 # compare OUT PROFILE SWAP: 0 when OUT gives each GPU what the profile expects (its EFA devices exchanged
 # when SWAP is 1).
 compare() {
-    python3 - "$1" "$2" "$3" <<'PY'
-import sys, tomllib
-out, profile, swap = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
-p = tomllib.load(open(profile, "rb"))
-want = {gpu: list(nics) for gpu, nics in p["expect"]["nixl"].items()}
-if swap:
-    names = [f'{d["name"]}-rdm' for d in p["device"] if d["kind"] == "efa"]
-    other = dict(zip(names, names[::-1]))
-    want = {g: [other[n] for n in nics] for g, nics in want.items()}
-if swap and want == {gpu: list(nics) for gpu, nics in p["expect"]["nixl"].items()}:
-    sys.exit("  exchanging the EFA devices leaves the expected map as it was: the control checks nothing")
-got = {}
-for line in open(out):
-    f = line.split()
-    if f and f[0] == "MAP":
-        if f[1] in got:
-            sys.exit(f"  {f[1]} is mapped twice")
-        got[f[1]] = f[3:]
-bad = [g for g in want if got.get(g) != want[g]]
-for g in bad:
-    print(f"  {g}: expected {want[g]}, got {got.get(g)}")
-for g in sorted(set(got) - set(want)):
-    print(f"  {g}: mapped, but not a GPU the profile expects")
-    bad.append(g)
-sys.exit(1 if bad else 0)
-PY
+    if [ "$3" = 1 ]; then
+        python3 "$ROOT/tools/nixl_compare.py" --swap-efa-numa "$1" "$2"
+    else
+        python3 "$ROOT/tools/nixl_compare.py" "$1" "$2"
+    fi
 }
 
 for profile in "$ROOT"/profiles/*.toml; do
@@ -150,7 +108,7 @@ cc -O1 -I"$LF/include" "$ROOT/tests/nixl/fabric_probe.c" -L"$LF/lib" -lfabric -o
 for profile in "$ROOT"/profiles/*.toml; do
     grep -q '^\[expect.nixl\]' "$profile" || continue
     machine=$(basename "$profile" .toml)
-    nics=$(python3 -c 'import sys,tomllib; print(sum(d["kind"]=="efa" for d in tomllib.load(open(sys.argv[1],"rb"))["device"]))' "$profile")
+    nics=$(python3 "$ROOT/tools/hwloc_xml.py" --efa-count "$profile")
     python3 "$ROOT/tools/hwloc_xml.py" "$profile" > "$WORK/topology.xml"
     for commit in $NIXL_COMMITS; do
         [ -x "$WORK/rails-${commit:0:12}" ] || continue

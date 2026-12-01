@@ -161,16 +161,37 @@ static int field(const char *list, int n, char *out, size_t len)
 
 static int device_count(void);
 
+/* How many comma-separated fields list has. */
+static int fields(const char *list)
+{
+	int n = 1;
+
+	for (; *list; list++)
+		n += *list == ',';
+	return n;
+}
+
 static int identify(void)
 {
 	const char *pci = getenv("SRDSIM_DEVICE_PCI"), *names = getenv("SRDSIM_DEVICE_NAMES");
 	int n = 0, i;
 
-	if (pci && *pci)
+	if (pci && *pci) {
 		while (n < 32 && field(pci, n, ids[n].pci, sizeof(ids[n].pci)))
 			n++;
-	else
+		/* an empty or over-long field, or more than 32, would otherwise end the list there unnoticed */
+		if (n != fields(pci)) {
+			fprintf(stderr, "srdsim device: SRDSIM_DEVICE_PCI has %d fields; only the first %d are usable "
+				"addresses\n", fields(pci), n);
+			return -1;
+		}
+	} else {
 		n = device_count();
+	}
+	if (names && *names && fields(names) != n) {
+		fprintf(stderr, "srdsim device: SRDSIM_DEVICE_NAMES has %d names for %d devices\n", fields(names), n);
+		return -1;
+	}
 	for (i = 0; i < n; i++) {
 		unsigned d, b, s2, f;
 
@@ -178,8 +199,10 @@ static int identify(void)
 			snprintf(ids[i].pci, sizeof(ids[i].pci), "0000:00:%02x.0", 0x10 + i);
 		else if (sscanf(ids[i].pci, "%x:%x:%x.%x", &d, &b, &s2, &f) != 4)
 			return -1;
-		if (!(names && *names && field(names, i, ids[i].name, sizeof(ids[i].name))))
+		if (!(names && *names))
 			snprintf(ids[i].name, sizeof(ids[i].name), "srdsim%d", i);
+		else if (!field(names, i, ids[i].name, sizeof(ids[i].name)))
+			return -1;	/* empty or longer than a device name */
 	}
 	return n;
 }
@@ -294,7 +317,8 @@ static int make_devices(void)
 	const char *root;
 
 	if (n < 0) {
-		dlog("SRDSIM_DEVICE_PCI holds an address that is not DOMAIN:BUS:DEV.FN");
+		fprintf(stderr, "srdsim device: SRDSIM_DEVICE_PCI or SRDSIM_DEVICE_NAMES does not describe the devices "
+			"(see above), or holds an address that is not DOMAIN:BUS:DEV.FN, or a name that is empty or too long\n");
 		errno = EINVAL;
 		return -1;
 	}

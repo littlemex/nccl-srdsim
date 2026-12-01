@@ -56,16 +56,16 @@ CI は `versions.env` が固定する libfabric のリリースでだけ動か�
 
 ## 確かめ方
 
-以下はすべて、EFA デバイスの無いホストの CI で動く。代役が何もしなくても通ってしまいうる検査には、失敗しなければならない対照を付けている。
+以下はすべて、EFA デバイスの無いホストの CI で動く。`ci/efa_build.sh` の後に、検査の群ごとに別の step として動かす。`ci/efa_device.sh LIBFABRIC_SRC WORK` は、ビルドとすべての群を 1 回で動かし、どれが落ちたかを示す。代役が何もしなくても通ってしまいうる検査には、失敗しなければならない対照を付けている。
 
 | 検査 | 示すこと | 対照 |
 |---|---|---|
 | `ci/efa_unit_tests.sh`: libfabric の efa ユニットテスト | プロバイダのオブジェクトの作成と破棄、エラーの扱いが代役の上で動く。この libfabric のビルドではプロバイダのデータ経路がテスト用の代わりに置き換わるので、データの移動については何も示さない。失敗とスキップはすべて `tests/efa_unit/expected` か `tests/efa_unit/skipped` に理由と共に載っているものでなければならない。登録されたテストはすべて走らなければならず、クラッシュや時間切れは失敗になる | 代役無しでは `tests/efa_unit/device_free` のテストだけが通る。使用中の CQ を「消した」と報告する代役では、その決まりを確かめる上流のテスト 1 件だけが「通る」から「落ちる」に変わる |
-| `ci/efa_fabtests.sh`: `-v` 付きの fabtests | メッセージ、タグ付きメッセージ、RMA の write、データ付き write、read が、手を加えていないプロバイダを通して `efa` の fabric で正しいデータを運ぶ。`efa-direct` ではメッセージ、write、read。このプロジェクト自身のプロバイダ向けの試験 (`test_fi_transfer`、`test_fi_multipeer`) もこの上で動かす | |
-| `tests/device/msg_order.c` | 代役のカウンターが順番を入れ替えたと示す中で、どの receive にもその位置に送ったメッセージが欠けずに入る (EFA-MSG-001) | 順番を戻さないように作ったプロバイダは、`srd` では順番の逆転を表す終了コードで失敗し、`inorder` では通る |
-| `srd` での 1 MiB の write | 代役のカウンターが塊を入れ替えて選んだと示す中で、1 MiB の write が `-v` の確認を通る | 各塊を「順番どおりなら次が来る場所」に置く相手側は、`srd` では失敗し、`inorder` では通る |
-| 軌跡の検査 (`tools/trace_check.py`) | send と write について代役が起こした出来事の順番が `models/device/SrdDevice.tla` の振る舞いであり、確かめた操作がすべて完了まで届いている | write 1 つの ack を最後の place より前に動かした軌跡と、write を早く ack する代役は、ack の所で拒否される |
-| 他のユーザーの検査 | 別のユーザーとして動かした client は、このユーザーの QP のディレクトリを使えず、転送は終わらない。パスワード無しの sudo があるときだけ動く | |
+| `ci/efa_fabtests.sh`: `-v` 付きの fabtests | メッセージ、タグ付きメッセージ、RMA の write、データ付き write、read が、手を加えていないプロバイダを通して `efa` の fabric で正しいデータを運ぶ。`efa-direct` ではメッセージ、write、read。`ci/fi_on_device.sh` は、このプロジェクト自身のプロバイダ向けの試験 (`test_fi_transfer`、`test_fi_multipeer`) もこの上で動かす | |
+| `ci/device_order.sh`: `tests/device/msg_order.c` | 代役のカウンターが順番を入れ替えたと示す中で、どの receive にもその位置に送ったメッセージが欠けずに入る (EFA-MSG-001) | 順番を戻さないように作ったプロバイダは、`srd` では順番の逆転を表す終了コードで失敗し、`inorder` では通る |
+| `ci/device_order.sh`: `srd` での 1 MiB の write | 代役のカウンターが塊を入れ替えて選んだと示す中で、1 MiB の write が `-v` の確認を通る | 各塊を「順番どおりなら次が来る場所」に置く相手側は、`srd` では失敗し、`inorder` では通る |
+| `ci/device_trace.sh`: 軌跡の検査 (`tools/trace_check.py`) | send と write について代役が起こした出来事の順番が `models/device/SrdDevice.tla` の振る舞いであり、確かめた操作がすべて完了まで届いている | write 1 つの ack を最後の place より前に動かした軌跡と、write を早く ack する代役は、ack の所で拒否される |
+| `ci/device_isolation.sh` | 別のユーザーとして動かした client は、このユーザーの QP のディレクトリを使えず、転送は終わらない。パスワード無しの sudo があるときだけ動く | |
 | `ci/nixl_topology.sh` | `versions.env` が挙げる NIXL のコミットで、`profiles/` の機種の配置の上で NIXL が GPU ごとに選ぶ EFA デバイスと、rail manager が作る rail を、libfabric が NIXL のヒントに対して出すものと突き合わせる。ここでは NIXL を通るデータは動かない | EFA デバイスの NUMA ノードを入れ替えると、選び方もそれに従わなければならない |
 | `ci/models.sh` | デバイスのモデルで、禁止の不変条件が成り立ち、許可の証人に到達できる。プロバイダの並べ替えバッファのモデルが、順番どおりに渡し、取り残しを出さない | 守りを 1 つずつわざと外すと、それが守る性質だけを確かめたときにその性質が破れる |
 
