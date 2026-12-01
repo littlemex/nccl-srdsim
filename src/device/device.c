@@ -1,11 +1,12 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /*
  * A stand-in for the EFA device below the libfabric efa provider: the device,
- * its context, PDs, MRs and AHs. queue.c has the CQs, the QPs and the
- * movement of data.
+ * its context, PDs, MRs and AHs. cq.c, qp.c and agent.c (queue.h) have the
+ * CQs, the QPs and the movement of data.
  *
- * Built twice, as libibverbs.so.1 and libefa.so.1, exporting the symbols the
- * provider links against with the same symbol versions. Objects are laid out
+ * Built into libibverbs.so.1, exporting the symbols the provider links
+ * against with the same symbol versions; libefa.so.1 (efadv.c) passes the
+ * efadv calls on to it. Objects are laid out
  * with the real rdma-core headers, so the provider's inline verbs calls reach
  * the function pointers filled in here. Where the real libefa decides how a
  * device's answer looks to its caller, the stand-in answers the same way.
@@ -521,11 +522,6 @@ EXPORT enum ibv_fork_status ibv_is_fork_initialized(void)
  * still refers to: a PD with MRs, QPs or AHs, a CQ with QPs, a completion
  * channel with CQs.
  */
-static void use(atomic_int *n, int d)
-{
-	atomic_fetch_add(n, d);
-}
-
 EXPORT struct ibv_pd *ibv_alloc_pd(struct ibv_context *c)
 {
 	struct sd_pd *p = calloc(1, sizeof(*p));
@@ -623,7 +619,7 @@ EXPORT int ibv_dereg_mr(struct ibv_mr *mr)
 	return 0;
 }
 
-EXPORT int efadv_query_mr(struct ibv_mr *ibvmr, struct efadv_mr_attr *attr, uint32_t inlen)
+EXPORT int sd_efadv_query_mr(struct ibv_mr *ibvmr, struct efadv_mr_attr *attr, uint32_t inlen)
 {
 	(void)ibvmr;
 	if (inlen < offsetof(struct efadv_mr_attr, ic_id_validity))
@@ -714,7 +710,7 @@ EXPORT int ibv_destroy_ah(struct ibv_ah *ah)
 	return 0;
 }
 
-EXPORT int efadv_query_ah(struct ibv_ah *ibvah, struct efadv_ah_attr *attr, uint32_t inlen)
+EXPORT int sd_efadv_query_ah(struct ibv_ah *ibvah, struct efadv_ah_attr *attr, uint32_t inlen)
 {
 	if (inlen < offsetof(struct efadv_ah_attr, reserved))
 		return EINVAL;
@@ -737,7 +733,7 @@ static uint32_t device_caps(void)
 
 /* ---- efadv device query ------------------------------------------------- */
 
-EXPORT int efadv_query_device(struct ibv_context *c, struct efadv_device_attr *attr, uint32_t inlen)
+EXPORT int sd_efadv_query_device(struct ibv_context *c, struct efadv_device_attr *attr, uint32_t inlen)
 {
 	struct efadv_device_attr a;
 

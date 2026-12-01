@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /*
  * Types shared by the two halves of the device stand-in: device.c (the device,
- * PD, MR and AH) and queue.c (CQ, QP and the movement of data).
+ * PD, MR and AH) and the files queue.h describes (CQ, QP and the movement of
+ * data), which make libibverbs.so.1, and by efadv.c, which makes libefa.so.1
+ * out of calls into it.
  */
 #ifndef SRDSIM_DEVICE_H
 #define SRDSIM_DEVICE_H
@@ -83,6 +85,12 @@ struct sd_ah {
 };
 
 void sd_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+
+/* Counts the users of a PD or CQ, which may not be destroyed while it has any. */
+static inline void use(atomic_int *n, int d)
+{
+	atomic_fetch_add(n, d);
+}
 bool sd_log_enabled(void);
 
 static inline struct sd_context *sd_ctx(struct ibv_context *c)
@@ -108,8 +116,28 @@ struct sd_mr *sd_mr_find(struct sd_context *ctx, uint32_t key);
  */
 uint16_t sd_ahn_of(struct sd_context *ctx, struct ibv_pd *pd, const union ibv_gid *gid);
 
-/* queue.c */
+/* agent.c */
 int sd_agent_start(struct sd_context *ctx);
 void sd_agent_stop(struct sd_context *ctx);
+
+/*
+ * The efadv calls, defined once in libibverbs.so.1 under the private version SRDSIM_PRIVATE_1 and forwarded by
+ * libefa.so.1 (efadv.c) under rdma-core's own versions, so that both libraries share one copy of the device's
+ * state. Those with SD_HAVE_* exist only when the efadv headers have them.
+ */
+struct ibv_cq_ex *sd_efadv_create_cq(struct ibv_context *c, struct ibv_cq_init_attr_ex *attr,
+				     struct efadv_cq_init_attr *efa_attr, uint32_t inlen);
+struct efadv_cq *sd_efadv_cq_from_ibv_cq_ex(struct ibv_cq_ex *ex);
+struct ibv_qp *sd_efadv_create_qp_ex(struct ibv_context *c, struct ibv_qp_init_attr_ex *attr,
+				     struct efadv_qp_init_attr *efa_attr, uint32_t inlen);
+int sd_efadv_query_mr(struct ibv_mr *mr, struct efadv_mr_attr *attr, uint32_t inlen);
+int sd_efadv_query_ah(struct ibv_ah *ah, struct efadv_ah_attr *attr, uint32_t inlen);
+int sd_efadv_query_device(struct ibv_context *c, struct efadv_device_attr *attr, uint32_t inlen);
+#if SD_HAVE_EFADV_QUERY_CQ
+int sd_efadv_query_cq(struct ibv_cq *cq, struct efadv_cq_attr *attr, uint32_t inlen);
+#endif
+#if SD_HAVE_EFADV_QUERY_QP_WQS
+int sd_efadv_query_qp_wqs(struct ibv_qp *qp, struct efadv_wq_attr *sq, struct efadv_wq_attr *rq, uint32_t inlen);
+#endif
 
 #endif

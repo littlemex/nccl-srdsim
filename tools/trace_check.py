@@ -4,7 +4,7 @@
 
     tools/trace_check.py TRACE TLA2TOOLS_JAR [--max-ops N] [--require KIND]... [--explain]
 
-TRACE is what the stand-in wrote under SRDSIM_DEVICE_TRACE (the format is described in src/device/queue.c).
+TRACE is what the stand-in wrote under SRDSIM_DEVICE_TRACE (the format is described in src/device/trace.c).
 It is split by pair of sending and receiving QP; in each pair, reads (which the model does not have) and
 operations that completed with an error are set aside, the rest are renumbered 1..N in the order they were
 posted, and TLC replays the pair's events through SrdDeviceTrace. At most --max-ops operations of each pair
