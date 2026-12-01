@@ -4,15 +4,6 @@
 // RAIL I DEVICE FABRIC.
 #include "libfabric/libfabric_rail_manager.h"
 #include <cstdio>
-#include <cstdlib>
-extern "C" {
-static int profile_nodes() { const char *v = std::getenv("SRDSIM_NUMA_NODES"); return v ? std::atoi(v) : 1; }
-int __wrap_numa_max_node(void) { return profile_nodes() - 1; }
-int __wrap_numa_num_configured_nodes(void) { return profile_nodes(); }
-// Synthetic distances (10 local, 32 remote): the profiles do not record the machine's, so a choice that
-// depends on more than local against remote is not exercised here.
-int __wrap_numa_distance(int a, int b) { return a == b ? 10 : 32; }
-}
 int main() {
     nixlLibfabricRailManager m(128 * 1024);
     std::printf("RAILS %zu\n", (size_t)m.getNumRails());

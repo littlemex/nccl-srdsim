@@ -2,10 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Writes the hwloc XML topology of a machine described in profiles/*.toml.
 
-    tools/hwloc_xml.py PROFILE > topology.xml
-    tools/hwloc_xml.py --device-pci PROFILE
-    tools/hwloc_xml.py --device-names PROFILE
-    tools/hwloc_xml.py --numa-nodes PROFILE
+    tools/hwloc_xml.py [--swap-efa-numa] PROFILE > topology.xml
+    tools/hwloc_xml.py [--swap-efa-numa] --device-pci|--device-names|--numa-nodes|--gpus|--efa-count PROFILE
 
 The first form writes what HWLOC_XMLFILE loads: one package and NUMA node per NUMA node of the profile,
 and under each, the PCI roots and bridges the profile lists for that node's devices, each once, so that
@@ -16,7 +14,11 @@ which bridges, not how many CPUs there are.
 
 The other forms print what the device stand-in and a harness need to match the profile: the value of
 SRDSIM_DEVICE_PCI and of SRDSIM_DEVICE_NAMES that put its EFA devices at the profile's addresses under the
-profile's names, in the order the profile lists them, and the number of NUMA nodes.
+profile's names, in the order the profile lists them, the number of NUMA nodes, the GPUs' PCI addresses
+(space separated) and the number of EFA devices.
+
+--swap-efa-numa gives the EFA devices the NUMA nodes in the reverse order, for a control that the answer moves
+with the layout; it fails when that leaves the layout as it was.
 """
 import sys
 import tomllib
@@ -94,8 +96,19 @@ def emit(w, depth, node, level):
             w.close(depth)
 
 
-def write(profile):
+def load(profile, swap):
     p = tomllib.load(open(profile, "rb"))
+    if swap:
+        efa = [d for d in p["device"] if d["kind"] == "efa"]
+        numas = [d["numa"] for d in efa]
+        if numas == numas[::-1]:
+            sys.exit(f"{profile}: exchanging the EFA devices' NUMA nodes leaves {numas}: no control")
+        for d, n in zip(efa, numas[::-1]):
+            d["numa"] = n
+    return p
+
+
+def write(p):
     nodes = p["numa_nodes"]
     w = Writer()
     full = (1 << (2 * nodes)) - 1
@@ -127,17 +140,23 @@ def write(profile):
 
 
 def main(argv):
-    if len(argv) == 2:
-        sys.stdout.write(write(argv[1]))
+    args = argv[1:]
+    swap = "--swap-efa-numa" in args
+    args = [a for a in args if a != "--swap-efa-numa"]
+    if len(args) == 1:
+        sys.stdout.write(write(load(args[0], swap)))
         return 0
-    if len(argv) == 3 and argv[1] in ("--device-pci", "--device-names", "--numa-nodes"):
-        p = tomllib.load(open(argv[2], "rb"))
+    if len(args) == 2:
+        p = load(args[1], swap)
         efa = [d for d in p["device"] if d["kind"] == "efa"]
-        if argv[1] == "--numa-nodes":
-            print(p["numa_nodes"])
-        else:
-            print(",".join(d["bus" if argv[1] == "--device-pci" else "name"] for d in efa))
-        return 0
+        out = {"--device-pci": lambda: ",".join(d["bus"] for d in efa),
+               "--device-names": lambda: ",".join(d["name"] for d in efa),
+               "--numa-nodes": lambda: str(p["numa_nodes"]),
+               "--gpus": lambda: " ".join(d["bus"] for d in p["device"] if d["kind"] == "gpu"),
+               "--efa-count": lambda: str(len(efa))}.get(args[0])
+        if out:
+            print(out())
+            return 0
     print(__doc__, file=sys.stderr)
     return 2
 
