@@ -1,0 +1,57 @@
+# SPDX-License-Identifier: Apache-2.0
+# Test 3 (docs/eks-validation.md): tests/fi/test_fi_beside_efa on a host with a real EFA device. No GPU. Runs against the
+# pinned libfabric built --enable-efa=yes (/opt/srdsim-libfabric), so the real efa provider and this repository's
+# provider are both present. FI_EFA_ENABLE_SHM_TRANSFER=0 keeps the device's own two endpoints on the device rather than
+# on shared memory, so "the device carries messages" means the device.
+#
+# PASS: the test exits 0, which means: not named, fi_getinfo for efa answers only from the device and the device carries
+# 50 messages between two endpoints; named with FI_PROVIDER_PATH=+..., it answers only from this provider (srdsim*) and
+# none from the device, and this provider carries 50 messages; and, checked here, fi_info -p efa lists the same device
+# domains after the test as before it.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: srdsim-3-fi-beside-efa
+  namespace: ${NAMESPACE}
+  labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation}
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 900
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation}
+    spec:
+      restartPolicy: Never
+      nodeSelector: {node.kubernetes.io/instance-type: ${INSTANCE_TYPE}}
+      tolerations:
+        - {key: ${GPU_TAINT}, operator: Exists, effect: NoSchedule}
+      containers:
+        - name: test
+          image: ${IMAGE}
+          imagePullPolicy: IfNotPresent
+          workingDir: /opt/nccl-srdsim
+          resources:
+            limits: {vpc.amazonaws.com/efa: 1, memory: 8Gi}
+            requests: {vpc.amazonaws.com/efa: 1, cpu: "2", memory: 8Gi}
+          securityContext:
+            capabilities: {add: [IPC_LOCK]}
+          env:
+            - {name: NVIDIA_VISIBLE_DEVICES, value: void}
+            - {name: LD_LIBRARY_PATH, value: /opt/srdsim-libfabric/lib}
+            - {name: FI_EFA_ENABLE_SHM_TRANSFER, value: "0"}
+            - {name: FI_EFA_USE_HUGE_PAGE, value: "0"}
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              set -uo pipefail
+              lf=/opt/srdsim-libfabric
+              prov=$lf/lib/srdsim/libsrdsim-fi.so
+              ls /dev/infiniband; ulimit -l
+              domains() { "$lf/bin/fi_info" -p efa | sed -n 's/^ *domain: *//p' | sort -u; }
+              before=$(domains); echo "== device domains before: $(echo $before)"
+              [ -n "$before" ] || { echo "the real efa provider lists no domain: no device in this pod"; echo "VERDICT 3-fi-beside-efa FAIL"; exit 1; }
+              /opt/srdsim-build/test_fi_beside_efa "$prov"; st=$?
+              after=$(domains); echo "== device domains after: $(echo $after)"
+              echo "== named: $(FI_PROVIDER_PATH=+$prov "$lf/bin/fi_info" -p efa | sed -n 's/^ *domain: *//p' | sort -u | tr '\n' ' ')"
+              if [ "$st" -eq 0 ] && [ "$before" = "$after" ]; then echo "VERDICT 3-fi-beside-efa PASS"; exit 0; fi
+              echo "VERDICT 3-fi-beside-efa FAIL"; exit 1

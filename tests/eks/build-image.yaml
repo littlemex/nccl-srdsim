@@ -1,0 +1,105 @@
+# SPDX-License-Identifier: Apache-2.0
+# Builds tests/eks/Dockerfile in the cluster with rootless BuildKit and pushes it to ECR: tests/eks/run.sh build.
+#
+# The context is a .tar.gz of the repository fetched over HTTPS (CONTEXT_URL), whose one top-level directory is the
+# repository root: a GitHub archive of a pushed commit (https://github.com/<owner>/nccl-srdsim/archive/<commit>.tar.gz)
+# or a presigned S3 URL of `git archive --format=tar.gz --prefix=nccl-srdsim/ HEAD`. Either way the Job names the bytes
+# it built, and needs no git credentials.
+#
+# BUILDER_SA must be able to push to REPOSITORY (ecr:GetAuthorizationToken and the push actions), through Pod Identity
+# or IRSA; the ecr-login init container turns its credentials into the Docker config BuildKit reads. Rootless BuildKit
+# needs seccomp Unconfined and no privilege, so NAMESPACE must not enforce the restricted or baseline Pod Security
+# level. It runs on any amd64 node that has the room (about 40 GiB of ephemeral storage for this image); it does not
+# need, and does not select, a GPU node.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: srdsim-build-image
+  namespace: ${NAMESPACE}
+  labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-build}
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 5400
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-build}
+    spec:
+      restartPolicy: Never
+      serviceAccountName: ${BUILDER_SA}
+      nodeSelector: {kubernetes.io/arch: amd64}
+      initContainers:
+        - name: context
+          image: public.ecr.aws/aws-cli/aws-cli:2.31.13@sha256:dcaa51e37b4b681f77e6fefe0e9702b7dc0c5e2ed035ba31775575144af7463c
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -e
+              curl -fsSL "$CONTEXT_URL" -o /download/ctx.tar.gz
+              sha256sum /download/ctx.tar.gz
+          env:
+            - {name: CONTEXT_URL, value: "${CONTEXT_URL}"}
+          securityContext: {runAsUser: 1000, runAsGroup: 1000}
+          volumeMounts:
+            - {name: download, mountPath: /download}
+        # The aws-cli image has curl but no tar; the BuildKit image has BusyBox tar, which knows --strip-components.
+        - name: unpack
+          image: moby/buildkit:v0.24.0-rootless@sha256:995077ff90af1afff56ff23018699d7511d122b2b111041f2011bd12afd5c0fe
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -e
+              tar -xzf /download/ctx.tar.gz -C /workspace --strip-components=1 --no-same-owner
+              test -f /workspace/tests/eks/Dockerfile && test -f /workspace/versions.env
+          securityContext: {runAsUser: 1000, runAsGroup: 1000}
+          volumeMounts:
+            - {name: download, mountPath: /download}
+            - {name: workspace, mountPath: /workspace}
+        - name: ecr-login
+          image: public.ecr.aws/aws-cli/aws-cli:2.31.13@sha256:dcaa51e37b4b681f77e6fefe0e9702b7dc0c5e2ed035ba31775575144af7463c
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -e
+              export HOME=/tmp
+              registry=${REPOSITORY%%/*}
+              region=$(echo "$registry" | cut -d. -f4)
+              auth=$(printf 'AWS:%s' "$(aws ecr get-login-password --region "$region")" | base64 -w0)
+              printf '{"auths":{"%s":{"auth":"%s"}}}' "$registry" "$auth" > /dockercfg/config.json
+          env:
+            - {name: REPOSITORY, value: "${REPOSITORY}"}
+          securityContext: {runAsUser: 1000, runAsGroup: 1000}
+          volumeMounts:
+            - {name: dockercfg, mountPath: /dockercfg}
+      containers:
+        - name: buildkit
+          image: moby/buildkit:v0.24.0-rootless@sha256:995077ff90af1afff56ff23018699d7511d122b2b111041f2011bd12afd5c0fe
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              buildctl-daemonless.sh build --frontend=dockerfile.v0 \
+                --local context=/workspace --local dockerfile=/workspace/tests/eks --opt filename=Dockerfile \
+                --opt platform=linux/amd64 \
+                --output "type=image,name=$REPOSITORY:$TAG,push=true" \
+              && echo "VERDICT build PASS $REPOSITORY:$TAG" || { echo "VERDICT build FAIL"; exit 1; }
+          env:
+            - {name: REPOSITORY, value: "${REPOSITORY}"}
+            - {name: TAG, value: "${TAG}"}
+            - {name: BUILDKITD_FLAGS, value: --oci-worker-no-process-sandbox}
+            - {name: DOCKER_CONFIG, value: /dockercfg}
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            seccompProfile: {type: Unconfined}
+          resources:
+            requests: {cpu: "8", memory: 16Gi, ephemeral-storage: 40Gi}
+            limits: {memory: 16Gi, ephemeral-storage: 40Gi}
+          volumeMounts:
+            - {name: dockercfg, mountPath: /dockercfg}
+            - {name: buildkitd, mountPath: /home/user/.local/share/buildkit}
+            - {name: workspace, mountPath: /workspace}
+      volumes:
+        - {name: dockercfg, emptyDir: {}}
+        - {name: buildkitd, emptyDir: {}}
+        - {name: workspace, emptyDir: {}}
+        - {name: download, emptyDir: {}}

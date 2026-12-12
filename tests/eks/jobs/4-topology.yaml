@@ -1,0 +1,59 @@
+# SPDX-License-Identifier: Apache-2.0
+# Test 4 (docs/eks-validation.md): the PCIe and NUMA layout of this machine's GPUs and EFA devices, for
+# profiles/p6-b200.48xlarge.toml. Reads sysfs only, which a container sees whole, so it requests no GPU and no EFA and
+# can run beside anything. Running it first on a new node also pulls the image there for the tests after it.
+#
+# Prints lspci -tv, the NUMA nodes, the entries tools/capture_profile.py writes (between BEGIN PROFILE and END PROFILE:
+# append them to profiles/p6-b200.48xlarge.toml), and what tools/hwloc_xml.py reads back from the file so made.
+#
+# PASS: capture_profile.py found GPUs and EFA devices with known NUMA nodes, and tools/hwloc_xml.py reads the result
+# back into an hwloc topology with the same number of EFA devices. The counts are printed as GPUS and EFAS; the
+# expected 8 and 8 are not part of the rule, since a pool can be built with fewer EFA interfaces attached.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: srdsim-4-topology
+  namespace: ${NAMESPACE}
+  labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation}
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 1800
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation}
+    spec:
+      restartPolicy: Never
+      nodeSelector: {node.kubernetes.io/instance-type: ${INSTANCE_TYPE}}
+      tolerations:
+        - {key: ${GPU_TAINT}, operator: Exists, effect: NoSchedule}
+      containers:
+        - name: test
+          image: ${IMAGE}
+          imagePullPolicy: IfNotPresent
+          workingDir: /opt/nccl-srdsim
+          resources:
+            limits: {memory: 2Gi}
+            requests: {cpu: "1", memory: 2Gi}
+          env:
+            - {name: NVIDIA_VISIBLE_DEVICES, value: void}
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              set -uo pipefail
+              echo "== lspci -tv"; lspci -tv
+              echo "== NUMA"; cat /sys/devices/system/node/has_memory /sys/devices/system/node/online
+              for d in /sys/class/infiniband/*; do echo "$(basename $d) $(basename $(readlink -f $d/device)) numa $(cat $d/device/numa_node)"; done
+              out=/tmp/p6-b200.48xlarge.toml
+              cp profiles/p6-b200.48xlarge.toml "$out"
+              python3 tools/capture_profile.py > /tmp/entries.toml || { echo "VERDICT 4-topology FAIL"; exit 1; }
+              cat /tmp/entries.toml >> "$out"
+              echo "BEGIN PROFILE"; cat /tmp/entries.toml; echo "END PROFILE"
+              gpus=$(python3 tools/hwloc_xml.py --gpus "$out" | wc -w)
+              efas=$(python3 tools/hwloc_xml.py --efa-count "$out")
+              echo "GPUS $gpus"; echo "EFAS $efas"
+              echo "SRDSIM_DEVICE_PCI=$(python3 tools/hwloc_xml.py --device-pci "$out")"
+              echo "SRDSIM_DEVICE_NAMES=$(python3 tools/hwloc_xml.py --device-names "$out")"
+              python3 tools/hwloc_xml.py "$out" > /tmp/topology.xml || { echo "VERDICT 4-topology FAIL"; exit 1; }
+              xml_efas=$(grep -c 'osdev_type="3"' /tmp/topology.xml)
+              if [ "$gpus" -gt 0 ] && [ "$efas" -gt 0 ] && [ "$xml_efas" -eq "$efas" ]; then echo "VERDICT 4-topology PASS"; exit 0; fi
+              echo "VERDICT 4-topology FAIL"; exit 1

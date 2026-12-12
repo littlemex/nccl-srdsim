@@ -1,0 +1,93 @@
+# SPDX-License-Identifier: Apache-2.0
+# Test 5 (docs/eks-validation.md): one 8 MiB all_reduce between two ranks on two GPUs of this machine, each told it is a
+# separate host so that NCCL goes through aws-ofi-nccl (the installer's, OFI_NCCL_PROTOCOL=RDMA), once through the real
+# EFA device and three times through the libfabric provider, as docs/libfabric-provider.md measured on a p5en.48xlarge.
+# Both run on one libfabric, the pinned one in /opt/srdsim-libfabric, which the installer's aws-ofi-nccl (no RPATH)
+# loads first from LD_LIBRARY_PATH; only FI_PROVIDER_PATH differs.
+#
+# Rows: device (20 iterations); provider with its defaults (3 iterations, each about 4 s on p5en); provider with
+# SRDSIM_FI_JITTER_US=0 and SRDSIM_CHUNK_BYTES=1048576 (20); the same with SRDSIM_MODE=inorder (20). Around each row it
+# reads the byte counters of the one EFA device this pod was given (ports/1/hw_counters/*bytes*), so that which path
+# carried the data is measured, not inferred from the configuration.
+#
+# PASS: every row finished with no wrong element on either rank; the device row moved at least 8 MiB through the
+# device's counters; every provider row moved nothing through them. A provider row that silently fell back to the device
+# fails the second rule, and one that reached neither fails the first. Times are recorded (RESULT lines), not judged; the p5en.48xlarge figures were
+# 0.83 ms for the device, 4.1 s with the defaults, 6.5 ms with 1 MiB chunks.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: srdsim-5-provider-vs-device
+  namespace: ${NAMESPACE}
+  labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation}
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 1800
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation}
+    spec:
+      restartPolicy: Never
+      nodeSelector: {node.kubernetes.io/instance-type: ${INSTANCE_TYPE}}
+      tolerations:
+        - {key: ${GPU_TAINT}, operator: Exists, effect: NoSchedule}
+      containers:
+        - name: test
+          image: ${IMAGE}
+          imagePullPolicy: IfNotPresent
+          workingDir: /opt/nccl-srdsim
+          resources:
+            limits: {nvidia.com/gpu: 2, vpc.amazonaws.com/efa: 1, memory: 32Gi}
+            requests: {nvidia.com/gpu: 2, vpc.amazonaws.com/efa: 1, cpu: "8", memory: 32Gi}
+          securityContext:
+            capabilities: {add: [IPC_LOCK]}
+          env:
+            - {name: LD_LIBRARY_PATH, value: /opt/srdsim-libfabric/lib:/opt/amazon/ofi-nccl/lib}
+            - {name: NCCL_NET_PLUGIN, value: ofi}
+            - {name: OFI_NCCL_PROTOCOL, value: RDMA}
+            - {name: FI_EFA_ENABLE_SHM_TRANSFER, value: "0"}
+            - {name: FI_EFA_USE_HUGE_PAGE, value: "0"}
+          volumeMounts:
+            - {name: shm, mountPath: /dev/shm}
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              set -uo pipefail
+              prov=/opt/srdsim-libfabric/lib/srdsim/libsrdsim-fi.so
+              bin=/opt/srdsim-build/all_reduce
+              bytes=8388608
+              nvidia-smi --query-gpu=index,name,compute_cap,pci.bus_id --format=csv
+              # The device this pod was given: the one whose uverbs node is in /dev/infiniband.
+              uv=$(ls /dev/infiniband | grep -m1 '^uverbs') || { echo "no EFA device in this pod"; echo "VERDICT 5-provider-vs-device FAIL"; exit 1; }
+              dev=$(cat /sys/class/infiniband_verbs/$uv/ibdev); echo "== EFA device $dev ($uv)"
+              ls /sys/class/infiniband/$dev/ports/1/hw_counters/
+              counted() { cat /sys/class/infiniband/$dev/ports/1/hw_counters/*bytes* 2>/dev/null | awk '{s += $1} END {print s + 0}'; }
+              fail=0
+              row() {   # row LABEL ITERS DEVICE(1|0) [NAME=VALUE...]
+                local label=$1 iters=$2 want_dev=$3; shift 3; local pids=() st=0 r c0 c1
+                rm -f "/tmp/id-$label"; c0=$(counted)
+                for r in 0 1; do
+                  env "$@" NCCL_HOSTID="srdsim-rank-$r" NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET \
+                    timeout -k 10 600 "$bin" "$r" 2 "/tmp/id-$label" "$bytes" "$iters" > "/tmp/$label-$r" 2>&1 &
+                  pids+=($!)
+                done
+                for r in 0 1; do wait "${pids[$r]}" || st=$?; done
+                c1=$(counted)
+                echo "== $label: exit $st, device counters moved $((c1 - c0)) bytes"
+                grep -hE "RESULT|NET/OFI (Selected|Using)|NET/Plugin|Using network|srdsim" /tmp/$label-0 /tmp/$label-1 | sort -u | head -20
+                [ "$st" -eq 0 ] || { echo "   FAIL: a rank exited $st"; tail -5 /tmp/$label-0 /tmp/$label-1; fail=1; }
+                if [ "$want_dev" = 1 ]; then
+                  [ $((c1 - c0)) -ge "$bytes" ] || { echo "   FAIL: the device did not carry the data"; fail=1; }
+                else
+                  [ $((c1 - c0)) -eq 0 ] || { echo "   FAIL: the device moved bytes in a provider row"; fail=1; }
+                fi
+              }
+              row device 20 1
+              row provider-defaults 3 0 FI_PROVIDER_PATH=+$prov
+              row provider-1mib 20 0 FI_PROVIDER_PATH=+$prov SRDSIM_FI_JITTER_US=0 SRDSIM_CHUNK_BYTES=1048576
+              row provider-1mib-inorder 20 0 FI_PROVIDER_PATH=+$prov SRDSIM_FI_JITTER_US=0 SRDSIM_CHUNK_BYTES=1048576 SRDSIM_MODE=inorder
+              if [ "$fail" -eq 0 ]; then echo "VERDICT 5-provider-vs-device PASS"; exit 0; fi
+              echo "VERDICT 5-provider-vs-device FAIL"; exit 1
+      volumes:
+        - name: shm
+          emptyDir: {medium: Memory, sizeLimit: 8Gi}

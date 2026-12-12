@@ -1,0 +1,76 @@
+# SPDX-License-Identifier: Apache-2.0
+# Test 1 (docs/eks-validation.md): which GIN backend NCCL picks on this machine with nothing set, through the stack the
+# AWS EFA installer provides (/opt/amazon: its libfabric and aws-ofi-nccl, found through ld.so.conf; NCCL loads
+# libnccl-net.so, which the installer ships, as its network plugin). The answer decides what nccl-srdsim's RMA plugin
+# stands in for: it serves only the proxy backend (NCCL_GIN_TYPE=2); a device backend (GDAKI 3, EFA-GDA 5) bypasses it.
+#
+# Runs tests/gpu/gin_signal_order, two ranks on two GPUs, each told it is a separate host, three times: with
+# NCCL_GIN_TYPE unset, set to 2 (proxy over aws-ofi-nccl's RMA tables) and set to 5 (EFA-GDA). Each run's NCCL log
+# keeps the lines that name the backend.
+#
+# PASS: the unset run finished with no wrong element (exit 0 on both ranks) and its log names the backend it used
+# ("GIN: backend ... using"); that backend is printed as DEFAULT_BACKEND. The explicit runs are recorded, not judged:
+# a type the machine cannot serve is an answer, not a failure.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: srdsim-1-gin-backend
+  namespace: ${NAMESPACE}
+  labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation}
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 1200
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation}
+    spec:
+      restartPolicy: Never
+      nodeSelector: {node.kubernetes.io/instance-type: ${INSTANCE_TYPE}}
+      tolerations:
+        - {key: ${GPU_TAINT}, operator: Exists, effect: NoSchedule}
+      containers:
+        - name: test
+          image: ${IMAGE}
+          imagePullPolicy: IfNotPresent
+          workingDir: /opt/nccl-srdsim
+          resources:
+            limits: {nvidia.com/gpu: 2, vpc.amazonaws.com/efa: 1, memory: 32Gi}
+            requests: {nvidia.com/gpu: 2, vpc.amazonaws.com/efa: 1, cpu: "8", memory: 32Gi}
+          securityContext:
+            capabilities: {add: [IPC_LOCK]}
+          env:
+            - {name: FI_EFA_USE_HUGE_PAGE, value: "0"}
+          volumeMounts:
+            - {name: shm, mountPath: /dev/shm}
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              set -uo pipefail
+              echo "== machine"; nvidia-smi --query-gpu=index,name,compute_cap,driver_version,pci.bus_id --format=csv
+              ls /dev/infiniband; ulimit -l
+              echo "== stack"; dpkg-query -W libnccl-ofi libfabric1-aws 2>/dev/null; /opt/amazon/efa/bin/fi_info -p efa -t FI_EP_RDM | grep -E 'domain|fabric' | sort -u
+              bin=/opt/srdsim-build/gin_signal_order
+              run() {   # run LABEL [NAME=VALUE...]: two ranks, logs in /tmp/LABEL-RANK
+                local label=$1; shift; local pids=() st=0 r
+                rm -f "/tmp/id-$label"
+                for r in 0 1; do
+                  env "$@" CUDA_VISIBLE_DEVICES=$r NCCL_HOSTID="srdsim-rank-$r" NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET,ENV \
+                    timeout -k 10 240 "$bin" "$r" 2 "/tmp/id-$label" 50 65536 16 60 > "/tmp/$label-$r" 2>&1 &
+                  pids+=($!)
+                done
+                for r in 0 1; do wait "${pids[$r]}" || st=$?; done
+                echo "== $label: exit $st"
+                grep -hE "GIN: backend|GIN/Plugin|GIN Proxy|GIN: DevComm|NET/OFI (Selected|Using|Initializing|GIN|gin)|NCCL_GIN_TYPE|wrong elements|error|WARN" "/tmp/$label-0" | sort -u | head -40
+                tail -2 "/tmp/$label-1"
+                return "$st"
+              }
+              run default; st_default=$?
+              run proxy NCCL_GIN_TYPE=2
+              run efa-gda NCCL_GIN_TYPE=5
+              backend=$(grep -hoE "GIN: backend [^ ]+ using [0-9]+ connections" /tmp/default-0 | head -1)
+              echo "DEFAULT_BACKEND ${backend:-unknown}"
+              if [ "$st_default" -eq 0 ] && [ -n "$backend" ]; then echo "VERDICT 1-gin-backend PASS"; exit 0; fi
+              echo "VERDICT 1-gin-backend FAIL"; exit 1
+      volumes:
+        - name: shm
+          emptyDir: {medium: Memory, sizeLimit: 8Gi}

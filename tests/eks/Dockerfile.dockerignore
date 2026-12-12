@@ -1,0 +1,6 @@
+.git
+build
+.venv
+.nccl-src
+.inc
+eks-results

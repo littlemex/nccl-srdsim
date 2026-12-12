@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: Apache-2.0
+# Test 2 (docs/eks-validation.md): tests/gpu/recipe.sh as written, on one GPU of this machine. The recipe installs the
+# pinned NCCL wheel, fetches the pinned NCCL source, builds the plugin and both GPU tests for the GPU it finds
+# (-arch=native), and runs tests/gpu/run.sh: gin_signal_order in all seven delivery modes, then gin_get with each
+# delivery and its control, 3 ranks and 5 seeds, the ranks sharing the GPU through an MPS server the script starts in
+# this container. It needs outbound HTTPS (PyPI, GitHub). No EFA: the plugin carries the ranks' traffic itself.
+#
+# PASS: recipe.sh exits 0, which it does only when every mode met its required outcome (docs/gpu-validation.md): no
+# wrong element in any seed of the six modes that keep I1, a wrong element in some seed of violate-i1, no wrong element
+# in gin_get's srd and inorder runs with either delivery, and a wrong element in every seed of its control.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: srdsim-2-gpu-recipe
+  namespace: ${NAMESPACE}
+  labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation}
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 2400
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation}
+    spec:
+      restartPolicy: Never
+      nodeSelector: {node.kubernetes.io/instance-type: ${INSTANCE_TYPE}}
+      tolerations:
+        - {key: ${GPU_TAINT}, operator: Exists, effect: NoSchedule}
+      containers:
+        - name: test
+          image: ${IMAGE}
+          imagePullPolicy: IfNotPresent
+          workingDir: /opt/nccl-srdsim
+          resources:
+            limits: {nvidia.com/gpu: 1, memory: 32Gi}
+            requests: {nvidia.com/gpu: 1, cpu: "8", memory: 32Gi}
+          volumeMounts:
+            - {name: shm, mountPath: /dev/shm}
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              set -uo pipefail
+              echo "== machine"; nvidia-smi --query-gpu=index,name,compute_cap,driver_version,pci.bus_id --format=csv
+              command -v nvidia-cuda-mps-control || { echo "no MPS control binary in the container"; echo "VERDICT 2-gpu-recipe FAIL"; exit 1; }
+              start=$SECONDS
+              ./tests/gpu/recipe.sh 3 5; st=$?
+              echo "== recipe exit $st after $((SECONDS - start)) s"
+              cuobjdump --list-elf build/gin_signal_order 2>/dev/null | head -3
+              if [ "$st" -eq 0 ]; then echo "VERDICT 2-gpu-recipe PASS"; exit 0; fi
+              echo "VERDICT 2-gpu-recipe FAIL"; exit 1
+      volumes:
+        - name: shm
+          emptyDir: {medium: Memory, sizeLimit: 8Gi}

@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: Apache-2.0
+# How the GPUs and EFA devices of a p6-b200.48xlarge sit in PCIe and NUMA. NOT YET CAPTURED: this file holds only
+# what is known without the machine, and has no [expect.nixl] table, so ci/nixl_topology.sh skips it. The rest is
+# written on the machine by tests/eks/jobs/4-topology.yaml (docs/eks-validation.md), which runs
+# tools/capture_profile.py and prints the entries to append below; lspci -tv and nvidia-smi topo -m from the same
+# run go into this comment, as in profiles/g7.48xlarge.toml.
+#
+# Known from EC2's own description of the type (describe-instance-types, 2026-11-25): 8 network cards, each
+# carrying one EFA interface (EfaInfo.MaximumEfaInterfaces 8), 200 Gbit/s per card; 8 GPUs.
+#
+# tools/hwloc_xml.py turns this into the hwloc XML topology that HWLOC_XMLFILE loads, and SRDSIM_DEVICE_PCI gives the
+# device stand-in the same EFA addresses, once the entries are here.
+
+instance_type = "p6-b200.48xlarge"
+
+# numa_nodes and the [[device]] entries: from tools/capture_profile.py on the machine.
+
+# [expect.nixl]: what NIXL's libfabric topology gives each GPU on this layout, from ci/nixl_topology.sh once the
+# entries are in, and checked against the EFA devices a NIXL run on the machine reports using.
