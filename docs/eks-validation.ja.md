@@ -41,7 +41,7 @@ export CONTEXT_URL=https://github.com/littlemex/nccl-srdsim/archive/$(git rev-pa
 tests/eks/run.sh build
 ```
 
-push していないコミットなら、`git archive --format=tar.gz --prefix=nccl-srdsim/ HEAD` を S3 に置き、その presigned URL を `CONTEXT_URL` にすればよい。8 vCPU で 25 分ほどかかる。
+push していないコミットなら、`git archive --format=tar.gz --prefix=nccl-srdsim/ HEAD` を S3 に置き、その presigned URL を `CONTEXT_URL` にすればよい。キャッシュの無いビルドは 36 vCPU の機械で 4 分ほどで、大半はパッケージの取得である。
 
 ## 動かす
 
