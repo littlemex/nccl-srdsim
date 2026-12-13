@@ -10,10 +10,12 @@
 # reads the byte counters of the one EFA device this pod was given (ports/1/hw_counters/*bytes*), so that which path
 # carried the data is measured, not inferred from the configuration.
 #
-# The pod runs in the host's network namespace: from any other namespace the kernel shows each RDMA device as a
-# compatibility copy without hw_counters, and every row would read 0 bytes. NCCL_SOCKET_IFNAME=lo keeps NCCL's bootstrap
-# on loopback (both ranks are in this pod), and the provider binds only to loopback, so nothing in it listens on the
-# host's interfaces. A device with no byte counter to read is reported UNMEASURED and fails: a missing counter is not 0.
+# The counters are read from the host's sysfs, mounted read-only at /host/sys: the pod's own /sys belongs to its network
+# namespace, where the kernel shows each RDMA device as a compatibility copy without hw_counters, so every row would
+# read 0 bytes. A read-only view of sysfs is what this needs, not the host's network (which would also reach the node's
+# instance metadata and loopback services). A device with no byte counter to read is reported UNMEASURED and fails: a
+# missing counter is not 0. Every row must also have gone through the network plugin (NET/Libfabric): a row that fell
+# back to NCCL's socket transport moves no device bytes either, and would otherwise pass as a provider row.
 #
 # PASS: every row finished with no wrong element on either rank; the device row moved at least ITERS x 8 MiB through the
 # device's counters; every provider row moved nothing through them. A provider row that silently fell back to the device
@@ -33,8 +35,6 @@ spec:
       labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation}
     spec:
       restartPolicy: Never
-      hostNetwork: true
-      dnsPolicy: ClusterFirstWithHostNet
       nodeSelector: {node.kubernetes.io/instance-type: ${INSTANCE_TYPE}}
       tolerations:
         - {key: ${GPU_TAINT}, operator: Exists, effect: NoSchedule}
@@ -54,9 +54,9 @@ spec:
             - {name: OFI_NCCL_PROTOCOL, value: RDMA}
             - {name: FI_EFA_ENABLE_SHM_TRANSFER, value: "0"}
             - {name: FI_EFA_USE_HUGE_PAGE, value: "0"}
-            - {name: NCCL_SOCKET_IFNAME, value: lo}
           volumeMounts:
             - {name: shm, mountPath: /dev/shm}
+            - {name: host-sys, mountPath: /host/sys, readOnly: true}
           command: ["/bin/bash", "-c"]
           args:
             - |
@@ -70,33 +70,38 @@ spec:
               dev=$(cat /sys/class/infiniband_verbs/$uv/ibdev); echo "== EFA device $dev ($uv)"
               # The port's byte counters, else the device's; none at all is a run that cannot judge which path was taken.
               cdir=""
-              for c in /sys/class/infiniband/$dev/ports/1/hw_counters /sys/class/infiniband/$dev/hw_counters; do
+              for c in /host/sys/class/infiniband/$dev/ports/1/hw_counters /host/sys/class/infiniband/$dev/hw_counters; do
                 ls "$c"/*bytes* >/dev/null 2>&1 && { cdir=$c; break; }
               done
               if [ -z "$cdir" ]; then
-                echo "UNMEASURED: no byte counter under /sys/class/infiniband/$dev (ports/1/hw_counters or hw_counters)"
-                ls /sys/class/infiniband/$dev /sys/class/infiniband/$dev/ports/1 2>&1
+                echo "UNMEASURED: no byte counter under /host/sys/class/infiniband/$dev (ports/1/hw_counters or hw_counters)"
+                ls /host/sys/class/infiniband/$dev /host/sys/class/infiniband/$dev/ports/1 2>&1
                 echo "VERDICT 5-provider-vs-device FAIL"; exit 1
               fi
               echo "== counters $cdir:" $(cd "$cdir" && ls -- *bytes*)
+              # A lower bound on what crossed the device: the sum counts some bytes more than once (tx and rx of the two
+              # ranks, and per-operation counters beside the port totals), which is enough to tell data from none.
               counted() { cat "$cdir"/*bytes* | awk '{s += $1} END {print s + 0}'; }
               fail=0
               row() {   # row LABEL ITERS DEVICE(1|0) [NAME=VALUE...]
                 local label=$1 iters=$2 want_dev=$3; shift 3; local pids=() st=0 r c0 c1
-                rm -f "/tmp/id-$label"; c0=$(counted)
+                rm -f "/tmp/id-$label"; c0=$(counted) || { echo "   UNMEASURED: counters unreadable before $label"; fail=1; return; }
                 for r in 0 1; do
                   env "$@" NCCL_HOSTID="srdsim-rank-$r" NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET \
                     timeout -k 10 600 "$bin" "$r" 2 "/tmp/id-$label" "$bytes" "$iters" > "/tmp/$label-$r" 2>&1 &
                   pids+=($!)
                 done
                 for r in 0 1; do wait "${pids[$r]}" || st=$?; done
-                c1=$(counted)
+                c1=$(counted) || { echo "   UNMEASURED: counters unreadable after $label"; fail=1; return; }
                 echo "== $label: exit $st, device counters moved $((c1 - c0)) bytes"
                 # Which provider and fabric each rank selected, then the timing; "srdsim" alone would match the pod's
-                # host name in every NCCL line.
+                # host name, which is in every NCCL line.
                 grep -hE "NET/OFI (Selected|Using)|NET/Plugin|Using network|\[srdsim\]|srdsim[0-9]+-rdm" /tmp/$label-0 /tmp/$label-1 | sed 's/^[^ ]* //' | sort -u | head -20
                 grep -h "RESULT" /tmp/$label-0 /tmp/$label-1
                 [ "$st" -eq 0 ] || { echo "   FAIL: a rank exited $st"; tail -5 /tmp/$label-0 /tmp/$label-1; fail=1; }
+                for r in 0 1; do
+                  grep -q "via NET/Libfabric/" /tmp/$label-$r || { echo "   FAIL: rank $r did not go through the network plugin"; fail=1; }
+                done
                 if [ "$want_dev" = 1 ]; then
                   [ $((c1 - c0)) -ge $((iters * bytes)) ] || { echo "   FAIL: the device counters moved less than $iters x $bytes bytes"; fail=1; }
                 else
@@ -112,3 +117,5 @@ spec:
       volumes:
         - name: shm
           emptyDir: {medium: Memory, sizeLimit: 8Gi}
+        - name: host-sys
+          hostPath: {path: /sys, type: Directory}

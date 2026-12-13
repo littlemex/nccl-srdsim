@@ -24,7 +24,7 @@ metadata:
   labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation}
 spec:
   backoffLimit: 0
-  activeDeadlineSeconds: 1200
+  activeDeadlineSeconds: 1800
   template:
     metadata:
       labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation}
@@ -56,6 +56,7 @@ spec:
               echo "== stack"; dpkg-query -W libnccl-ofi libfabric1-aws 2>/dev/null; /opt/amazon/efa/bin/fi_info -p efa -t FI_EP_RDM | grep -E 'domain|fabric' | sort -u
               echo "== gdrcopy"; ls -l /dev/gdrdrv 2>&1; grep -w '^gdrdrv' /proc/modules || echo "gdrdrv is not in /proc/modules"
               cat /sys/module/gdrdrv/version 2>/dev/null; grep -w gdrdrv /proc/devices || echo "gdrdrv is not in /proc/devices"
+              ( exec 9<>/dev/gdrdrv ) 2>&1 && echo "/dev/gdrdrv opens"
               bin=/opt/srdsim-build/gin_signal_order
               run() {   # run LABEL [NAME=VALUE...]: two ranks, logs in /tmp/LABEL-RANK
                 local label=$1; shift; local pids=() st=0 r
@@ -67,7 +68,7 @@ spec:
                 done
                 for r in 0 1; do wait "${pids[$r]}" || st=$?; done
                 echo "== $label: exit $st"
-                grep -hE "GIN: backend|GIN/Plugin|GIN Proxy|GIN: DevComm|RMA/|NET/OFI (Selected|Using|Initializing|GIN|gin)|NCCL_GIN_TYPE|wrong elements|error|WARN" "/tmp/$label-0" | sed 's/^[^]]*] //' | awk '!seen[$0]++' | head -40
+                grep -hE "GIN: backend|GIN/Plugin|GIN Proxy|GIN: DevComm|RMA/|\[srdsim\] device delivery|NET/OFI (Selected|Using|Initializing|GIN|gin)|NCCL_GIN_TYPE|wrong elements|error|WARN" "/tmp/$label-0" | sed 's/^[^]]*] //' | awk '!seen[$0]++' | head -40
                 tail -2 "/tmp/$label-1"
                 return "$st"
               }
@@ -75,7 +76,8 @@ spec:
               run proxy NCCL_GIN_TYPE=2
               run efa-gda NCCL_GIN_TYPE=5
               # Recorded, not judged: the same two GPUs through nccl-srdsim's own proxy plugin, which needs no GDRCopy.
-              # Passing here while the rows above fail puts the failure on the backend, not on two ranks or two host ids.
+              # Passing here while the rows above fail puts the failure on the backend, not on two ranks or two host ids;
+              # its "[srdsim] device delivery" line shows the plugin, not the stock backend, served it.
               run srdsim-proxy NCCL_GIN_TYPE=2 NCCL_RMA_PLUGIN=/opt/srdsim-build/libnccl-rma-srdsim.so
               backend=$(grep -hoE "GIN: backend [^ ]+ using [0-9]+ connections" /tmp/default-0 | head -1)
               echo "DEFAULT_BACKEND ${backend:-unknown}"

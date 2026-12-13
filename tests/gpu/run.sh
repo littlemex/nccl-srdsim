@@ -155,7 +155,7 @@ for mode in $MODES; do
             # The lines that say what was wrong come before the teardown lines a tail would show: print them first.
             for f in "$WORK"/log-"$mode"-"$seed"-*; do
                 echo "    == $f"
-                grep -hE "wrong element|timed out|NEGATIVE CONTROL|WARN|error" "$f" | head -5 | sed 's/^/    /'
+                { grep -hE "wrong element|timed out" "$f"; grep -hE "NEGATIVE CONTROL|WARN|error" "$f"; } | head -6 | sed 's/^/    /'
                 tail -5 "$f" | sed 's/^/    /'
             done
         done

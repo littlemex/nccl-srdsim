@@ -68,6 +68,9 @@ mkdir -p "$out"
 kubectl -n "$NAMESPACE" delete job "$job" --ignore-not-found --wait=true >/dev/null
 render > "$out/manifest.yaml"
 kubectl apply -f "$out/manifest.yaml"
+# The uid of the Job just applied, so that its pod, and not one left terminating by a Job of the same name deleted
+# above, is the one whose log is kept.
+uid=$(kubectl -n "$NAMESPACE" get job "$job" -o jsonpath='{.metadata.uid}')
 echo "waiting up to ${TIMEOUT}s for job/$job in $NAMESPACE (log: $out/log.txt)"
 
 # Wait for the Job to finish either way; a pod that never schedules is reported with its events.
@@ -79,11 +82,7 @@ while [ "$SECONDS" -lt "$end" ]; do
     case " $state " in *" Complete "*|*" Failed "*) break ;; esac
     sleep 10
 done
-# The pod of this Job, not one left terminating by the Job of the same name this script deleted above: pods are picked
-# by the controller-uid of the Job it applied.
-uid=$(kubectl -n "$NAMESPACE" get job "$job" -o jsonpath='{.metadata.uid}' 2>/dev/null || true)
-pod=""
-[ -n "$uid" ] && pod=$(kubectl -n "$NAMESPACE" get pods -l batch.kubernetes.io/controller-uid="$uid" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
+pod=$(kubectl -n "$NAMESPACE" get pods -l controller-uid="$uid" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
 if [ -n "$pod" ]; then
     kubectl -n "$NAMESPACE" logs "$pod" --all-containers > "$out/log.txt" 2>&1 || true
     kubectl -n "$NAMESPACE" describe pod "$pod" > "$out/pod.txt" 2>&1 || true
@@ -98,9 +97,9 @@ case " $state " in
     *) echo "job/$job did not finish within ${TIMEOUT}s; it is left running for inspection"; cat "$out/events.txt"; exit 1 ;;
 esac
 kubectl -n "$NAMESPACE" delete job "$job" --wait=false >/dev/null
-echo "${verdict:-VERDICT $name FAIL (no verdict line; see $out)}"
 # PASS needs both the line and a Job that completed: a PASS printed by a pod that then failed is not a pass.
 word=$(printf '%s\n' "$verdict" | awk '{print $3}')
-case " $state " in *" Complete "*) [ "$word" = PASS ] && exit 0 ;; esac
-[ "$word" = PASS ] && echo "the log says PASS but job/$job did not complete ($state)"
+case " $state " in *" Complete "*) if [ "$word" = PASS ]; then echo "$verdict"; exit 0; fi ;; esac
+if [ "$word" = PASS ]; then echo "VERDICT $name FAIL (the log says PASS but job/$job did not complete: $state)"
+else echo "${verdict:-VERDICT $name FAIL (no verdict line; see $out)}"; fi
 exit 1
