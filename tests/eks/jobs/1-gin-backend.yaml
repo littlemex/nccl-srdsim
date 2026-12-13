@@ -5,8 +5,13 @@
 # stands in for: it serves only the proxy backend (NCCL_GIN_TYPE=2); a device backend (GDAKI 3, EFA-GDA 5) bypasses it.
 #
 # Runs tests/gpu/gin_signal_order, two ranks on two GPUs, each told it is a separate host, three times: with
-# NCCL_GIN_TYPE unset, set to 2 (proxy over aws-ofi-nccl's RMA tables) and set to 5 (EFA-GDA). Each run's NCCL log
+# NCCL_GIN_TYPE unset, set to 2 (proxy over aws-ofi-nccl's RMA tables) and set to 5 (EFA-GDA); then once more through
+# nccl-srdsim's own plugin (NCCL_RMA_PLUGIN, proxy), as a control that needs no GDRCopy. Each run's NCCL log
 # keeps the lines that name the backend.
+#
+# GDRCopy: aws-ofi-nccl's GIN and NCCL's socket RMA both need /dev/gdrdrv, which a pod has only when the node loads the
+# gdrdrv module and the GPU device plugin hands the device to GPU containers (the NVIDIA device plugin's gdrcopyEnabled).
+# The Job prints both before it runs anything, and names GDRCopy as the cause when the logs say it could not be opened.
 #
 # PASS: the unset run finished with no wrong element (exit 0 on both ranks) and its log names the backend it used
 # ("GIN: backend ... using"); that backend is printed as DEFAULT_BACKEND. The explicit runs are recorded, not judged:
@@ -49,6 +54,8 @@ spec:
               echo "== machine"; nvidia-smi --query-gpu=index,name,compute_cap,driver_version,pci.bus_id --format=csv
               ls /dev/infiniband; ulimit -l
               echo "== stack"; dpkg-query -W libnccl-ofi libfabric1-aws 2>/dev/null; /opt/amazon/efa/bin/fi_info -p efa -t FI_EP_RDM | grep -E 'domain|fabric' | sort -u
+              echo "== gdrcopy"; ls -l /dev/gdrdrv 2>&1; grep -w '^gdrdrv' /proc/modules || echo "gdrdrv is not in /proc/modules"
+              cat /sys/module/gdrdrv/version 2>/dev/null; grep -w gdrdrv /proc/devices || echo "gdrdrv is not in /proc/devices"
               bin=/opt/srdsim-build/gin_signal_order
               run() {   # run LABEL [NAME=VALUE...]: two ranks, logs in /tmp/LABEL-RANK
                 local label=$1; shift; local pids=() st=0 r
@@ -60,15 +67,21 @@ spec:
                 done
                 for r in 0 1; do wait "${pids[$r]}" || st=$?; done
                 echo "== $label: exit $st"
-                grep -hE "GIN: backend|GIN/Plugin|GIN Proxy|GIN: DevComm|NET/OFI (Selected|Using|Initializing|GIN|gin)|NCCL_GIN_TYPE|wrong elements|error|WARN" "/tmp/$label-0" | sort -u | head -40
+                grep -hE "GIN: backend|GIN/Plugin|GIN Proxy|GIN: DevComm|RMA/|NET/OFI (Selected|Using|Initializing|GIN|gin)|NCCL_GIN_TYPE|wrong elements|error|WARN" "/tmp/$label-0" | sed 's/^[^]]*] //' | awk '!seen[$0]++' | head -40
                 tail -2 "/tmp/$label-1"
                 return "$st"
               }
               run default; st_default=$?
               run proxy NCCL_GIN_TYPE=2
               run efa-gda NCCL_GIN_TYPE=5
+              # Recorded, not judged: the same two GPUs through nccl-srdsim's own proxy plugin, which needs no GDRCopy.
+              # Passing here while the rows above fail puts the failure on the backend, not on two ranks or two host ids.
+              run srdsim-proxy NCCL_GIN_TYPE=2 NCCL_RMA_PLUGIN=/opt/srdsim-build/libnccl-rma-srdsim.so
               backend=$(grep -hoE "GIN: backend [^ ]+ using [0-9]+ connections" /tmp/default-0 | head -1)
               echo "DEFAULT_BACKEND ${backend:-unknown}"
+              if [ -z "$backend" ] && grep -q "Failed to initialize GDRCopy" /tmp/default-0; then
+                echo "CAUSE no GIN backend: GDRCopy could not be opened in this pod (see == gdrcopy above); the question is not answered"
+              fi
               if [ "$st_default" -eq 0 ] && [ -n "$backend" ]; then echo "VERDICT 1-gin-backend PASS"; exit 0; fi
               echo "VERDICT 1-gin-backend FAIL"; exit 1
       volumes:

@@ -79,13 +79,19 @@ while [ "$SECONDS" -lt "$end" ]; do
     case " $state " in *" Complete "*|*" Failed "*) break ;; esac
     sleep 10
 done
-pod=$(kubectl -n "$NAMESPACE" get pods -l job-name="$job" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
+# The pod of this Job, not one left terminating by the Job of the same name this script deleted above: pods are picked
+# by the controller-uid of the Job it applied.
+uid=$(kubectl -n "$NAMESPACE" get job "$job" -o jsonpath='{.metadata.uid}' 2>/dev/null || true)
+pod=""
+[ -n "$uid" ] && pod=$(kubectl -n "$NAMESPACE" get pods -l batch.kubernetes.io/controller-uid="$uid" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
 if [ -n "$pod" ]; then
     kubectl -n "$NAMESPACE" logs "$pod" --all-containers > "$out/log.txt" 2>&1 || true
     kubectl -n "$NAMESPACE" describe pod "$pod" > "$out/pod.txt" 2>&1 || true
 fi
 kubectl -n "$NAMESPACE" get events --field-selector involvedObject.name="${pod:-$job}" > "$out/events.txt" 2>&1 || true
-verdict=$(grep -E "^VERDICT " "$out/log.txt" 2>/dev/null | tail -1 || true)
+# The verdict is the last line "VERDICT <name> PASS|FAIL [detail]" whose name is this one; the word after the name
+# decides, not the end of the line (the build appends the image it pushed).
+verdict=$(grep -E "^VERDICT $name (PASS|FAIL)( |\$)" "$out/log.txt" 2>/dev/null | tail -1 || true)
 case " $state " in
     *" Complete "*) ;;
     *" Failed "*) ;;
@@ -93,4 +99,8 @@ case " $state " in
 esac
 kubectl -n "$NAMESPACE" delete job "$job" --wait=false >/dev/null
 echo "${verdict:-VERDICT $name FAIL (no verdict line; see $out)}"
-case "$verdict" in *" PASS") exit 0 ;; *) exit 1 ;; esac
+# PASS needs both the line and a Job that completed: a PASS printed by a pod that then failed is not a pass.
+word=$(printf '%s\n' "$verdict" | awk '{print $3}')
+case " $state " in *" Complete "*) [ "$word" = PASS ] && exit 0 ;; esac
+[ "$word" = PASS ] && echo "the log says PASS but job/$job did not complete ($state)"
+exit 1

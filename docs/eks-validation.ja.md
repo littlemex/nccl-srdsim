@@ -63,13 +63,15 @@ tests/eks/run.sh 5-provider-vs-device
 |---|---|---|---|---|---|
 | 4 | `4-topology` | 0 | 0 | 2 分 (とイメージの取得) | GPU と EFA デバイスが NUMA ノードつきで見つかり、`tools/hwloc_xml.py` が結果を同じ EFA の数で読み戻せる |
 | 3 | `3-fi-beside-efa` | 0 | 1 | 2 分 | `test_fi_beside_efa` が通る: 名指ししないと `efa` に答えるのはデバイスだけでメッセージを運び、名指しするとプロバイダだけが答える。終わったあともデバイスが同じドメインを返す |
-| 1 | `1-gin-backend` | 2 | 1 | 10 分 | `NCCL_GIN_TYPE` を設定せずに、インストーラの部品の上で `gin_signal_order` が誤った要素 0 で終わり、NCCL のログに使ったバックエンドが出る (`DEFAULT_BACKEND` として表示)。`NCCL_GIN_TYPE=2` (proxy) と `5` (EFA-GDA) の結果は記録するだけで判定しない |
+| 1 | `1-gin-backend` | 2 | 1 | 10 分 | `NCCL_GIN_TYPE` を設定せずに、インストーラの部品の上で `gin_signal_order` が誤った要素 0 で終わり、NCCL のログに使ったバックエンドが出る (`DEFAULT_BACKEND` として表示)。`NCCL_GIN_TYPE=2` (proxy) と `5` (EFA-GDA)、および nccl-srdsim 自身のプラグインを通す 1 回の結果は記録するだけで判定しない |
 | 2 | `2-gpu-recipe` | 1 | 0 | 15 分 | `tests/gpu/recipe.sh 3 5` が 0 で終わる。つまり両方の GPU テストのすべての配達モードが求められる結果を出した |
-| 5 | `5-provider-vs-device` | 2 | 1 | 10 分 | 8 MiB の `all_reduce` がどの行でも誤った要素 0。デバイスの行はデバイスのバイト数カウンタを 8 MiB 以上動かし、プロバイダの行は 1 バイトも動かさない |
+| 5 | `5-provider-vs-device` | 2 | 1 | 10 分 | 8 MiB の `all_reduce` がどの行でも誤った要素 0。デバイスの行はデバイスのバイト数カウンタを反復回数 x 8 MiB 以上動かし、プロバイダの行は 1 バイトも動かさない。読めるバイト数カウンタが無ければ `UNMEASURED` で失敗 |
 
 ## テスト 1: どの GIN バックエンドか
 
 nccl-srdsim の RMA プラグインが受け持つのは NCCL の GIN の proxy バックエンド (`NCCL_GIN_TYPE=2`) である。GPU が NIC を直接動かすデバイス側のバックエンド (GDAKI の `3`、EFA-GDA の `5`) はプラグインを通らない。NCCL 自身の番号 (`nccl_device/core.h`) では `2` が proxy、`3` が GDAKI、`5` が EFA-GDA である。aws-ofi-nccl 1.23.0 は EFA-GDA の GIN の表 (`ncclGinPlugin_v15`) と、NCCL の proxy 用の RMA の表 (`ncclRmaPlugin_v14` から `_v16`) を出している。NCCL は外部の proxy の GIN プラグインを使わず、RMA の表の上の自前の proxy を使う。だからソースから見た予想は、デバイスが対応していれば設定なしの実行は EFA-GDA を使う、である。Job はそれを実測する。
+
+aws-ofi-nccl の GIN も NCCL のソケットの RMA も GDRCopy を使うので、Pod には `/dev/gdrdrv` が渡っていなければならない。ノードが `gdrdrv` モジュールを読み込み、NVIDIA の device plugin が GPU のコンテナにその装置を渡す (`gdrcopyEnabled` の設定) ことが要る。Job は実行の前に両方を出し、NCCL が GDRCopy を開けなかったときは `CAUSE` の行を出す。GDRCopy が無いと GIN のバックエンドは 1 つも立たず、この問いには答えが出ない。
 
 使うのはインストーラが入れたものだけである。NCCL は `ld.so.conf` を通して `/opt/amazon/ofi-nccl/lib` の `libnccl-net.so` を見つけ、そのライブラリが GIN と RMA の表を持つ。`NCCL_RMA_PLUGIN` は設定しない。
 
@@ -79,4 +81,4 @@ nccl-srdsim の RMA プラグインが受け持つのは NCCL の GIN の proxy 
 
 ## テスト 5: この機械でプロバイダにかかる費用
 
-2 枚の GPU に 2 ランクを置き、それぞれに別の `NCCL_HOSTID` を与えて、NCCL に aws-ofi-nccl を `OFI_NCCL_PROTOCOL=RDMA` で使わせる。`tests/gpu/all_reduce.cu` が `all_reduce` を 1 回ずつ時間を測り、要素を全部確かめる。Job は各行の前後で、Pod に割り当てられた 1 つの EFA デバイスのバイト数カウンタを読むので、どの経路がデータを運んだかを測って決められる。デバイスの行はカウンタを動かさなければならず、プロバイダの行は何も動かしてはならない。行の組み方は docs/libfabric-provider.ja.md の p5en.48xlarge の測定と同じで、そこではデバイスが 0.83 ms、既定のプロバイダが 4.1 秒、1 MiB のチャンクで 6.5 ms だった。
+2 枚の GPU に 2 ランクを置き、それぞれに別の `NCCL_HOSTID` を与えて、NCCL に aws-ofi-nccl を `OFI_NCCL_PROTOCOL=RDMA` で使わせる。`tests/gpu/all_reduce.cu` が `all_reduce` を 1 回ずつ時間を測り、要素を全部確かめる。Job は各行の前後で、Pod に割り当てられた 1 つの EFA デバイスのバイト数カウンタを読むので、どの経路がデータを運んだかを測って決められる。デバイスの行はカウンタを動かさなければならず、プロバイダの行は何も動かしてはならない。Pod はホストのネットワーク名前空間を使う。それ以外の名前空間からは、カーネルが RDMA デバイスを `hw_counters` 無しで見せるからである。`NCCL_SOCKET_IFNAME=lo` で NCCL の初期接続をループバックに留めるので、ホストのインタフェースで待ち受けるものは無い。読めるバイト数カウンタが無いときは、カウンタを 0 と読まずに `UNMEASURED` と出して失敗にする。行の組み方は docs/libfabric-provider.ja.md の p5en.48xlarge の測定と同じで、そこではデバイスが 0.83 ms、既定のプロバイダが 4.1 秒、1 MiB のチャンクで 6.5 ms だった。

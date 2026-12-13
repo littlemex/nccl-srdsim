@@ -126,7 +126,7 @@ for mode in $MODES; do
             # where the test can name it, not any corruption.
             [ "$worst" -eq 1 ] || bad_seeds+=("$seed")
             if [ -n "${CONTROL_EXPECT:-}" ] && ! grep -qhE -- "$CONTROL_EXPECT" "$WORK"/log-"$mode"-"$seed"-*; then
-                echo "    seed $seed: no rank logged a wrong element matching '$CONTROL_EXPECT'"; bad_seeds+=("$seed")
+                echo "    $mode seed $seed: no rank logged a wrong element matching '$CONTROL_EXPECT'"; bad_seeds+=("$seed")
             fi
         elif [ "$mode" = violate-i1 ]; then
             [ "$worst" -le 1 ] || bad_seeds+=("$seed")
@@ -152,7 +152,12 @@ for mode in $MODES; do
     if [ "$verdict" = FAIL ]; then
         fail=1
         for seed in "${bad_seeds[@]}"; do
-            for f in "$WORK"/log-"$mode"-"$seed"-*; do echo "    == $f"; tail -5 "$f" | sed 's/^/    /'; done
+            # The lines that say what was wrong come before the teardown lines a tail would show: print them first.
+            for f in "$WORK"/log-"$mode"-"$seed"-*; do
+                echo "    == $f"
+                grep -hE "wrong element|timed out|NEGATIVE CONTROL|WARN|error" "$f" | head -5 | sed 's/^/    /'
+                tail -5 "$f" | sed 's/^/    /'
+            done
         done
     fi
 done

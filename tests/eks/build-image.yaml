@@ -80,7 +80,7 @@ spec:
                 --local context=/workspace --local dockerfile=/workspace/tests/eks --opt filename=Dockerfile \
                 --opt platform=linux/amd64 \
                 --output "type=image,name=$REPOSITORY:$TAG,push=true" \
-              && echo "VERDICT build PASS $REPOSITORY:$TAG" || { echo "VERDICT build FAIL"; exit 1; }
+              && echo "VERDICT build PASS image $REPOSITORY:$TAG" || { echo "VERDICT build FAIL"; exit 1; }
           env:
             - {name: REPOSITORY, value: "${REPOSITORY}"}
             - {name: TAG, value: "${TAG}"}

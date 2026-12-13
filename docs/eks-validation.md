@@ -63,13 +63,15 @@ tests/eks/run.sh 5-provider-vs-device
 |---|---|---|---|---|---|
 | 4 | `4-topology` | 0 | 0 | 2 min (plus the image pull) | GPUs and EFA devices are found with known NUMA nodes, and `tools/hwloc_xml.py` reads the result back with the same EFA count |
 | 3 | `3-fi-beside-efa` | 0 | 1 | 2 min | `test_fi_beside_efa` passes: not named, only the device answers to `efa` and carries messages; named, only the provider does; and the device lists the same domains afterwards |
-| 1 | `1-gin-backend` | 2 | 1 | 10 min | With `NCCL_GIN_TYPE` unset, `gin_signal_order` finishes on the installer's stack with no wrong element and NCCL's log names the backend, printed as `DEFAULT_BACKEND`. The runs with `NCCL_GIN_TYPE=2` (proxy) and `5` (EFA-GDA) are recorded, not judged |
+| 1 | `1-gin-backend` | 2 | 1 | 10 min | With `NCCL_GIN_TYPE` unset, `gin_signal_order` finishes on the installer's stack with no wrong element and NCCL's log names the backend, printed as `DEFAULT_BACKEND`. The runs with `NCCL_GIN_TYPE=2` (proxy) and `5` (EFA-GDA), and one through nccl-srdsim's own plugin, are recorded, not judged |
 | 2 | `2-gpu-recipe` | 1 | 0 | 15 min | `tests/gpu/recipe.sh 3 5` exits 0: every delivery mode of both GPU tests produced its required outcome |
-| 5 | `5-provider-vs-device` | 2 | 1 | 10 min | The 8 MiB `all_reduce` has no wrong element in any row; the device row moved at least 8 MiB through the device's byte counters, and no provider row moved any |
+| 5 | `5-provider-vs-device` | 2 | 1 | 10 min | The 8 MiB `all_reduce` has no wrong element in any row; the device row moved at least its iterations times 8 MiB through the device's byte counters, and no provider row moved any; a device without readable byte counters is `UNMEASURED` and fails |
 
 ## Test 1: which GIN backend
 
 nccl-srdsim's RMA plugin serves NCCL's GIN proxy backend (`NCCL_GIN_TYPE=2`); a device-side backend, where the GPU drives the NIC (GDAKI, `3`, or EFA-GDA, `5`), bypasses it. In NCCL's own numbering (`nccl_device/core.h`), `2` is the proxy, `3` GDAKI and `5` EFA-GDA. aws-ofi-nccl 1.23.0 exports an EFA-GDA GIN table (`ncclGinPlugin_v15`) and RMA tables for NCCL's proxy (`ncclRmaPlugin_v14` to `_v16`); NCCL skips an external proxy GIN plugin in favour of its own proxy over the RMA table. So the expectation, from the source, is that the unset run uses EFA-GDA where the device supports it. The Job measures it.
+
+Both aws-ofi-nccl's GIN and NCCL's socket RMA need GDRCopy, so the pod must be given `/dev/gdrdrv`: the node loads the `gdrdrv` module and the NVIDIA device plugin hands the device to GPU containers (its `gdrcopyEnabled` setting). The Job prints both before it runs, and prints a `CAUSE` line when NCCL could not open GDRCopy; without it no GIN backend comes up and the question is not answered.
 
 It uses only what the installer provides: NCCL finds `libnccl-net.so` in `/opt/amazon/ofi-nccl/lib` through `ld.so.conf`, and that library carries the GIN and RMA tables. No `NCCL_RMA_PLUGIN` is set.
 
@@ -79,4 +81,4 @@ It uses only what the installer provides: NCCL finds `libnccl-net.so` in `/opt/a
 
 ## Test 5: what the provider costs on this machine
 
-Two ranks on two GPUs, each with its own `NCCL_HOSTID`, so that NCCL goes through aws-ofi-nccl with `OFI_NCCL_PROTOCOL=RDMA`. `tests/gpu/all_reduce.cu` times each `all_reduce` and checks every element. Around each row the Job reads the byte counters of the one EFA device the pod was given, so which path carried the data is measured: the device row must move the data through them, a provider row must not move anything. The rows are the ones docs/libfabric-provider.md reports for a p5en.48xlarge, where the device took 0.83 ms, the provider 4.1 s with its defaults and 6.5 ms with 1 MiB chunks.
+Two ranks on two GPUs, each with its own `NCCL_HOSTID`, so that NCCL goes through aws-ofi-nccl with `OFI_NCCL_PROTOCOL=RDMA`. `tests/gpu/all_reduce.cu` times each `all_reduce` and checks every element. Around each row the Job reads the byte counters of the one EFA device the pod was given, so which path carried the data is measured: the device row must move the data through them, a provider row must not move anything. The pod uses the host's network namespace, because from any other namespace the kernel shows an RDMA device without its `hw_counters`; `NCCL_SOCKET_IFNAME=lo` keeps NCCL's bootstrap on loopback, so nothing listens on the host's interfaces. When the device has no byte counter to read, the Job prints `UNMEASURED` and fails rather than read the counters as 0. The rows are the ones docs/libfabric-provider.md reports for a p5en.48xlarge, where the device took 0.83 ms, the provider 4.1 s with its defaults and 6.5 ms with 1 MiB chunks.

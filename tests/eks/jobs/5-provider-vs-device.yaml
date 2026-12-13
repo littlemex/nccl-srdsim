@@ -10,7 +10,12 @@
 # reads the byte counters of the one EFA device this pod was given (ports/1/hw_counters/*bytes*), so that which path
 # carried the data is measured, not inferred from the configuration.
 #
-# PASS: every row finished with no wrong element on either rank; the device row moved at least 8 MiB through the
+# The pod runs in the host's network namespace: from any other namespace the kernel shows each RDMA device as a
+# compatibility copy without hw_counters, and every row would read 0 bytes. NCCL_SOCKET_IFNAME=lo keeps NCCL's bootstrap
+# on loopback (both ranks are in this pod), and the provider binds only to loopback, so nothing in it listens on the
+# host's interfaces. A device with no byte counter to read is reported UNMEASURED and fails: a missing counter is not 0.
+#
+# PASS: every row finished with no wrong element on either rank; the device row moved at least ITERS x 8 MiB through the
 # device's counters; every provider row moved nothing through them. A provider row that silently fell back to the device
 # fails the second rule, and one that reached neither fails the first. Times are recorded (RESULT lines), not judged; the p5en.48xlarge figures were
 # 0.83 ms for the device, 4.1 s with the defaults, 6.5 ms with 1 MiB chunks.
@@ -28,6 +33,8 @@ spec:
       labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation}
     spec:
       restartPolicy: Never
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
       nodeSelector: {node.kubernetes.io/instance-type: ${INSTANCE_TYPE}}
       tolerations:
         - {key: ${GPU_TAINT}, operator: Exists, effect: NoSchedule}
@@ -47,6 +54,7 @@ spec:
             - {name: OFI_NCCL_PROTOCOL, value: RDMA}
             - {name: FI_EFA_ENABLE_SHM_TRANSFER, value: "0"}
             - {name: FI_EFA_USE_HUGE_PAGE, value: "0"}
+            - {name: NCCL_SOCKET_IFNAME, value: lo}
           volumeMounts:
             - {name: shm, mountPath: /dev/shm}
           command: ["/bin/bash", "-c"]
@@ -60,8 +68,18 @@ spec:
               # The device this pod was given: the one whose uverbs node is in /dev/infiniband.
               uv=$(ls /dev/infiniband | grep -m1 '^uverbs') || { echo "no EFA device in this pod"; echo "VERDICT 5-provider-vs-device FAIL"; exit 1; }
               dev=$(cat /sys/class/infiniband_verbs/$uv/ibdev); echo "== EFA device $dev ($uv)"
-              ls /sys/class/infiniband/$dev/ports/1/hw_counters/
-              counted() { cat /sys/class/infiniband/$dev/ports/1/hw_counters/*bytes* 2>/dev/null | awk '{s += $1} END {print s + 0}'; }
+              # The port's byte counters, else the device's; none at all is a run that cannot judge which path was taken.
+              cdir=""
+              for c in /sys/class/infiniband/$dev/ports/1/hw_counters /sys/class/infiniband/$dev/hw_counters; do
+                ls "$c"/*bytes* >/dev/null 2>&1 && { cdir=$c; break; }
+              done
+              if [ -z "$cdir" ]; then
+                echo "UNMEASURED: no byte counter under /sys/class/infiniband/$dev (ports/1/hw_counters or hw_counters)"
+                ls /sys/class/infiniband/$dev /sys/class/infiniband/$dev/ports/1 2>&1
+                echo "VERDICT 5-provider-vs-device FAIL"; exit 1
+              fi
+              echo "== counters $cdir:" $(cd "$cdir" && ls -- *bytes*)
+              counted() { cat "$cdir"/*bytes* | awk '{s += $1} END {print s + 0}'; }
               fail=0
               row() {   # row LABEL ITERS DEVICE(1|0) [NAME=VALUE...]
                 local label=$1 iters=$2 want_dev=$3; shift 3; local pids=() st=0 r c0 c1
@@ -74,10 +92,13 @@ spec:
                 for r in 0 1; do wait "${pids[$r]}" || st=$?; done
                 c1=$(counted)
                 echo "== $label: exit $st, device counters moved $((c1 - c0)) bytes"
-                grep -hE "RESULT|NET/OFI (Selected|Using)|NET/Plugin|Using network|srdsim" /tmp/$label-0 /tmp/$label-1 | sort -u | head -20
+                # Which provider and fabric each rank selected, then the timing; "srdsim" alone would match the pod's
+                # host name in every NCCL line.
+                grep -hE "NET/OFI (Selected|Using)|NET/Plugin|Using network|\[srdsim\]|srdsim[0-9]+-rdm" /tmp/$label-0 /tmp/$label-1 | sed 's/^[^ ]* //' | sort -u | head -20
+                grep -h "RESULT" /tmp/$label-0 /tmp/$label-1
                 [ "$st" -eq 0 ] || { echo "   FAIL: a rank exited $st"; tail -5 /tmp/$label-0 /tmp/$label-1; fail=1; }
                 if [ "$want_dev" = 1 ]; then
-                  [ $((c1 - c0)) -ge "$bytes" ] || { echo "   FAIL: the device did not carry the data"; fail=1; }
+                  [ $((c1 - c0)) -ge $((iters * bytes)) ] || { echo "   FAIL: the device counters moved less than $iters x $bytes bytes"; fail=1; }
                 else
                   [ $((c1 - c0)) -eq 0 ] || { echo "   FAIL: the device moved bytes in a provider row"; fail=1; }
                 fi

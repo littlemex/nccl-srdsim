@@ -61,7 +61,7 @@ __global__ void ring(ncclDevComm comm, ncclDevResourceHandle hbuf, int rounds, s
     const ncclSymPtr<uint32_t> base = ncclGetResourceBuffer(comm, hbuf);
     uint32_t* local = static_cast<uint32_t*>(ncclGetResourceBufferLocalPointer(comm, hbuf));
     uint32_t* src = local + size_t(b) * elts;
-    const volatile uint32_t* dst = local + (size_t(blocks) + b) * elts;
+    volatile uint32_t* dst = local + (size_t(blocks) + b) * elts;
     const size_t src_off = base.offset + size_t(b) * elts * sizeof(uint32_t);
     const size_t dst_off = base.offset + (size_t(blocks) + b) * elts * sizeof(uint32_t);
 
@@ -84,6 +84,13 @@ __global__ void ring(ncclDevComm comm, ncclDevResourceHandle hbuf, int rounds, s
         }
         __syncthreads();
     };
+
+    // The destination starts out holding "round -1" of the owner it reads from, so a get that is counted as landed
+    // before round 0's data is in place leaves a value the check can name as stale, as in every later round, rather
+    // than whatever the allocation held. The stores are made visible before any get of this block is issued below.
+    for (size_t i = threadIdx.x; i < elts; i += blockDim.x) dst[i] = expected(-1, up, b, i);
+    __threadfence_system();
+    __syncthreads();
 
     int r = 0;
     for (; r < rounds; ++r) {
@@ -209,13 +216,19 @@ int main(int argc, char** argv) {
         // What the wrong element held: the previous round's value, another block's or owner's, or something else.
         std::printf("rank %d: the first wrong element was round %d block %d index %llu: held %#x, expected %#x",
                     rank, host.wrong_round, host.wrong_block, host.wrong_index, host.wrong_got, host.wrong_want);
+        // Stale: an earlier round's value (round -1 is what the destination starts out holding) of the very owner and
+        // block the element was read from, which is what a get counted as landed too early leaves behind.
+        const int up = (rank + nranks - 1) % nranks;
         bool named = false;
         for (int rr = -1; rr <= rounds and not named; ++rr)
             for (int o = 0; o < nranks and not named; ++o)
                 for (int bb = 0; bb < blocks and not named; ++bb) {
                     const uint32_t v = (uint32_t(rr + 1) * 0x9E3779B1u) ^ (uint32_t(o) * 0x85EBCA6Bu) ^
                                        (uint32_t(bb) * 0xC2B2AE35u) ^ uint32_t(host.wrong_index);
-                    if (v == host.wrong_got) { std::printf(" (round %d's value of rank %d block %d)", rr, o, bb); named = true; }
+                    if (v != host.wrong_got) continue;
+                    named = true;
+                    std::printf(" (round %d's value of rank %d block %d)", rr, o, bb);
+                    if (rr < host.wrong_round and o == up and bb == host.wrong_block) std::printf(" stale");
                 }
         std::printf("\n");
     }
