@@ -75,8 +75,21 @@ uid_p=$(kubectl -n "$NAMESPACE" get job "$primary" -o jsonpath='{.metadata.uid}'
 uid_s=$(kubectl -n "$NAMESPACE" get job "$secondary" -o jsonpath='{.metadata.uid}')
 echo "waiting up to ${TIMEOUT}s for job/$primary and job/$secondary in $NAMESPACE (logs under $out/)"
 
-cond() { kubectl -n "$NAMESPACE" get job "$1" -o jsonpath='{range .status.conditions[?(@.status=="True")]}{.type}{" "}{end}' 2>/dev/null || true; }
-done_state() { case " $1 " in *" Complete "*|*" Failed "*) return 0 ;; *) return 1 ;; esac; }
+# cond prints the Job's true conditions, or "GONE" when kubectl reports the Job itself as NotFound -- distinct
+# from an empty/pending condition list, so a Job deleted by something other than this script (the shared
+# cluster's own housekeeping has done this to a Job between its own completion and this loop's next poll) is
+# not mistaken for "still running" and waited out to TIMEOUT.
+cond() {
+    local raw
+    if ! raw=$(kubectl -n "$NAMESPACE" get job "$1" \
+        -o jsonpath='{range .status.conditions[?(@.status=="True")]}{.type}{" "}{end}' 2>&1); then
+        case "$raw" in *NotFound*) echo GONE; return ;; esac
+        echo ""; return
+    fi
+    echo "$raw"
+}
+done_state() { case " $1 " in *" Complete "*|*" Failed "*|*GONE*) return 0 ;; *) return 1 ;; esac; }
+is_gone() { case " $1 " in *GONE*) return 0 ;; *) return 1 ;; esac; }
 
 end=$((SECONDS + TIMEOUT))
 state_p="" state_s=""
@@ -103,9 +116,15 @@ verdict() {  # verdict ROLE VNAME -> the last line "VERDICT VNAME PASS|FAIL ..."
 v_p=$(verdict primary "$vprimary"); v_s=$(verdict secondary "$vsecondary")
 w_p=$(printf '%s\n' "$v_p" | awk '{print $3}'); w_s=$(printf '%s\n' "$v_s" | awk '{print $3}')
 
-kubectl -n "$NAMESPACE" delete job "$primary" "$secondary" --wait=false >/dev/null
-kubectl -n "$NAMESPACE" delete service "$primary" --wait=false >/dev/null
+kubectl -n "$NAMESPACE" delete job "$primary" "$secondary" --ignore-not-found --wait=false >/dev/null
+kubectl -n "$NAMESPACE" delete service "$primary" --ignore-not-found --wait=false >/dev/null
 
+if is_gone "$state_p" || is_gone "$state_s"; then
+    echo "the Job object for job/$primary and/or job/$secondary disappeared before this script saw it reach" \
+         "Complete or Failed (deleted by something other than this run); this is not the same as still running." \
+         "See $out/ for whatever pod log/events survived." >&2
+    exit 1
+fi
 if ! done_state "$state_p" || ! done_state "$state_s"; then
     echo "job/$primary ($state_p) and/or job/$secondary ($state_s) did not finish within ${TIMEOUT}s; see $out/"
     exit 1

@@ -78,12 +78,22 @@ kubectl apply -f "$out/manifest.yaml"
 uid=$(kubectl -n "$NAMESPACE" get job "$job" -o jsonpath='{.metadata.uid}')
 echo "waiting up to ${TIMEOUT}s for job/$job in $NAMESPACE (log: $out/log.txt)"
 
-# Wait for the Job to finish either way; a pod that never schedules is reported with its events.
+# Wait for the Job to finish either way; a pod that never schedules is reported with its events. A Job that
+# disappears mid-wait (deleted by something other than this script, e.g. the shared cluster's own housekeeping;
+# seen for real with a build Job cleaned up between its own completion and this loop's next poll) is a third
+# outcome, distinct from "still running": kubectl reports it as NotFound, not as an empty/pending condition list,
+# so it is detected here instead of being silently retried until TIMEOUT claims a Job that is not running at all
+# "did not finish".
 end=$((SECONDS + TIMEOUT))
 state=""
+gone=0
 while [ "$SECONDS" -lt "$end" ]; do
-    state=$(kubectl -n "$NAMESPACE" get job "$job" \
-        -o jsonpath='{range .status.conditions[?(@.status=="True")]}{.type}{" "}{end}' 2>/dev/null || true)
+    if ! raw=$(kubectl -n "$NAMESPACE" get job "$job" \
+        -o jsonpath='{range .status.conditions[?(@.status=="True")]}{.type}{" "}{end}' 2>&1); then
+        case "$raw" in *NotFound*) gone=1; break ;; esac
+        sleep 10; continue
+    fi
+    state=$raw
     case " $state " in *" Complete "*|*" Failed "*) break ;; esac
     sleep 10
 done
@@ -96,6 +106,12 @@ kubectl -n "$NAMESPACE" get events --field-selector involvedObject.name="${pod:-
 # The verdict is the last line "VERDICT <name> PASS|FAIL [detail]" whose name is this one; the word after the name
 # decides, not the end of the line (the build appends the image it pushed).
 verdict=$(grep -E "^VERDICT $name (PASS|FAIL)( |\$)" "$out/log.txt" 2>/dev/null | tail -1 || true)
+if [ "$gone" -eq 1 ]; then
+    echo "the Job object for $job disappeared before this script saw it reach Complete or Failed" \
+         "(deleted by something other than this run); this is not the same as still running." \
+         "${pod:+log/events for pod $pod were} ${pod:-no pod was found either,} saved under $out for inspection." >&2
+    exit 1
+fi
 case " $state " in
     *" Complete "*) ;;
     *" Failed "*) ;;
