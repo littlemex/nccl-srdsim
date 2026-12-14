@@ -68,6 +68,15 @@ export NODE1=node-a.example.internal NODE2=node-b.example.internal
 tests/eks/run2.sh 6-nccl-2node
 ```
 
+テスト 7・9・10 も同じように実機 2 台を跨ぐので `run2.sh` を使う。テスト 8 は 1 ノードで済むので `run.sh` を使う。
+
+```bash
+tests/eks/run2.sh 7-nixl-2node
+tests/eks/run.sh 8-gin-weak-only
+tests/eks/run2.sh 9-srdsim-plugin-2node
+tests/eks/run2.sh 10-nccl-tuning-2node
+```
+
 `tests/eks/run.sh` は Job を適用して終わりを待ち、ログと Pod の説明とイベントを `eks-results/<時刻>-<名前>/` に残し、Job を消して、判定どおりの終了コードで終わる。`tests/eks/run.sh render 名前` は適用せずにマニフェストを表示する。`tests/eks/run2.sh` は primary と secondary の両方について同じことをし、`primary-*`・`secondary-*` のファイルを並べて残す。判定に使うのは、Kubernetes 上のリソース名 (`srdsim-` が付く) ではなく、各 Pod 自身が出す `VERDICT <名前>-primary|secondary` の行である。
 
 `GPU_TAINT` は GPU ノードに付いた `NoSchedule` の taint のキーで、どの Job もこれと `workload`・`capacity-reservation` (全部 `operator: Exists`。共有プールの capacity reservation と workload の taint は、このテストが知らなくてよい値を持つため) を許容する。distai-platform の capacity pool が付けるのは `nvidia.com/gpu` (`accelerator.taint`) だけなので、そのプラットフォームでは残り 2 つの toleration は単に使われない。`distai.dev/startup-not-ready` のようなノードの準備待ちの taint は許容しない。ノードの準備ができるまで待つ。`NODE_NAMES` は、各 Job の `nodeAffinity` が縛る `kubernetes.io/hostname` のカンマ区切りの必須リストである。同じインスタンスタイプのノードがほかのテナントにもある共有プールでは、instance-type だけでは安全なノード選択にならない。テスト 4 は何も要求しないので、新しいノードで最初に動かすと、ノードがほかの仕事で埋まっていてもイメージをそこへ取ってこられる。
@@ -80,6 +89,10 @@ tests/eks/run2.sh 6-nccl-2node
 | 2 | `2-gpu-recipe` | 1 | 0 | 15 分 | `tests/gpu/recipe.sh 3 5` が 0 で終わる。つまり両方の GPU テストのすべての配達モードが求められる結果を出した |
 | 5 | `5-provider-vs-device` | 2 | 1 | 10 分 | 8 MiB の `all_reduce` がどの行でも誤った要素 0。デバイスの行はデバイスのバイト数カウンタを反復回数 x 8 MiB 以上動かし、プロバイダの行は 1 バイトも動かさない。読めるバイト数カウンタが無ければ `UNMEASURED` で失敗 |
 | 6 | `6-nccl-2node` | 8+8 | 8+8 | 15 分 (`run2.sh`、実機 2 台) | `all_reduce`・`sendrecv`・`all_to_all` (16 ランクのリング、両ホスト) と、`run_pairs` の 8 個の独立した 2-rank communicator のすべてのランクが誤った要素 0 で終わり、全ランクが `NET/OFI` を通り、`probe_rail` の単独ペアも 0 で終わり、両ホストの Job が完了する |
+| 7 | `7-nixl-2node` | 1 | 1-8 | 10 分 (`run2.sh`、実機 2 台) | `nixlbench` 自身の結果表を EFA 1 本と 8 本・512 MiB で取得でき、両側の Job が 0 で終わる |
+| 8 | `8-gin-weak-only` | 2 | 1 | 10 分 | `ginStrongSignalsRequired`・`ginVaSignalsRequired` を両方 false にした状態で `gin_signal_order`・`gin_get` が proxy バックエンドで通る。EFA-GDA の行は (別の無関係な理由での失敗を) 記録するだけで判定しない |
+| 9 | `9-srdsim-plugin-2node` | 2+2 | 1+1 | 15 分 (`run2.sh`、実機 2 台) | nccl-srdsim 自身の RMA プラグインを通す `gin_signal_order`・`gin_get` が、両側 8 ペアすべてで 0 で終わり、各ペアのログに `GIN: backend srdsim` (他のバックエンド名は出ない) と `[srdsim] device delivery` が出て、`probe_rail` はちょうど 1 本の EFA デバイスだけがバイトを動かしたことを示す |
+| 10 | `10-nccl-tuning-2node` | 2 | 1 | 10 分 (`run2.sh`、実機 2 台) | 各行の `all_reduce` (ベースライン 2 回+チューニング 6 回) が両ランクとも誤った要素 0 で終わり `NET/OFI` を通る。busbw 自体は記録するだけで判定しない |
 
 ## テスト 1: どの GIN バックエンドか
 
@@ -121,3 +134,62 @@ p6-b200.48xlarge での実測 (`results/20261214T094704Z-1-gin-backend/log.txt`)
 8 ペアの合計 (370-372 GB/s) についても一言: これは 8 本の独立したペアをほぼ同時に起動して測った値の単純な合計であり、8 本が実際に同時に動いていたことをバリアや時刻で確認してはいない (ここは未解決のまま)。1 ペアあたりの測定区間は約 11.5 ms x 10 反復 ≈ 116 ms と短く、全部を同じループで同時に起動しているので同時に動いていた可能性は高いが、独立に確認した証拠ではない。単独ペアの 46.5 GB/s・single-rail・約 93% という事実は、他のペアの有無によらず単独で成立する。16 ランクのリングで見えた 481-498 GB/s は、前述のとおり NVLink 分を含むので、上のどちらの数字とも比較できないままである。
 
 なお、このテストは `NCCL_RMA_PLUGIN`・`NCCL_NET_PLUGIN`・`LD_LIBRARY_PATH` のどれも上書きしておらず、`NET/OFI Selected provider is efa` という行もインストーラ自身の aws-ofi-nccl が出す標準の行である (nccl-srdsim 自身の RMA プラグインはテスト 1 の `srdsim-proxy` control でのみロードされ、このテストでは一度もロードしていない)。つまりテスト 6 が検証しているのは実機 EFA とインストーラの標準 aws-ofi-nccl の組み合わせであり、nccl-srdsim 自身を 2 ノードで検証したものではない。
+
+## テスト 7: NIXL で実機 2 台を跨ぐ
+
+NIXL と `nixlbench` を LIBFABRIC バックエンドだけでビルドし (`tests/eks/Dockerfile`)、テスト 6 と同じ実機 2 台のあいだで GPU メモリ同士を動かす。環境変数は ergo の PD の KV 転送と同じ設定 (`FI_EFA_USE_DEVICE_RDMA=1`、`FI_EFA_ENABLE_SHM_TRANSFER=0`) を使う。結果表が実際に保存される PASS まで、コードを読むだけでは分からない実機での修正が 4 回必要だった。
+
+1. `nixlbench --num_initiator_dev 8 --num_target_dev 8` は既定の `--mode SG` だと `determineTotal()` が `total = num_initiator_dev + num_target_dev = 16` を計算し、ASIO ランタイムは `total == 2` しか受け付けないため "Invalid total 16" で落ちる。`--mode MG` (1 プロセスが複数デバイスを自分で扱う) ならこの経路を通らない (`benchmark/nixlbench/src/worker/worker.cpp` で確認)。
+2. このホストの `/host/sys/class/infiniband/*/` は 10 エントリ (8 本の `rdmap*` に加えて 2 本の `ibp*`) を持つ。単純なアルファベット順の top-8 だと `ibp*` が先頭に来て、本来の `rdmap*` を 2 本取りこぼす。テスト 6・9・10 の `efa_snapshot` と同じ「実際に `hw_counters` を持つものだけ」フィルタで直した。
+3. 最後の `wait_for ready-efa8` がほぼ毎回タイムアウトした。primary は自分の efa8 が終わった直後にやることが無く、`ready-efa8` を書くのと HTTP サーバを kill するのをほぼ同時に行うため、secondary 側の 1 秒粒度のポーリングが追いつかない。この最後の同期は不要 (secondary 自身の `run_bench` の終了コードで十分) と判断して削除した。
+4. この修正のあとも、固定の `tail -40`/`-60` が efa8 の 16 レール分の後片付けログに押し出されて、結果表が保存される前に窓から外れていた。nixlbench 自身の表の見出し行 (`"Block Size (B)"`) から EOF まで出す方式に変えたところ、4 回目でようやく表自体も保存できた。
+
+512 MiB (536,870,912 バイト) での実測 (`results/20261214T121835Z-7-nixl-2node/{primary,secondary}-log.txt`):
+
+| EFA 本数 | 帯域 (GB/s) | 片方向理論値との比 |
+|---|---|---|
+| 1 本 | 48.50 | 48.50/50 = 97.0% |
+| 8 本 | 384.43 | 384.43/400 = 96.1% |
+
+どちらもテスト 6 の NCCL/aws-ofi-nccl の 8 ペア合計 (370.85-372.62 GB/s、92.7-93.2%) よりやや高い。別実装 (NIXL と NCCL) が別の種類の転送をしているので、どちらが優れているという主張はしない。数字は並べて記録するだけである。
+
+## テスト 8: GIN の signal 要求の宣言と、EFA-GDA の本当の壁
+
+`tests/gpu/gin_signal_order.cu` と `gin_get.cu` は `ginStrongSignalsRequired`・`ginVaSignalsRequired` をどちらも `true` と宣言していたが、どちらのカーネルのデータパスも weak な ready/free signal 以上のものを使っていない。この宣言こそが、テスト 1 の設定なしの実行で EFA-GDA が `gin_host.cc` 自身の早期チェックで即座に拒否されていた原因であり ("GIN strong signals are required, but the GIN plugin does not support them" → `ncclDevCommCreate` が失敗)、本当の能力不足ではなかった。両方の宣言を `false` に直して実機で再実行したところ (`tests/eks/jobs/8-gin-weak-only.yaml`、`results/20261214T115857Z-8-gin-weak-only/log.txt`、PASS)、この修正の効果が確認できた: その早期拒否は二度と出ない。EFA-GDA (`NCCL_GIN_TYPE=5`) は `ncclDevCommCreate` を通り過ぎ、代わりに aws-ofi-nccl 自身の `createContext` の中で、別の無関係な理由 (`gdaki_mmio_region: host_register_iomem failed`) で失敗するところまで到達する。これはホストの NVIDIA ドライバが `NVreg_RegistryDwords="PeerMappingOverride=1"` 付きでロードされていないことに起因する。このパラメータはノードのドライバロード時に決まるものであり、共有クラスタの Pod からは変更できない — このリポジトリのスコープ外で、クラスタ管理者の判断が要る。つまり「signal 要求の宣言の誤りを直せば EFA-GDA が通る」は誤りで、1 つの失敗を、このリポジトリ自身では解決できない別の本物の失敗に置き換えただけである。このテストでもう 1 つ見つけて直したのは、プラグイン側ではなくこのテスト自身のコードの分類ミスである: `gin_host.cc` の "DevComm setup failed" は、早期拒否のチェックとこの後者の無関係な `createContext` の失敗の両方が通る汎用のラッパーであり、このテストの以前の分類器はその区別を付けずに後者まで「拒否された」と誤って表示していた (5484cbf で修正)。
+
+## テスト 9: nccl-srdsim 自身のプラグインで実機 2 台を跨ぐ
+
+テスト 1〜8 は nccl-srdsim 自身の RMA プラグインを単一ノードだけで動かす (テスト 1 の `srdsim-proxy` control の行) か、インストーラ標準の aws-ofi-nccl を実機 2 台で動かす (テスト 6) かのどちらかで、nccl-srdsim 自身のプラグインをテスト 6 が確立したホスト間の境界を跨いで動かしたものはまだ無かった。`tests/eks/jobs/9-srdsim-plugin-2node.yaml` はそれを行う。`NCCL_RMA_PLUGIN` を `/opt/srdsim-build/libnccl-rma-srdsim.so` に向け、8 個の独立したホスト間 GPU ペア (テスト 6 の `run_pairs` と同じ形) で `gin_signal_order`・`gin_get`・`probe_rail` 配下の単独ペアを動かす。信頼できる PASS に至るまで、実際に流して初めて分かった実機での修正が 3 回必要だった。
+
+**最初の版の `all_reduce` ベースのチェックは、構造上そもそも検証できないことを検証したつもりになっていた。** `NCCL_RMA_PLUGIN` は、GIN のバックエンドが RMA の表を要求したときだけ NCCL が参照する別枠のプラグインスロットであり、普通の `ncclAllReduce` 呼び出しは `NCCL_GIN_TYPE` の値に関係なくこれを一切参照しない。最初の実行の `all_reduce-srdsim` の行は ~46 GB/s/ペア (テスト 6 のストック実装の基準と正確に一致) を測りながら、一度も `[srdsim] device delivery` をログに出していなかった。この行は (ラベルを変えるのではなく) 丸ごと削除し、`probe_rail` は `all_reduce` から、プラグインのデータパスを実際に通る `gin_get` に差し替えた。
+
+**同じ実行の PASS 条件は、正真正銘の成功を不合格にしていた。** ペアのログに `"NET/OFI Selected provider"` が出ていないことを条件にしていたが、これはこの行が出ればインストーラの aws-ofi-nccl がデータを運んだはずだという思い込みに基づく。あるペアのログは、この行が `RMA/Plugin: Successfully loaded`・`GIN: backend srdsim using 1 connections`・`[srdsim] device delivery`・`0 wrong elements` と同時に出ていることを示していた — NCCL 自身の bootstrap/制御プレーンは、GIN のデータパス自体が本当に別のプラグインを通っている場合でも、正当にインストーラの aws-ofi-nccl を使う。この条件は削除し、代わりに肯定的で完全一致の条件に置き換えた: 各ペアの重複排除済みの `GIN: backend` 行は、ちょうど `GIN: backend srdsim` でなければならない (他のバックエンドへの無言のフォールバックを排除する)。
+
+**`gin_get.cu` 自身の teardown バリアが、実機 2 台には存在しない共有ファイルシステムを前提にしていた。** 各 rank は `<ID_FILE>.done.<rank>` というファイルを自分の id 交換ファイルの隣に書き、相手の `.done.<rank>` ファイルが同じパスに現れるのを待っていたが、これは両 rank の `ID_FILE` が同じ 1 つの inode を指すとき (テスト 1 の「1 ホストの 2 rank を別ホストだと言い聞かせる」構成のときだけ) しか機能しない。テスト 9 の本当に 2 ホストな実行では、各 rank の `ID_FILE` はハーネスがバイナリ起動前に一度だけ作ったローカルコピーであり、実行中に双方向で同期される仕組みは無いため、相手の done ファイルは一生見えない。実機で動かすと、これが直接示された: 各ペアの rank 0 と rank 1 はそれぞれ自分の正しい `"...0 wrong elements"` を独立に出していた (データ転送自体は問題無かった) あと、60 秒ハングしてから `"rank <相手> never finished"` で exit 3 していた。put+signal の設計が対称な `gin_signal_order.cu` にはこのバリア自体が無く、修正の必要も無かった。ファイルベースの待ち合わせは、同じコミュニケータ上の `ncclAllReduce` (int32 1 個) 1 回に置き換えた — これは構造上トポロジーに依存しないので、2 つの rank が同じ Pod にいても実機 2 台にいても同じように動く。
+
+この修正 (commit `d652ce9`) を採用する前のレビューで、修正自体の失敗経路が未検証かつおそらく誤りであることが分かった: `ncclAllReduce` は enqueue するだけなので、本当にハングした相手がいる場合、実際にブロックする呼び出し (直後の `cudaStreamSynchronize`) の方が固まり、`ncclAllReduce` 自体がエラーを返すわけではない。しかも監視スレッドがタイムアウト時に呼ぶ `ncclCommAbort(comm)` のあと、本体スレッドはそのまま中断済みの communicator に対して `ncclDevCommDestroy(comm, ...)` を呼ぶ経路に入ってしまう — これは未定義動作であり、古いファイルベースの待ち合わせとこの置き換え自身のコメントがどちらも約束していた「決定的に exit 3 で落ちる」にはならない。監視スレッドは、タイムアウト時に `std::fprintf` と `std::_Exit(3)` を直接呼ぶ形に書き直し、`ncclCommAbort` もその後のチェックも無くして、古い待ち合わせとまったく同じ決定的・有界な振る舞いに合わせた。`volatile bool barrier_done` (データ競合) も `std::atomic<bool>` に変えた。再ビルドして実機で再実行 (commit `5fd5ac8`): 監視スレッド自身の失敗経路はこの修正後もまだ一度も実際には踏まれていない (どの実行もタイムアウト内に正常終了している) が、全部の PASS が依存している正常系の方は、直したコードのまま実機で最初から最後まで再検証できた。
+
+最終的に確定した結果は、3 回目の実行 (`results/20261214T124907Z-9-srdsim-plugin-2node/`、image tag `d652ce9`) と 4 回目の実行 (`results/20261214T134638Z-9-srdsim-plugin-2node/`、image tag `5fd5ac8`、上記の watchdog 修正後) のどちらも同じである: **両側・両回とも `VERDICT ... PASS`。** `gin_signal_order`・`gin_get` はどちらも両側 8 ペア全部が exit 0。`probe_rail` は両側ともちょうど 1 本の EFA デバイス (`rdmap79s0`) がちょうど 21,312 バイトだけ動いたことを示す (テスト 6 の `probe_rail` と同じ single-rail の確認を、今回はインストーラ標準の aws-ofi-nccl ではなく nccl-srdsim 自身のプラグインが GIN のデータパスにいる状態で行ったもの)。これでテスト 6 の末尾が名指ししていた穴 — nccl-srdsim 自身のプラグインの、インストーラ標準の aws-ofi-nccl だけでなく実機 2 台をまたぐ結果 — が埋まった。
+
+3 回目と 4 回目のあいだの再ビルドから、もう 1 つ作業手順上の教訓がある: クラスタ内 BuildKit のビルドが、この変更とは無関係な外部の SourceForge からのダウンロード (`asio-1.38.2.tar.gz`) で数分間固まり、その固まった Job を消して再ビルドしたところ、今度は完了した Job が `run.sh` の 10 秒ごとのポーリングが `Complete` 条件を観測する前に、共有クラスタ自身の housekeeping によって消されてしまった — ビルド自体はすでに成功して push 済みだったにもかかわらず、`run.sh` は存在しなくなった Job を自分のタイムアウトまでずっとポーリングし続けた。`run.sh` のポーリングループは「Job が消えた」と「Job がまだ動いている」をいま区別していない。これは実在する頑健性の穴だが、今回はこのテスト自体の結果を妨げなかった (push された image は ECR に対して直接確認した) ので、直さずにここに記録するだけにとどめる。
+
+## テスト 10: テスト 6 のベースラインに対する NCCL チューニング
+
+テスト 6 のホスト間ペア (片方向、EFA の公称 400 Gbit/s の約 93%) を既知の良好なベースラインとして、`tests/eks/jobs/10-nccl-tuning-2node.yaml` は `NCCL_PROTO`・`OFI_NCCL_PROTOCOL`・チャンネル数を 1 つずつ変え、再測定した 2 回のベースライン行と比較する。aws-ofi-nccl には `platform-aws.cpp` に、バイト配送順序の理由で EFA 上の `NCCL_PROTO` を `Simple` に上書きする分岐があるが、`insert_envvar(..., overwrite=false)` (`include/nccl_ofi_environ.h`) はユーザーがすでに設定した値を上書きしない。以下の比較を信用する前に、このソース自体を確認済みである。
+
+実測 (512 MiB、10 反復、`results/20261214T125213Z-10-nccl-tuning-2node/`、image tag `d652ce9`、初回・修正不要で一発 PASS)、primary 側の busbw:
+
+| 行 | 設定 | busbw (GB/s) | baseline-1 比 |
+|---|---|---|---|
+| baseline-1 | (既定) | 46.160 | — |
+| proto-ll128 | `NCCL_PROTO=LL128` | 31.150 | -32.5% |
+| proto-simple | `NCCL_PROTO=Simple` | 46.389 | +0.5% |
+| ofi-sendrecv | `OFI_NCCL_PROTOCOL=SENDRECV` | 31.568 | -31.6% |
+| ofi-rdma | `OFI_NCCL_PROTOCOL=RDMA` | 46.356 | +0.4% |
+| channels-1 | `NCCL_MIN_NCHANNELS=1 NCCL_MAX_NCHANNELS=1` | 19.230 | -58.3% |
+| channels-8 | `NCCL_MIN_NCHANNELS=8 NCCL_MAX_NCHANNELS=8` | 46.529 | +0.8% |
+| baseline-2 | (既定、再掲) | 46.409 | +0.5% |
+
+各行のログは、その設定が実際に効いていたことも裏付ける: `ofi-sendrecv` の行だけが `Using transport protocol SENDRECV (user set)` を示し (他の行は全部 `RDMA`)、`proto-ll128` の busbw が明確に悪いこと自体が、aws-ofi-nccl の `NCCL_PROTO=Simple` 上書きがユーザーの `LL128` の選択を無言で握りつぶしていない直接の証拠になっている — もし握りつぶされていれば、悪化するのではなくベースラインと同じ数字になっていたはずである。
+
+**試した 3 種類のノブはどれもベースラインを超えなかった。** 強制した代替値はすべて、baseline-1/baseline-2 自身のばらつき (約 0.5-0.8%) の範囲に収まる (既定のすでに最適な自動選択と一致) か、明確に悪化する (-32.5%、-31.6%、-58.3%) かのどちらかだった。これはテスト 6 自身の結果が示していた予想をそのまま裏付けている: リンクがすでに公称の片方向上限の約 93% で動いている以上、この種のソフトウェア側のノブに残された余地は乏しい。このテストから採用を勧めるチューニングは無い。

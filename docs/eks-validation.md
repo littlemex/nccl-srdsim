@@ -68,6 +68,15 @@ export NODE1=node-a.example.internal NODE2=node-b.example.internal
 tests/eks/run2.sh 6-nccl-2node
 ```
 
+Tests 7, 9 and 10 cross two hosts the same way and use `run2.sh` too; test 8 needs only one node and uses `run.sh`:
+
+```bash
+tests/eks/run2.sh 7-nixl-2node
+tests/eks/run.sh 8-gin-weak-only
+tests/eks/run2.sh 9-srdsim-plugin-2node
+tests/eks/run2.sh 10-nccl-tuning-2node
+```
+
 `tests/eks/run.sh` applies the Job, waits for it, saves its log, its pod's description and its events under `eks-results/<time>-<name>/`, deletes the Job, and exits with the verdict. `tests/eks/run.sh render NAME` prints the manifest without applying it. `tests/eks/run2.sh` does the same for both the primary and secondary Job, saving `primary-*` and `secondary-*` files side by side, and the verdict it checks is each side's own `VERDICT <name>-primary|secondary` line, not the Kubernetes resource name (which carries an `srdsim-` prefix the printed line does not).
 
 `GPU_TAINT` is the key of one of the `NoSchedule` taints the GPU nodes carry, which every Job tolerates along with `workload` and `capacity-reservation` (all three `operator: Exists`, since a shared pool's capacity reservation and workload taints carry values this test does not need to know); `nvidia.com/gpu` is the one distai-platform's own capacity pools set (`accelerator.taint`), so on that platform the other two tolerations are simply unused. The Jobs do not tolerate a node-readiness taint such as `distai.dev/startup-not-ready`: they wait until the node is ready. `NODE_NAMES` is a required comma-separated list of `kubernetes.io/hostname` values every Job's `nodeAffinity` restricts it to; on a shared pool with other tenants' nodes of the same instance type, instance-type alone is not a safe node selector. Test 4 requests nothing, so running it first on a new node also pulls the image there while the node is still busy with other work.
@@ -80,6 +89,10 @@ tests/eks/run2.sh 6-nccl-2node
 | 2 | `2-gpu-recipe` | 1 | 0 | 15 min | `tests/gpu/recipe.sh 3 5` exits 0: every delivery mode of both GPU tests produced its required outcome |
 | 5 | `5-provider-vs-device` | 2 | 1 | 10 min | The 8 MiB `all_reduce` has no wrong element in any row; the device row moved at least its iterations times 8 MiB through the device's byte counters, and no provider row moved any; a device without readable byte counters is `UNMEASURED` and fails |
 | 6 | `6-nccl-2node` | 8+8 | 8+8 | 15 min (`run2.sh`, two real hosts) | Every rank of `all_reduce`, `sendrecv` and `all_to_all` (16-rank ring, both hosts) and of `run_pairs`' eight independent 2-rank communicators exits with no wrong element, every rank went through `NET/OFI`, `probe_rail`'s isolated pair exits 0, and both hosts' Jobs complete |
+| 7 | `7-nixl-2node` | 1 | 1-8 | 10 min (`run2.sh`, two real hosts) | `nixlbench`'s own result table is captured for 1 and 8 EFA devices at 512 MiB, both sides' Jobs exit 0 |
+| 8 | `8-gin-weak-only` | 2 | 1 | 10 min | With `ginStrongSignalsRequired`/`ginVaSignalsRequired` both false, `gin_signal_order` and `gin_get` pass on the proxy backend; the EFA-GDA row is recorded (its own, unrelated failure), not judged |
+| 9 | `9-srdsim-plugin-2node` | 2+2 | 1+1 | 15 min (`run2.sh`, two real hosts) | `gin_signal_order` and `gin_get`, both through nccl-srdsim's own RMA plugin, exit 0 on every one of 8 cross-node pairs on both sides, each pair's log shows `GIN: backend srdsim` (and no other backend) and `[srdsim] device delivery`, and `probe_rail` shows exactly one EFA device moved bytes |
+| 10 | `10-nccl-tuning-2node` | 2 | 1 | 10 min (`run2.sh`, two real hosts) | Every row's `all_reduce` (two baselines plus six tuned rows) exits 0 on both ranks with no wrong element and its log shows it went through `NET/OFI`; busbw itself is reported, not judged |
 
 ## Test 1: which GIN backend
 
@@ -121,3 +134,62 @@ Separately, whether one GPU's connection might be striped across more than one o
 The eight-pair aggregate (370-372 GB/s) is reported as the sum of eight individually-measured pairs launched together, not as a value confirmed to be simultaneous by any shared barrier or timestamp; given each pair's own timed region is only about 116 ms (10 x ~11.5 ms) and all eight are started in the same loop, concurrent execution is likely but not independently verified — this remains open. The single isolated pair's 46.5 GB/s, single-rail, ~93% result stands on its own regardless of that question. The ring cases' 481-498 GB/s remain uncompared to either figure, for the NVLink-mixing reason already given.
 
 Separately: this test sets no `NCCL_RMA_PLUGIN`, `NCCL_NET_PLUGIN` or `LD_LIBRARY_PATH` override, and `NET/OFI Selected provider is efa` is the installer's own aws-ofi-nccl's standard log line (test 1's "control" run is nccl-srdsim's own RMA plugin; this test never loads it). So test 6 validates the installer's stock aws-ofi-nccl against real two-host EFA hardware — a useful reference point — not nccl-srdsim's own plugin running across two nodes, which is not yet covered by any test here.
+
+## Test 7: NIXL across two real hosts
+
+NIXL and `nixlbench`, built with the LIBFABRIC backend only (`tests/eks/Dockerfile`), move GPU memory between the same two real hosts test 6 uses, with the same environment test ergo's PD KV transfer uses (`FI_EFA_USE_DEVICE_RDMA=1`, `FI_EFA_ENABLE_SHM_TRANSFER=0`). It took four real-hardware fixes, none of them visible from reading the code alone, to get a passing run with its result table actually captured:
+
+1. `nixlbench --num_initiator_dev 8 --num_target_dev 8` under its default `--mode SG` computes `total = num_initiator_dev + num_target_dev = 16` in `determineTotal()`, and the ASIO runtime only accepts `total == 2`, so it fails with "Invalid total 16". `--mode MG` (one process drives several devices itself) does not hit this path (confirmed in `benchmark/nixlbench/src/worker/worker.cpp`).
+2. This host's `/host/sys/class/infiniband/*/` holds 10 entries (8 `rdmap*` plus 2 `ibp*`). A plain alphabetical top-8 picks two `ibp*` entries first and misses two real `rdmap*` devices. Fixed with the same "only entries with real `hw_counters`" filter tests 6, 9 and 10's `efa_snapshot` already use.
+3. The last `wait_for ready-efa8` timed out on nearly every run: the primary has nothing left to do right after its own efa8 finishes, so it writes `ready-efa8` and kills the HTTP server in the same instant, faster than the secondary's 1-second-granularity poll can see it. This final sync was unnecessary (the secondary's own `run_bench` exit code is enough) and was removed.
+4. Even after that fix, a fixed `tail -40`/`-60` was pushed out of its window by efa8's 16-rail teardown log before it could capture the result table. Switched to printing from nixlbench's own table header line (`"Block Size (B)"`) to EOF, which finally kept the table in the saved log on the fourth run.
+
+Measured at 512 MiB (536,870,912 bytes), `results/20261214T121835Z-7-nixl-2node/{primary,secondary}-log.txt`:
+
+| EFA devices | Bandwidth (GB/s) | Against the one-way ceiling |
+|---|---|---|
+| 1 | 48.50 | 48.50/50 = 97.0% |
+| 8 | 384.43 | 384.43/400 = 96.1% |
+
+Both are somewhat higher than test 6's NCCL/aws-ofi-nccl eight-pair aggregate (370.85-372.62 GB/s, 92.7-93.2%). This is a different implementation (NIXL vs. NCCL) doing a different kind of transfer, so no claim is made that one beats the other; the numbers are recorded side by side, not ranked.
+
+## Test 8: GIN's declared signal requirements, and EFA-GDA's real blocker
+
+`tests/gpu/gin_signal_order.cu` and `gin_get.cu` had declared `ginStrongSignalsRequired` and `ginVaSignalsRequired` as `true`, even though neither kernel's data path uses anything beyond weak ready/free signals. That declaration, not a real capability gap, is what made test 1's unset run reject EFA-GDA outright with `gin_host.cc`'s own early check ("GIN strong signals are required, but the GIN plugin does not support them" → `ncclDevCommCreate` fails). Setting both flags to `false` and re-running on real hardware (`tests/eks/jobs/8-gin-weak-only.yaml`, `results/20261214T115857Z-8-gin-weak-only/log.txt`, PASS) confirmed the fix: that early rejection never appears again, and EFA-GDA (`NCCL_GIN_TYPE=5`) now gets past `ncclDevCommCreate` and fails later, inside aws-ofi-nccl's own `createContext`, for an unrelated reason: `gdaki_mmio_region: host_register_iomem failed`, which traces to the host's NVIDIA driver not being loaded with `NVreg_RegistryDwords="PeerMappingOverride=1"`. That parameter is set at the node's driver load time and cannot be changed from a Pod in a shared cluster — it is out of this repository's scope, a cluster-administrator decision. So "fixing the wrong signal-requirement declaration makes EFA-GDA work" is false: it only replaces one failure with a different, real one that this repository cannot itself resolve. The one classifier bug this test also found and fixed is in test 8's own code, not the plugin: `gin_host.cc`'s "DevComm setup failed" is a generic wrapper the same early-rejection check and this later, unrelated `createContext` failure both route through, so an older version of this test's classifier mislabeled the second failure as the first ("rejected", 5484cbf).
+
+## Test 9: nccl-srdsim's own plugin across two real hosts
+
+Tests 1 through 8 exercise nccl-srdsim's own RMA plugin only on a single node (test 1's `srdsim-proxy` control row) or exercise the installer's stock aws-ofi-nccl across two real hosts (test 6) — nothing yet ran nccl-srdsim's own plugin across the two-host boundary test 6 established. `tests/eks/jobs/9-srdsim-plugin-2node.yaml` does, with `NCCL_RMA_PLUGIN` pointed at `/opt/srdsim-build/libnccl-rma-srdsim.so` and eight independent cross-node GPU pairs (the same `run_pairs` shape as test 6), running `gin_signal_order`, `gin_get`, and a single isolated pair under `probe_rail`. It took three real fixes to reach a passing, trustworthy result, each found only by actually running it:
+
+**The first version's `all_reduce`-based check was structurally incapable of testing what it claimed to.** `NCCL_RMA_PLUGIN` is a separate plugin slot NCCL only consults when a GIN backend asks for an RMA table to serve; an ordinary `ncclAllReduce` call never queries it, under any `NCCL_GIN_TYPE`. The first run's `all_reduce-srdsim` row measured ~46 GB/s/pair — matching test 6's stock baseline exactly — while never once logging `[srdsim] device delivery`. That row was removed outright (not relabelled), and `probe_rail` was switched from `all_reduce` to `gin_get`, which does exercise the plugin's data path.
+
+**The same run's PASS gate penalized a genuine success.** It required the absence of `"NET/OFI Selected provider"` from a pair's log, on the assumption that line meant the installer's aws-ofi-nccl, not the plugin, had carried the data. One pair's log showed that exact line coexisting with `RMA/Plugin: Successfully loaded`, `GIN: backend srdsim using 1 connections`, `[srdsim] device delivery`, and `0 wrong elements` — NCCL's own bootstrap/control-plane legitimately uses the installer's aws-ofi-nccl even when the GIN data path itself genuinely goes through a different plugin. The gate was deleted and replaced with a positive, exact-match check: every pair's deduplicated `GIN: backend` line(s) must read exactly `GIN: backend srdsim`, ruling out a silent fallback to any other backend.
+
+**`gin_get.cu`'s own teardown barrier assumed a shared filesystem that does not exist across two real hosts.** It had each rank write `<ID_FILE>.done.<rank>` next to its own copy of the id-exchange file and poll for every peer's `.done.<rank>` file at that same path — which only resolves to one shared file when both ranks' `ID_FILE` names the same inode, true only of test 1's single-host "told they are separate hosts" setup. In test 9's genuinely two-host run, each rank's `ID_FILE` is a local copy the harness makes once before the binary starts, with no live two-way sync while it runs, so a peer's `.done.` file is never visible. Running it on real hardware showed this directly: every pair's rank 0 and rank 1 each independently printed their own correct `"...0 wrong elements"` (the data transfer itself was fine) before hanging for 60 seconds and exiting 3 with `"rank <peer> never finished"`. `gin_signal_order.cu`, whose put+signal design is symmetric, has no equivalent barrier and needed no fix. The file-based wait was replaced with a single `ncclAllReduce` (one `int32`) on the same communicator — topology-independent by construction, so it behaves the same whether the two ranks are one pod or two real hosts.
+
+A review of that fix (commit `d652ce9`) before accepting it found the fix's own failure path was unverified and likely wrong: `ncclAllReduce` only enqueues, so a genuinely hung peer leaves the real blocking call (the following `cudaStreamSynchronize`) stuck rather than making `ncclAllReduce` itself return an error, and the watchdog thread's `ncclCommAbort(comm)` on timeout left the main thread falling through to `ncclDevCommDestroy(comm, ...)` on an already-aborted communicator — undefined behaviour, not the deterministic `exit 3` the old file-based wait and its replacement's own comment both promised. The watchdog was rewritten to call `std::fprintf` plus `std::_Exit(3)` directly on timeout, with no `ncclCommAbort` and no second check afterward, matching the old wait's exact bounded/deterministic behaviour; `volatile bool barrier_done` (a data race) became `std::atomic<bool>`. Rebuilt and rerun on real hardware (commit `5fd5ac8`): the watchdog's own failure path has still never actually fired (every run has completed normally within the timeout), but the happy path — the one every pass depends on — was re-verified end to end with the corrected code in place.
+
+Final confirmed result, both the third run (`results/20261214T124907Z-9-srdsim-plugin-2node/`, image tag `d652ce9`) and the fourth (`results/20261214T134638Z-9-srdsim-plugin-2node/`, image tag `5fd5ac8`, after the watchdog fix above): **both sides, both runs, `VERDICT ... PASS`.** `gin_signal_order` and `gin_get` each exit 0 on all 8 cross-node pairs on both sides; `probe_rail` shows exactly one EFA device (`rdmap79s0`) moving exactly 21,312 bytes on both sides (the same single-rail confirmation test 6's `probe_rail` already made, now with nccl-srdsim's own plugin on the GIN data path instead of the installer's stock aws-ofi-nccl). This closes the one gap test 6 named at the top of this page: nccl-srdsim's own plugin, not just the installer's stock aws-ofi-nccl, now has a real two-host result.
+
+One process-level lesson from the rebuild between the third and fourth runs: the in-cluster BuildKit build got stuck for several minutes on an external SourceForge download (`asio-1.38.2.tar.gz`) unrelated to this change, and after the stuck Job was deleted and a fresh build launched, the completed Job was cleaned up by the shared cluster's own housekeeping before `run.sh`'s ten-second poll loop observed its `Complete` condition — leaving `run.sh` polling a now-nonexistent Job object until its own timeout, even though the build had already succeeded and pushed. `run.sh`'s poll loop does not currently distinguish "the Job disappeared" from "the Job is still running"; this is a real robustness gap, noted here rather than fixed, since it did not block this test's own result (the pushed image was confirmed directly against ECR).
+
+## Test 10: NCCL tuning against the test 6 baseline
+
+With test 6's cross-host pair as a known-good baseline (one-way, ~93% of EFA's rated 400 Gbit/s per device), `tests/eks/jobs/10-nccl-tuning-2node.yaml` varies `NCCL_PROTO`, `OFI_NCCL_PROTOCOL` and channel count one at a time and compares each against two re-measured baseline rows. aws-ofi-nccl has a branch in `platform-aws.cpp` that overwrites `NCCL_PROTO` to `Simple` on EFA for a byte-delivery-ordering reason, but `insert_envvar(..., overwrite=false)` (`include/nccl_ofi_environ.h`) does not override a value the user already set, confirmed by reading that source before trusting the comparison below.
+
+Measured (512 MiB, 10 iterations, `results/20261214T125213Z-10-nccl-tuning-2node/`, image tag `d652ce9`, one try, no fixes needed), primary side's busbw:
+
+| Row | Setting | busbw (GB/s) | vs. baseline-1 |
+|---|---|---|---|
+| baseline-1 | (default) | 46.160 | — |
+| proto-ll128 | `NCCL_PROTO=LL128` | 31.150 | -32.5% |
+| proto-simple | `NCCL_PROTO=Simple` | 46.389 | +0.5% |
+| ofi-sendrecv | `OFI_NCCL_PROTOCOL=SENDRECV` | 31.568 | -31.6% |
+| ofi-rdma | `OFI_NCCL_PROTOCOL=RDMA` | 46.356 | +0.4% |
+| channels-1 | `NCCL_MIN_NCHANNELS=1 NCCL_MAX_NCHANNELS=1` | 19.230 | -58.3% |
+| channels-8 | `NCCL_MIN_NCHANNELS=8 NCCL_MAX_NCHANNELS=8` | 46.529 | +0.8% |
+| baseline-2 | (default, repeated) | 46.409 | +0.5% |
+
+Each row's log confirms the setting actually took effect: `ofi-sendrecv` alone shows `Using transport protocol SENDRECV (user set)` (every other row shows `RDMA`), and `proto-ll128`'s clearly-worse busbw is itself direct evidence that aws-ofi-nccl's `NCCL_PROTO=Simple` override did not silently overwrite the user's `LL128` choice — a silently-overwritten run would have matched the baseline instead of regressing.
+
+**None of the three tuned knobs beat the baseline.** Every forced alternative either landed within baseline-1/baseline-2's own ~0.5-0.8% spread (matching the default's already-optimal automatic choice) or regressed clearly (-32.5%, -31.6%, -58.3%). This confirms the expectation set by test 6's own result: once a link is already running at ~93% of its rated one-way ceiling, there is little room left for these particular software-level knobs to find. No tuning change is recommended from this test.
