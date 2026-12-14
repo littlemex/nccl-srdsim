@@ -102,7 +102,12 @@ spec:
               # collapsing "setup accepted the request but the run still failed for an unrelated reason" into
               # "accepted" as if it had passed.
               classify() {   # classify LOGFILE EXIT -> rejected | setup-ok-but-failed | passed
-                if grep -q "DevComm setup failed" "$1"; then echo rejected
+                # "DevComm setup failed" (gin_host.cc's own generic wrapper, L548 at the pinned commit) fires for
+                # EVERY backend-setup failure, including ones well past the flag check this test exists to fix --
+                # the actual flag rejection is the specific strong/VA signal message (gin_host.cc#L251,L256), which
+                # must be checked first and separately so a later-stage failure (e.g. aws-ofi-nccl's own
+                # createContext, a different backend-internal problem) is not misreported as "rejected".
+                if grep -qE "GIN (strong|VA) signals are required, but the GIN plugin does not support them" "$1"; then echo rejected
                 elif [ "$2" -ne 0 ]; then echo setup-ok-but-failed
                 else echo passed
                 fi
