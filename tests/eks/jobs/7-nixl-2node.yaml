@@ -153,7 +153,14 @@ spec:
                 st=$?
                 echo "== $label (target): exit $st"
                 grep -iE "error|Traceback|segfault" "/tmp/$label-target.log" | head -5
-                tail -40 "/tmp/$label-target.log"
+                # nixlbench's own result table's header is "Block Size (B)" (benchmark/nixlbench/src/utils/
+                # utils.cpp's printHeader); print from there to EOF instead of a fixed tail -- found necessary by
+                # actually running this (results/20261214T121559Z-7-nixl-2node): efa8's 16-rail teardown alone
+                # (16 "Freeing info structure" lines plus the dereg lines before it) is longer than a plain
+                # tail -40/-60, so the fixed tail this used to use showed only teardown noise and never the table.
+                sed -n '/Block Size (B)/,$p' "/tmp/$label-target.log" | grep -q . \
+                  && sed -n '/Block Size (B)/,$p' "/tmp/$label-target.log" \
+                  || tail -40 "/tmp/$label-target.log"
                 return $st
               }
               rm -f /tmp/rendez/ready-efa1
@@ -262,7 +269,11 @@ spec:
                 st=$?
                 echo "== $label (initiator): exit $st"
                 grep -iE "error|Traceback|segfault" "/tmp/$label-initiator.log" | head -5
-                tail -60 "/tmp/$label-initiator.log"
+                # Same fix as the target side's run_bench: print from nixlbench's own result table header to
+                # EOF, not a fixed tail (the teardown after it is long enough to push the table out of view).
+                sed -n '/Block Size (B)/,$p' "/tmp/$label-initiator.log" | grep -q . \
+                  && sed -n '/Block Size (B)/,$p' "/tmp/$label-initiator.log" \
+                  || tail -60 "/tmp/$label-initiator.log"
                 return $st
               }
               run_bench efa1 1 "${devs[0]}" || fail=1
