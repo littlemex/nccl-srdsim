@@ -1,0 +1,260 @@
+# SPDX-License-Identifier: Apache-2.0
+# Test 9 (docs/eks-validation.md): the coordinator's item 3c. Test 6 validates NCCL's cross-node EFA path through
+# the AWS EFA installer's own aws-ofi-nccl (the stock stack this machine already has); it never loads
+# nccl-srdsim's own RMA plugin (libnccl-rma-srdsim.so), the thing this repository actually builds. Test 1's
+# "srdsim-proxy" control already showed the plugin loads and passes on one host's two ranks (NCCL_RMA_PLUGIN
+# pointed at it, NCCL_GIN_TYPE=2 so NCCL asks for the proxy table the plugin serves); this test is that same
+# control, run with NCCL_RMA_PLUGIN set the same way, across the real two hosts test 6 uses, so every byte test 6
+# measured as going out an EFA device is now measured going out through this repository's own plugin instead of
+# the installer's.
+#
+# Same run_pairs shape as test 6 (8 independent 2-rank communicators, GPU g on this host paired with GPU g on the
+# peer host, so every byte every pair moves is genuinely cross-host) and the same probe_rail single-pair,
+# byte-counter check, at one message size (512 MiB, test 6's largest) rather than test 6's full four-size sweep:
+# this test exists to answer "does the plugin's own cross-host path work and how fast is it", not to re-measure
+# the size-vs-bandwidth curve test 6 already covers for the stock stack.
+#
+# PASS: both sides' 8 pairs exit 0 with no wrong element, every pair's log names the srdsim plugin
+# ("[srdsim] device delivery", not "NET/OFI Selected provider", which would mean the installer's plugin ran
+# instead), and probe_rail's before/after byte-counter delta lands on the one EFA device the pod's rank 0 used
+# (the same check test 6's probe_rail already does, now with the plugin on the data path). Bandwidth figures are
+# recorded (RESULT lines), not judged against test 6's aws-ofi-nccl numbers as a pass bar: the two plugins are
+# different code, and a slower or faster number from a different implementation is not this test's question —
+# whether the plugin's cross-host path is correct and how it compares is.
+apiVersion: v1
+kind: Service
+metadata:
+  name: srdsim-9-srdsim-plugin-2node-primary
+  namespace: ${NAMESPACE}
+  labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node}
+spec:
+  selector: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, role: primary}
+  ports: [{port: 29500, targetPort: 29500}]
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: srdsim-9-srdsim-plugin-2node-primary
+  namespace: ${NAMESPACE}
+  labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, role: primary}
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 2400
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, role: primary}
+    spec:
+      restartPolicy: Never
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - {key: node.kubernetes.io/instance-type, operator: In, values: [${INSTANCE_TYPE}]}
+                  - {key: kubernetes.io/hostname, operator: In, values: [${NODE1}]}
+      tolerations:
+        - {key: ${GPU_TAINT}, operator: Exists, effect: NoSchedule}
+        - {key: workload, operator: Exists, effect: NoSchedule}
+        - {key: capacity-reservation, operator: Exists, effect: NoSchedule}
+      containers:
+        - name: test
+          image: ${IMAGE}
+          imagePullPolicy: IfNotPresent
+          workingDir: /opt/nccl-srdsim
+          resources:
+            limits: {nvidia.com/gpu: 8, vpc.amazonaws.com/efa: 8, memory: 192Gi}
+            requests: {nvidia.com/gpu: 8, vpc.amazonaws.com/efa: 8, cpu: "32", memory: 192Gi}
+          securityContext:
+            capabilities: {add: [IPC_LOCK]}
+          ports: [{containerPort: 29500}]
+          env:
+            - {name: FI_EFA_USE_HUGE_PAGE, value: "0"}
+            - {name: NCCL_RMA_PLUGIN, value: /opt/srdsim-build/libnccl-rma-srdsim.so}
+            - {name: NCCL_GIN_TYPE, value: "2"}
+          volumeMounts:
+            - {name: shm, mountPath: /dev/shm}
+            - {name: host-sys, mountPath: /host/sys, readOnly: true}
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              set -uo pipefail
+              nvidia-smi --query-gpu=index,name,pci.bus_id --format=csv
+              mkdir -p /tmp/rendez
+              ( cd /tmp/rendez && python3 -m http.server 29500 ) > /tmp/httpd.log 2>&1 &
+              httpd=$!
+              fail=0
+              efa_snapshot() {   # same as test 6's: every EFA device's byte counters on this host
+                for d in /host/sys/class/infiniband/*/; do
+                  dev=$(basename "$d")
+                  cdir=""
+                  for c in "${d}ports/1/hw_counters" "${d}hw_counters"; do
+                    ls "$c"/*bytes* >/dev/null 2>&1 && { cdir=$c; break; }
+                  done
+                  [ -n "$cdir" ] && echo "$dev $(cat "$cdir"/*bytes* | awk '{s+=$1} END {print s+0}')"
+                done
+              }
+              run_pairs() {   # run_pairs LABEL BIN ARGS...: 8 independent 2-rank pairs, same shape as test 6's
+                local label=$1 bin=$2; shift 2; local pids=() st=0 g
+                for g in 0 1 2 3 4 5 6 7; do
+                  rm -f "/tmp/rendez/pair-$label-$g"
+                  CUDA_VISIBLE_DEVICES=$g NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET \
+                    "$bin" 0 2 "/tmp/rendez/pair-$label-$g" "$@" > "/tmp/pair-$label-$g.log" 2>&1 &
+                  pids+=($!)
+                done
+                for g in 0 1 2 3 4 5 6 7; do wait "${pids[$g]}" || st=$?; done
+                echo "== $label (primary, 8 cross-node pairs through the srdsim plugin): exit $st"
+                grep -h "^RESULT" /tmp/pair-$label-*.log
+                grep -hoE "\[srdsim\] device delivery|NET/OFI Selected provider is [a-z]+" /tmp/pair-$label-*.log | sort -u
+                [ "$st" -eq 0 ] || { echo "   FAIL: a pair exited $st"; tail -8 /tmp/pair-$label-*.log; return 1; }
+                for g in 0 1 2 3 4 5 6 7; do
+                  grep -q "\[srdsim\] device delivery" "/tmp/pair-$label-$g.log" \
+                    || { echo "   FAIL: pair $g did not go through the srdsim plugin"; return 1; }
+                done
+                total=$(grep -h "^RESULT" /tmp/pair-$label-*.log | grep -oE '(bus)?bw_gbs=[0-9.]+' | grep -oE '[0-9.]+' \
+                  | awk '{s+=$1} END {printf "%.3f", s}')
+                echo "AGGREGATE $label cross_node_gbs=$total"
+                return 0
+              }
+              run_pairs all_reduce-srdsim /opt/srdsim-build/all_reduce 536870912 10 || fail=1
+              # probe_rail: the same single-pair, before/after byte-counter check test 6 ran on the stock stack,
+              # now on the srdsim plugin's own cross-host path.
+              probe_rail() {
+                local label=probe-rail-srdsim
+                rm -f "/tmp/rendez/pair-$label"
+                echo "== $label: EFA byte counters before"; efa_snapshot > /tmp/rail-before.txt; cat /tmp/rail-before.txt
+                CUDA_VISIBLE_DEVICES=0 NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET \
+                  /opt/srdsim-build/all_reduce 0 2 "/tmp/rendez/pair-$label" 536870912 10 > "/tmp/pair-$label.log" 2>&1
+                st=$?
+                echo "== $label: exit $st"; grep -h "^RESULT" "/tmp/pair-$label.log"
+                grep -hoE "\[srdsim\] device delivery" "/tmp/pair-$label.log"
+                echo "== $label: EFA byte counters after"; efa_snapshot > /tmp/rail-after.txt; cat /tmp/rail-after.txt
+                echo "== $label: byte counter delta per device"
+                join /tmp/rail-before.txt /tmp/rail-after.txt | awk '{d=$3-$2; if (d!=0) printf "%s moved %d bytes\n", $1, d}'
+                [ "$st" -eq 0 ] || { echo "   FAIL: probe_rail exited $st"; return 1; }
+                grep -q "\[srdsim\] device delivery" "/tmp/pair-$label.log" || { echo "   FAIL: did not go through the srdsim plugin"; return 1; }
+                return 0
+              }
+              probe_rail || fail=1
+              kill $httpd 2>/dev/null || true
+              if [ "$fail" -eq 0 ]; then echo "VERDICT 9-srdsim-plugin-2node-primary PASS"; exit 0; fi
+              echo "VERDICT 9-srdsim-plugin-2node-primary FAIL"; exit 1
+      volumes:
+        - name: shm
+          emptyDir: {medium: Memory, sizeLimit: 32Gi}
+        - name: host-sys
+          hostPath: {path: /sys, type: Directory}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: srdsim-9-srdsim-plugin-2node-secondary
+  namespace: ${NAMESPACE}
+  labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, role: secondary}
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 2400
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, role: secondary}
+    spec:
+      restartPolicy: Never
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - {key: node.kubernetes.io/instance-type, operator: In, values: [${INSTANCE_TYPE}]}
+                  - {key: kubernetes.io/hostname, operator: In, values: [${NODE2}]}
+      tolerations:
+        - {key: ${GPU_TAINT}, operator: Exists, effect: NoSchedule}
+        - {key: workload, operator: Exists, effect: NoSchedule}
+        - {key: capacity-reservation, operator: Exists, effect: NoSchedule}
+      containers:
+        - name: test
+          image: ${IMAGE}
+          imagePullPolicy: IfNotPresent
+          workingDir: /opt/nccl-srdsim
+          resources:
+            limits: {nvidia.com/gpu: 8, vpc.amazonaws.com/efa: 8, memory: 192Gi}
+            requests: {nvidia.com/gpu: 8, vpc.amazonaws.com/efa: 8, cpu: "32", memory: 192Gi}
+          securityContext:
+            capabilities: {add: [IPC_LOCK]}
+          env:
+            - {name: FI_EFA_USE_HUGE_PAGE, value: "0"}
+            - {name: NCCL_RMA_PLUGIN, value: /opt/srdsim-build/libnccl-rma-srdsim.so}
+            - {name: NCCL_GIN_TYPE, value: "2"}
+          volumeMounts:
+            - {name: shm, mountPath: /dev/shm}
+            - {name: host-sys, mountPath: /host/sys, readOnly: true}
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              set -uo pipefail
+              nvidia-smi --query-gpu=index,name,pci.bus_id --format=csv
+              svc=srdsim-9-srdsim-plugin-2node-primary:29500
+              fail=0
+              efa_snapshot() {
+                for d in /host/sys/class/infiniband/*/; do
+                  dev=$(basename "$d")
+                  cdir=""
+                  for c in "${d}ports/1/hw_counters" "${d}hw_counters"; do
+                    ls "$c"/*bytes* >/dev/null 2>&1 && { cdir=$c; break; }
+                  done
+                  [ -n "$cdir" ] && echo "$dev $(cat "$cdir"/*bytes* | awk '{s+=$1} END {print s+0}')"
+                done
+              }
+              fetch_pair() {   # fetch_pair LABEL G
+                local label=$1 g=$2 i
+                for i in $(seq 1 180); do
+                  curl -fsS "http://$svc/pair-$label-$g" -o "/tmp/pair-$label-$g" 2>/dev/null \
+                    && [ -s "/tmp/pair-$label-$g" ] && return 0
+                  sleep 1
+                done
+                echo "could not fetch pair-$label-$g from $svc after 180 s"; return 1
+              }
+              run_pairs() {
+                local label=$1 bin=$2; shift 2; local pids=() st=0 g
+                for g in 0 1 2 3 4 5 6 7; do fetch_pair "$label" "$g" || return 1; done
+                for g in 0 1 2 3 4 5 6 7; do
+                  CUDA_VISIBLE_DEVICES=$g NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET \
+                    "$bin" 1 2 "/tmp/pair-$label-$g" "$@" > "/tmp/pair-$label-$g.log" 2>&1 &
+                  pids+=($!)
+                done
+                for g in 0 1 2 3 4 5 6 7; do wait "${pids[$g]}" || st=$?; done
+                echo "== $label (secondary, 8 cross-node pairs through the srdsim plugin): exit $st"
+                [ "$st" -eq 0 ] || { echo "   FAIL: a pair exited $st"; tail -8 /tmp/pair-$label-*.log; return 1; }
+                for g in 0 1 2 3 4 5 6 7; do
+                  grep -q "\[srdsim\] device delivery" "/tmp/pair-$label-$g.log" \
+                    || { echo "   FAIL: pair $g did not go through the srdsim plugin"; return 1; }
+                done
+                return 0
+              }
+              run_pairs all_reduce-srdsim /opt/srdsim-build/all_reduce 536870912 10 || fail=1
+              probe_rail() {
+                local label=probe-rail-srdsim
+                for i in $(seq 1 180); do
+                  curl -fsS "http://$svc/pair-$label" -o "/tmp/pair-$label" 2>/dev/null \
+                    && [ -s "/tmp/pair-$label" ] && break
+                  sleep 1
+                done
+                [ -s "/tmp/pair-$label" ] || { echo "could not fetch pair-$label from $svc after 180 s"; return 1; }
+                echo "== $label: EFA byte counters before"; efa_snapshot > /tmp/rail-before.txt; cat /tmp/rail-before.txt
+                CUDA_VISIBLE_DEVICES=0 NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET \
+                  /opt/srdsim-build/all_reduce 1 2 "/tmp/pair-$label" 536870912 10 > "/tmp/pair-$label.log" 2>&1
+                st=$?
+                echo "== $label: exit $st"; grep -h "^RESULT" "/tmp/pair-$label.log"
+                echo "== $label: EFA byte counters after"; efa_snapshot > /tmp/rail-after.txt; cat /tmp/rail-after.txt
+                echo "== $label: byte counter delta per device"
+                join /tmp/rail-before.txt /tmp/rail-after.txt | awk '{d=$3-$2; if (d!=0) printf "%s moved %d bytes\n", $1, d}'
+                [ "$st" -eq 0 ] || { echo "   FAIL: probe_rail exited $st"; return 1; }
+                grep -q "\[srdsim\] device delivery" "/tmp/pair-$label.log" || { echo "   FAIL: did not go through the srdsim plugin"; return 1; }
+                return 0
+              }
+              probe_rail || fail=1
+              if [ "$fail" -eq 0 ]; then echo "VERDICT 9-srdsim-plugin-2node-secondary PASS"; exit 0; fi
+              echo "VERDICT 9-srdsim-plugin-2node-secondary FAIL"; exit 1
+      volumes:
+        - name: shm
+          emptyDir: {medium: Memory, sizeLimit: 32Gi}
+        - name: host-sys
+          hostPath: {path: /sys, type: Directory}

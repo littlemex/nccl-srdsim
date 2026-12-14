@@ -1,0 +1,102 @@
+# SPDX-License-Identifier: Apache-2.0
+# Test 8 (docs/eks-validation.md): the coordinator's item 3b. Test 1 ran gin_signal_order with
+# NCCL_GIN_TYPE=5 (EFA-GDA) and got "GIN: DevComm setup failed on all available backends", but gin_signal_order's
+# own kernel only ever calls ncclGin_WeakSignalInc (never a strong or a VA signal) — it left
+# ncclDevCommRequirements.ginStrongSignalsRequired/ginVaSignalsRequired at NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER's
+# defaults (true), which overstates what the kernel needs. aws-ofi-nccl 1.23.0's EFA-GDA plugin always answers
+# supportsStrongSignals=false, supportsVASignals=false
+# (https://github.com/aws/aws-ofi-nccl/blob/2475c4c736907e68ebeadb3848f31231ee4a44d0/src/rdma/gin/nccl_ofi_gin_gdaki.cpp#L1175-L1178),
+# and NCCL's own devComm validation
+# (https://github.com/NVIDIA/nccl/blob/ad2d192c1f279aefcaf340f67e07880b65a1116b/src/gin/gin_host.cc#L250-L256)
+# rejects a backend whose plugin cannot serve what was requested before ever asking it to set up — so the true
+# question test 1 left open is whether EFA-GDA was rejected for what this kernel actually does (put + weak
+# signal) or only for an inaccurate requirement test 1's own harness declared. tests/gpu/gin_signal_order.cu and
+# gin_get.cu both now clear both flags (same commit as this test), stating accurately that neither kernel ever
+# uses a strong or a VA signal. This test reruns test 1's exact three NCCL_GIN_TYPE rows (unset/2/5) with the
+# corrected binaries, on the same single node, two ranks on two GPUs, so the only variable between test 1's
+# historical "efa-gda" row and this one's is that correction.
+#
+# PASS: the unset run finishes with no wrong element and names its backend (same bar as test 1). The explicit
+# proxy/efa-gda rows are recorded, not judged: whether EFA-GDA's devComm setup now succeeds, and if so whether the
+# put+weak-signal data path itself then works or fails for some other reason, is the answer this test exists to
+# find, not a pass/fail gate. gin_get (device-initiated get + flush, no signal strength involved in the data path
+# itself beyond the same weak ready/free signals) is run the same way as a second kernel shape, so the answer is
+# not specific to one operation mix.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: srdsim-8-gin-weak-only
+  namespace: ${NAMESPACE}
+  labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation}
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 1800
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation}
+    spec:
+      restartPolicy: Never
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - {key: node.kubernetes.io/instance-type, operator: In, values: [${INSTANCE_TYPE}]}
+                  - {key: kubernetes.io/hostname, operator: In, values: [${NODE_NAMES}]}
+      tolerations:
+        - {key: ${GPU_TAINT}, operator: Exists, effect: NoSchedule}
+        - {key: workload, operator: Exists, effect: NoSchedule}
+        - {key: capacity-reservation, operator: Exists, effect: NoSchedule}
+      containers:
+        - name: test
+          image: ${IMAGE}
+          imagePullPolicy: IfNotPresent
+          workingDir: /opt/nccl-srdsim
+          resources:
+            limits: {nvidia.com/gpu: 2, vpc.amazonaws.com/efa: 1, memory: 32Gi}
+            requests: {nvidia.com/gpu: 2, vpc.amazonaws.com/efa: 1, cpu: "8", memory: 32Gi}
+          securityContext:
+            capabilities: {add: [IPC_LOCK]}
+          env:
+            - {name: FI_EFA_USE_HUGE_PAGE, value: "0"}
+          volumeMounts:
+            - {name: shm, mountPath: /dev/shm}
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              set -uo pipefail
+              echo "== machine"; nvidia-smi --query-gpu=index,name,compute_cap,driver_version,pci.bus_id --format=csv
+              run() {   # run LABEL BIN ARGS... [NAME=VALUE...]: two ranks, same shape as test 1's run()
+                local label=$1 bin=$2; shift 2
+                local -a extra=() envs=()
+                for a in "$@"; do case "$a" in *=*) envs+=("$a") ;; *) extra+=("$a") ;; esac; done
+                local pids=() st=0 r
+                rm -f "/tmp/id-$label"
+                for r in 0 1; do
+                  env "${envs[@]}" CUDA_VISIBLE_DEVICES=$r NCCL_HOSTID="srdsim-rank-$r" NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET,ENV \
+                    timeout -k 10 240 "$bin" "$r" 2 "/tmp/id-$label" "${extra[@]}" > "/tmp/$label-$r" 2>&1 &
+                  pids+=($!)
+                done
+                for r in 0 1; do wait "${pids[$r]}" || st=$?; done
+                echo "== $label: exit $st"
+                grep -hE "GIN: backend|GIN/Plugin|GIN Proxy|GIN: DevComm|RMA/|\[srdsim\] device delivery|NET/OFI (Selected|Using|Initializing|GIN|gin)|NCCL_GIN_TYPE|wrong elements|error|WARN" "/tmp/$label-0" | sed 's/^[^]]*] //' | awk '!seen[$0]++' | head -40
+                tail -2 "/tmp/$label-1"
+                return "$st"
+              }
+              echo "== gin_signal_order (put + weak signal only), NCCL_GIN_TYPE unset/2/5"
+              run so-default /opt/srdsim-build/gin_signal_order 50 65536 16 60; st_so=$?
+              run so-proxy   /opt/srdsim-build/gin_signal_order 50 65536 16 60 NCCL_GIN_TYPE=2
+              run so-efa-gda /opt/srdsim-build/gin_signal_order 50 65536 16 60 NCCL_GIN_TYPE=5; st_efagda_so=$?
+              echo "== gin_get (device-initiated get + flush, weak ready/free signals only), NCCL_GIN_TYPE unset/2/5"
+              run get-default /opt/srdsim-build/gin_get 50 65536 16 60
+              run get-proxy   /opt/srdsim-build/gin_get 50 65536 16 60 NCCL_GIN_TYPE=2
+              run get-efa-gda /opt/srdsim-build/gin_get 50 65536 16 60 NCCL_GIN_TYPE=5; st_efagda_get=$?
+              backend=$(grep -hoE "GIN: backend [^ ]+ using [0-9]+ connections" /tmp/so-default-0 | head -1)
+              echo "DEFAULT_BACKEND ${backend:-unknown}"
+              echo "EFA_GDA_SIGNAL_ORDER exit=$st_efagda_so devcomm=$(grep -q 'DevComm setup failed' /tmp/so-efa-gda-0 && echo rejected || echo accepted)"
+              echo "EFA_GDA_GET exit=$st_efagda_get devcomm=$(grep -q 'DevComm setup failed' /tmp/get-efa-gda-0 && echo rejected || echo accepted)"
+              if [ "$st_so" -eq 0 ] && [ -n "$backend" ]; then echo "VERDICT 8-gin-weak-only PASS"; exit 0; fi
+              echo "VERDICT 8-gin-weak-only FAIL"; exit 1
+      volumes:
+        - name: shm
+          emptyDir: {medium: Memory, sizeLimit: 8Gi}
