@@ -104,7 +104,7 @@ spec:
                 echo "ROW $label exit=$st busbw_gbs=${bw:-NA}"
                 grep -hoE "NET/OFI Selected provider is [a-z]+, fabric is [a-z-]+ \(found [0-9]+ nics\)|Using transport protocol [A-Z]+ \([a-z ]+\)|Skipping adding NCCL_PROTO to environment, already set" \
                   "/tmp/row-$label.log" | sort -u
-                [ "$st" -eq 0 ] || { echo "   FAIL: row $label exited $st"; tail -8 "/tmp/row-$label.log"; fail=1; }
+                [ "$st" -eq 0 ] || { echo "   FAIL: row $label exited $st"; tail -n 8 "/tmp/row-$label.log"; fail=1; }
                 return "$st"
               }
               run_row baseline-1
@@ -184,7 +184,7 @@ spec:
                   /opt/srdsim-build/all_reduce 1 2 "/tmp/row-$label" 536870912 10 > "/tmp/row-$label.log" 2>&1
                 st=$?
                 echo "ROW $label (secondary) exit=$st"
-                [ "$st" -eq 0 ] || { echo "   FAIL: row $label exited $st"; tail -8 "/tmp/row-$label.log"; fail=1; }
+                [ "$st" -eq 0 ] || { echo "   FAIL: row $label exited $st"; tail -n 8 "/tmp/row-$label.log"; fail=1; }
                 return "$st"
               }
               run_row baseline-1
