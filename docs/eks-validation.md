@@ -59,7 +59,16 @@ tests/eks/run.sh 2-gpu-recipe
 tests/eks/run.sh 5-provider-vs-device
 ```
 
-`tests/eks/run.sh` applies the Job, waits for it, saves its log, its pod's description and its events under `eks-results/<time>-<name>/`, deletes the Job, and exits with the verdict. `tests/eks/run.sh render NAME` prints the manifest without applying it.
+Test 6 crosses two real hosts, so it uses `tests/eks/run2.sh` (one Service plus two Jobs, primary on `NODE1` and secondary on `NODE2`) instead of `run.sh`:
+
+```bash
+export NAMESPACE=srdsim IMAGE=111122223333.dkr.ecr.us-east-1.amazonaws.com/nccl-srdsim:p6-b200
+export INSTANCE_TYPE=p6-b200.48xlarge GPU_TAINT=nvidia.com/gpu
+export NODE1=node-a.example.internal NODE2=node-b.example.internal
+tests/eks/run2.sh 6-nccl-2node
+```
+
+`tests/eks/run.sh` applies the Job, waits for it, saves its log, its pod's description and its events under `eks-results/<time>-<name>/`, deletes the Job, and exits with the verdict. `tests/eks/run.sh render NAME` prints the manifest without applying it. `tests/eks/run2.sh` does the same for both the primary and secondary Job, saving `primary-*` and `secondary-*` files side by side, and the verdict it checks is each side's own `VERDICT <name>-primary|secondary` line, not the Kubernetes resource name (which carries an `srdsim-` prefix the printed line does not).
 
 `GPU_TAINT` is the key of one of the `NoSchedule` taints the GPU nodes carry, which every Job tolerates along with `workload` and `capacity-reservation` (all three `operator: Exists`, since a shared pool's capacity reservation and workload taints carry values this test does not need to know); `nvidia.com/gpu` is the one distai-platform's own capacity pools set (`accelerator.taint`), so on that platform the other two tolerations are simply unused. The Jobs do not tolerate a node-readiness taint such as `distai.dev/startup-not-ready`: they wait until the node is ready. `NODE_NAMES` is a required comma-separated list of `kubernetes.io/hostname` values every Job's `nodeAffinity` restricts it to; on a shared pool with other tenants' nodes of the same instance type, instance-type alone is not a safe node selector. Test 4 requests nothing, so running it first on a new node also pulls the image there while the node is still busy with other work.
 
@@ -70,6 +79,7 @@ tests/eks/run.sh 5-provider-vs-device
 | 1 | `1-gin-backend` | 2 | 1 | 10 min | With `NCCL_GIN_TYPE` unset, `gin_signal_order` finishes on the installer's stack with no wrong element and NCCL's log names the backend, printed as `DEFAULT_BACKEND`. The runs with `NCCL_GIN_TYPE=2` (proxy) and `5` (EFA-GDA), and one through nccl-srdsim's own plugin, are recorded, not judged |
 | 2 | `2-gpu-recipe` | 1 | 0 | 15 min | `tests/gpu/recipe.sh 3 5` exits 0: every delivery mode of both GPU tests produced its required outcome |
 | 5 | `5-provider-vs-device` | 2 | 1 | 10 min | The 8 MiB `all_reduce` has no wrong element in any row; the device row moved at least its iterations times 8 MiB through the device's byte counters, and no provider row moved any; a device without readable byte counters is `UNMEASURED` and fails |
+| 6 | `6-nccl-2node` | 8+8 | 8+8 | 15 min (`run2.sh`, two real hosts) | Every rank of `all_reduce`, `sendrecv` and `all_to_all` (16-rank ring, both hosts) and of `run_pairs`' eight independent 2-rank communicators exits with no wrong element, every rank went through `NET/OFI`, and both hosts' Jobs complete |
 
 ## Test 1: which GIN backend
 
@@ -86,3 +96,18 @@ It uses only what the installer provides: NCCL finds `libnccl-net.so` in `/opt/a
 ## Test 5: what the provider costs on this machine
 
 Two ranks on two GPUs, each with its own `NCCL_HOSTID`, so that NCCL goes through aws-ofi-nccl with `OFI_NCCL_PROTOCOL=RDMA`. `tests/gpu/all_reduce.cu` times each `all_reduce` and checks every element. Around each row the Job reads the byte counters of the one EFA device the pod was given, so which path carried the data is measured: the device row must move the data through them, a provider row must not move anything. The counters are read from the host's sysfs, mounted read-only at `/host/sys`, because the pod's own `/sys` belongs to its network namespace, where the kernel shows an RDMA device without its `hw_counters`. When the device has no byte counter to read, the Job prints `UNMEASURED` and fails rather than read the counters as 0, and every row must have gone through the network plugin (`NET/Libfabric`), so a row that fell back to NCCL's socket transport fails instead of passing as a provider row. The host path needs a namespace that does not enforce the baseline Pod Security level. The rows are the ones docs/libfabric-provider.md reports for a p5en.48xlarge, where the device took 0.83 ms, the provider 4.1 s with its defaults and 6.5 ms with 1 MiB chunks.
+
+## Test 6: two real hosts over EFA
+
+Sixteen ranks, eight GPUs and eight EFA devices per host, one NCCL communicator spanning both hosts (primary ranks 0-7, secondary ranks 8-15). The unique id is exchanged the same way the single-node tests exchange it between ranks of one pod (`tests/gpu/common.h`'s `exchange_id`), except the file it writes to is served across the two pods by a plain `python3 -m http.server` behind a Service, since there is no shared filesystem between them. Every rank is process-local GPU 0 of whatever `CUDA_VISIBLE_DEVICES` names (`all_reduce.cu`'s convention, now shared by `sendrecv.cu` and `all_to_all.cu`); the NCCL rank passed on the command line is never used to pick a GPU, because on the secondary side rank 8 must still land on local GPU 0, not on a GPU numbered 8 that does not exist.
+
+Two kinds of case run:
+
+- **Ring cases** (`all_reduce` at four sizes, `sendrecv`, `all_to_all`): sixteen ranks in one ring or one all-to-all. Of a ring's sixteen edges, fourteen join two GPUs of the same host over NVLink and only two cross the host boundary over EFA, so these cases' busbw is a mix of NVLink and EFA bandwidth, not a cross-node fabric number on its own — the 512 MiB `all_reduce` measured 481-498 GB/s, above even the combined send-plus-receive capacity of this host's EFA devices (see below), which only NVLink's contribution explains. They are kept because they are a real size sweep from latency-bound to bandwidth-bound and because they are the simplest possible correctness check of a 16-rank cross-host communicator.
+- **`run_pairs` cases** (`all_reduce-pairs`, `sendrecv-pairs`): eight independent 2-rank communicators, GPU `g` on the primary paired only with GPU `g` on the secondary, nothing else. Every byte every one of them moves crosses the host boundary, so the sum of their rates is a genuine cross-node aggregate, comparable to the instance's own EFA figures.
+
+Measured (512 MiB, 10 iterations, `results/20261214T103044Z-6-nccl-2node/primary-log.txt`): the eight pairs of `all_reduce-pairs` each measured 46.3-46.8 GB/s (under 1% spread, so no pair is starving another by sharing one EFA device), summing to **370.850 GB/s**; `sendrecv-pairs` summed to **372.622 GB/s**.
+
+p6-b200.48xlarge's EFA capacity, from `DescribeInstanceTypes`, is eight devices at 200 Gbit/s each: 1600 Gbit/s = **200 GB/s one-way, per host, in total**. The 370+ GB/s aggregate looks like it exceeds that, but it does not contradict it: `all_reduce` and `sendrecv` both have every rank sending and receiving at the same time, so the right figure to compare against is the combined, full-duplex capacity — exactly what `DescribeInstanceTypes`'s `NetworkPerformance: "3200 Gigabit"` field already is (eight devices x (200 Gbit/s send + 200 Gbit/s receive) = 3200 Gbit/s = **400 GB/s combined, per host**). Against that figure, the measured aggregates are 370.850/400 = 92.7% and 372.622/400 = 93.2% efficient, and a single device's 46.3-46.8 GB/s is 92-94% of its own 50 GB/s (=400/8) full-duplex share — consistent across every level, with no need for an unverified multi-rail (one GPU's traffic striped across more than one physical EFA device) explanation. The user's original estimate of "3.2 Tbps" had the right structure (combined duplex across 8 devices) but the wrong unit: it is 3.2 Tbit/s only if read as Gbit/s, i.e. the `NetworkPerformance` field's own number, not a further x10.
+
+So: compare a one-directional bulk transfer against 200 GB/s per host, and a two-directional collective such as `all_reduce` or `sendrecv` against 400 GB/s per host.

@@ -32,22 +32,26 @@ Docker と BuildKit のある機械で (クラスタの外):
 docker buildx build -f tests/eks/Dockerfile -t srdsim-eks .
 ```
 
-クラスタの中で rootless BuildKit を使う場合は、HTTPS で取れるリポジトリの `.tar.gz` から作る。サービスアカウントは ECR のリポジトリへ push できなければならない。
+クラスタの中で BuildKit を使う場合は、HTTPS で取れるリポジトリの `.tar.gz` から作る。サービスアカウントは ECR のリポジトリへ push できなければならない。
 
 ```bash
 export NAMESPACE=srdsim REPOSITORY=111122223333.dkr.ecr.us-east-1.amazonaws.com/nccl-srdsim TAG=p6-b200
 export BUILDER_SA=srdsim-builder
+export NODE_NAMES=node-a.example.internal,node-b.example.internal
 export CONTEXT_URL=https://github.com/littlemex/nccl-srdsim/archive/$(git rev-parse HEAD).tar.gz
 tests/eks/run.sh build
 ```
 
 push していないコミットなら、`git archive --format=tar.gz --prefix=nccl-srdsim/ HEAD` を S3 に置き、その presigned URL を `CONTEXT_URL` にすればよい。キャッシュの無いビルドは 36 vCPU の機械で 4 分ほどで、大半はパッケージの取得である。
 
+`tests/eks/build-image.yaml` は、ふつうの rootless イメージではなく、BuildKit を privileged で動かす。Ubuntu の `apparmor_restrict_unprivileged_userns` が有効な (23.10 以降は既定) ノードプールでは、rootless イメージが自分のユーザ名前空間へ re-exec しようとした時点で弾かれ (`failed to share mount point: /: permission denied`)、`buildkitd` 自体が起動しない。この Job だけ privileged にして、そのユーザ名前空間を最初から作らないことで避けている。ノード側は何も変えておらず、ビルドにかかる数分のあいだだけこの 1 個の build Pod が privileged で動く。
+
 ## 動かす
 
 ```bash
 export NAMESPACE=srdsim IMAGE=111122223333.dkr.ecr.us-east-1.amazonaws.com/nccl-srdsim:p6-b200
 export INSTANCE_TYPE=p6-b200.48xlarge GPU_TAINT=nvidia.com/gpu
+export NODE_NAMES=node-a.example.internal,node-b.example.internal
 tests/eks/run.sh 4-topology
 tests/eks/run.sh 3-fi-beside-efa
 tests/eks/run.sh 1-gin-backend
@@ -55,9 +59,18 @@ tests/eks/run.sh 2-gpu-recipe
 tests/eks/run.sh 5-provider-vs-device
 ```
 
-`tests/eks/run.sh` は Job を適用して終わりを待ち、ログと Pod の説明とイベントを `eks-results/<時刻>-<名前>/` に残し、Job を消して、判定どおりの終了コードで終わる。`tests/eks/run.sh render 名前` は適用せずにマニフェストを表示する。
+テスト 6 は実機のホストを 2 台跨ぐので、`run.sh` ではなく `tests/eks/run2.sh` (Service 1 個 + Job 2 個、primary が `NODE1`、secondary が `NODE2`) を使う。
 
-`GPU_TAINT` は GPU ノードに付いた `NoSchedule` の taint のキーで、どの Job もこれを許容する。distai-platform の capacity pool が付けるのは `nvidia.com/gpu` (`accelerator.taint`) である。`distai.dev/startup-not-ready` のようなノードの準備待ちの taint は許容しない。ノードの準備ができるまで待つ。テスト 4 は何も要求しないので、新しいノードで最初に動かすと、ノードがほかの仕事で埋まっていてもイメージをそこへ取ってこられる。
+```bash
+export NAMESPACE=srdsim IMAGE=111122223333.dkr.ecr.us-east-1.amazonaws.com/nccl-srdsim:p6-b200
+export INSTANCE_TYPE=p6-b200.48xlarge GPU_TAINT=nvidia.com/gpu
+export NODE1=node-a.example.internal NODE2=node-b.example.internal
+tests/eks/run2.sh 6-nccl-2node
+```
+
+`tests/eks/run.sh` は Job を適用して終わりを待ち、ログと Pod の説明とイベントを `eks-results/<時刻>-<名前>/` に残し、Job を消して、判定どおりの終了コードで終わる。`tests/eks/run.sh render 名前` は適用せずにマニフェストを表示する。`tests/eks/run2.sh` は primary と secondary の両方について同じことをし、`primary-*`・`secondary-*` のファイルを並べて残す。判定に使うのは、Kubernetes 上のリソース名 (`srdsim-` が付く) ではなく、各 Pod 自身が出す `VERDICT <名前>-primary|secondary` の行である。
+
+`GPU_TAINT` は GPU ノードに付いた `NoSchedule` の taint のキーで、どの Job もこれと `workload`・`capacity-reservation` (全部 `operator: Exists`。共有プールの capacity reservation と workload の taint は、このテストが知らなくてよい値を持つため) を許容する。distai-platform の capacity pool が付けるのは `nvidia.com/gpu` (`accelerator.taint`) だけなので、そのプラットフォームでは残り 2 つの toleration は単に使われない。`distai.dev/startup-not-ready` のようなノードの準備待ちの taint は許容しない。ノードの準備ができるまで待つ。`NODE_NAMES` は、各 Job の `nodeAffinity` が縛る `kubernetes.io/hostname` のカンマ区切りの必須リストである。同じインスタンスタイプのノードがほかのテナントにもある共有プールでは、instance-type だけでは安全なノード選択にならない。テスト 4 は何も要求しないので、新しいノードで最初に動かすと、ノードがほかの仕事で埋まっていてもイメージをそこへ取ってこられる。
 
 | # | Job | GPU | EFA | 時間 | PASS の条件 |
 |---|---|---|---|---|---|
@@ -66,6 +79,7 @@ tests/eks/run.sh 5-provider-vs-device
 | 1 | `1-gin-backend` | 2 | 1 | 10 分 | `NCCL_GIN_TYPE` を設定せずに、インストーラの部品の上で `gin_signal_order` が誤った要素 0 で終わり、NCCL のログに使ったバックエンドが出る (`DEFAULT_BACKEND` として表示)。`NCCL_GIN_TYPE=2` (proxy) と `5` (EFA-GDA)、および nccl-srdsim 自身のプラグインを通す 1 回の結果は記録するだけで判定しない |
 | 2 | `2-gpu-recipe` | 1 | 0 | 15 分 | `tests/gpu/recipe.sh 3 5` が 0 で終わる。つまり両方の GPU テストのすべての配達モードが求められる結果を出した |
 | 5 | `5-provider-vs-device` | 2 | 1 | 10 分 | 8 MiB の `all_reduce` がどの行でも誤った要素 0。デバイスの行はデバイスのバイト数カウンタを反復回数 x 8 MiB 以上動かし、プロバイダの行は 1 バイトも動かさない。読めるバイト数カウンタが無ければ `UNMEASURED` で失敗 |
+| 6 | `6-nccl-2node` | 8+8 | 8+8 | 15 分 (`run2.sh`、実機 2 台) | `all_reduce`・`sendrecv`・`all_to_all` (16 ランクのリング、両ホスト) と、`run_pairs` の 8 個の独立した 2-rank communicator のすべてのランクが誤った要素 0 で終わり、全ランクが `NET/OFI` を通り、両ホストの Job が完了する |
 
 ## テスト 1: どの GIN バックエンドか
 
@@ -82,3 +96,18 @@ aws-ofi-nccl の GIN も NCCL のソケットの RMA も GDRCopy を使うので
 ## テスト 5: この機械でプロバイダにかかる費用
 
 2 枚の GPU に 2 ランクを置き、それぞれに別の `NCCL_HOSTID` を与えて、NCCL に aws-ofi-nccl を `OFI_NCCL_PROTOCOL=RDMA` で使わせる。`tests/gpu/all_reduce.cu` が `all_reduce` を 1 回ずつ時間を測り、要素を全部確かめる。Job は各行の前後で、Pod に割り当てられた 1 つの EFA デバイスのバイト数カウンタを読むので、どの経路がデータを運んだかを測って決められる。デバイスの行はカウンタを動かさなければならず、プロバイダの行は何も動かしてはならない。カウンタは、読み取り専用で `/host/sys` にマウントしたホストの sysfs から読む。Pod 自身の `/sys` は Pod のネットワーク名前空間のもので、そこではカーネルが RDMA デバイスを `hw_counters` 無しで見せるからである。読めるバイト数カウンタが無いときは、カウンタを 0 と読まずに `UNMEASURED` と出して失敗にする。また、どの行もネットワークのプラグイン (`NET/Libfabric`) を通っていなければならないので、NCCL のソケットの経路に落ちた行は、プロバイダの行として通らずに失敗する。ホストのパスを使うので、Pod Security の baseline を強制しない名前空間が要る。行の組み方は docs/libfabric-provider.ja.md の p5en.48xlarge の測定と同じで、そこではデバイスが 0.83 ms、既定のプロバイダが 4.1 秒、1 MiB のチャンクで 6.5 ms だった。
+
+## テスト 6: 実機 2 台を EFA で跨ぐ
+
+16 ランク、1 ホストあたり GPU 8 枚・EFA 8 本で、1 つの NCCL communicator が 2 台のホストに跨る (primary がランク 0-7、secondary がランク 8-15)。unique id の受け渡しは、単一ノードのテストが同じ Pod 内のランク間でやっているのと同じ方法 (`tests/gpu/common.h` の `exchange_id`) だが、2 つの Pod の間には共有ファイルシステムが無いので、書き込み先のファイルを Service の後ろに立てた素の `python3 -m http.server` で配る。どのランクもプロセスから見えるローカルの GPU 0 であり (`CUDA_VISIBLE_DEVICES` が実際の GPU を選ぶ、`all_reduce.cu` の作法を `sendrecv.cu`・`all_to_all.cu` も共有する)、コマンドラインに渡す NCCL のランク番号は GPU 選びには一切使わない。secondary 側のランク 8 は、存在しない「GPU 番号 8」ではなく必ずローカル GPU 0 に乗らなければならないからである。
+
+2 種類のケースを動かす。
+
+- **リング系** (`all_reduce` を 4 サイズ、`sendrecv`、`all_to_all`): 16 ランクを 1 本のリングか全対全でつなぐ。リングの 16 辺のうち 14 辺は同じホストの GPU 同士を NVLink でつなぎ、ホストの境界を跨ぐのは 2 辺だけの EFA なので、これらの busbw は NVLink と EFA が混ざった数字であり、単独ではホスト間ファブリックの数字にならない (512 MiB の `all_reduce` は 481-498 GB/s を測り、これはこのホストの EFA が送受信を合わせても出せる容量 (下記) すら上回る。NVLink 分を足さないと説明がつかない)。それでも残すのは、遅延支配から帯域支配までの本物のサイズ掃引であること、そして 16 ランクのホスト間 communicator としての最も単純な正しさの確認になるからである。
+- **`run_pairs` 系** (`all_reduce-pairs`、`sendrecv-pairs`): 8 個の独立した 2-rank communicator で、primary の GPU `g` は secondary の GPU `g` とだけ組む。どのペアが動かすバイトも必ずホストの境界を跨ぐので、8 個の速度の合計はそのままホスト間の実測合計になり、インスタンス自身の EFA の数字と比べられる。
+
+実測 (512 MiB、10 反復、`results/20261214T103044Z-6-nccl-2node/primary-log.txt`): `all_reduce-pairs` の 8 ペアはそれぞれ 46.3-46.8 GB/s (ばらつき 1% 未満。1 本の EFA を複数ペアが奪い合っていないことを示す) で、合計 **370.850 GB/s**。`sendrecv-pairs` の合計は **372.622 GB/s**。
+
+p6-b200.48xlarge の EFA の容量は、`DescribeInstanceTypes` によれば 1 本 200 Gbit/s x 8 本 = **1 ホストあたり片方向合計 200 GB/s**。370 GB/s 超という実測はこれを超えて見えるが、矛盾ではない。`all_reduce` も `sendrecv` も、どちらのランクも同じ瞬間に送信と受信の両方を行う通信であり、比べるべきは片方向ではなく全二重の合計容量で、それはまさに `DescribeInstanceTypes` の `NetworkPerformance: "3200 Gigabit"` という欄そのものである (8 本 x (送信 200 Gbit/s + 受信 200 Gbit/s) = 3200 Gbit/s = **1 ホストあたり全二重合計 400 GB/s**)。この値に対しては、実測の合計は 370.850/400 = 92.7%、372.622/400 = 93.2% の効率であり、1 本あたり 46.3-46.8 GB/s も 1 本の全二重理論値 50 GB/s (=400/8) の 92-94% にあたる。どの段でもほぼ同じ効率で説明がつき、未確認の「マルチレール」(1 枚の GPU の通信が複数の物理 EFA に分かれる仕組み) を持ち出す必要が無い。16 ランクのリングで見えた 481-498 GB/s (片方向 200 GB/s はもちろん、全二重合計 400 GB/s にも迫る数字) も、前述のとおり NVLink 分を含むからで、同じく矛盾しない。ユーザーが当初見積もっていた「3.2 Tbps」は、構造 (8 本分の全二重合計) はそのとおりだったが、単位が 1 桁違っていた: `NetworkPerformance` 欄の値をそのまま Gbit/s として読めば 3.2 Tbit/s になり、そこからさらに 10 倍する必要は無かった。
+
+まとめると、一方向だけのバルク転送と比べるときは 1 ホストあたり 200 GB/s、`all_reduce`・`sendrecv` のように双方向を同時に使う collective と比べるときは 1 ホストあたり 400 GB/s (全二重合計) が正しい理論値である。
