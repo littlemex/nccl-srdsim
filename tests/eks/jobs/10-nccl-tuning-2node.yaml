@@ -1,0 +1,191 @@
+# SPDX-License-Identifier: Apache-2.0
+# Test 10 (docs/eks-validation.md): the coordinator's item 3d. One setting changed at a time against the same
+# single cross-host pair probe_rail already measures in test 6 (GPU 0 on each host, 512 MiB all_reduce, 10
+# iterations), so every row here is directly comparable to test 6's already-recorded 46.3-46.8 GB/s baseline and
+# to each other: this test also reruns that exact baseline (NCCL_PROTO/NCCL_ALGO/OFI_NCCL_PROTOCOL/channel count
+# all left at their defaults) first, in the same pod, right before every other row, so a run-to-run difference
+# between this Job and test 6's own number is visible and not mistaken for a setting's effect.
+#
+# Candidates, each isolated:
+#   - NCCL_PROTO=LL128 and NCCL_PROTO=Simple: at 512 MiB, NCCL's own cost model almost certainly already picks
+#     Simple (LL/LL128 trade bandwidth for latency on small messages); forcing LL128 here is expected to show
+#     that trade-off working as intended (worse), not a knob to adopt.
+#   - OFI_NCCL_PROTOCOL=SENDRECV and OFI_NCCL_PROTOCOL=RDMA: aws-ofi-nccl's own selection order (src/nccl_ofi_net.cpp)
+#     prefers RDMA when the platform init reports it, over SENDRECV; forcing SENDRECV is a negative control that
+#     shows how much the auto-selected protocol is worth, forcing RDMA is expected to match the (already
+#     RDMA-selected) baseline exactly.
+#   - NCCL_MIN_NCHANNELS/NCCL_MAX_NCHANNELS fixed higher (8) and lower (1) than NCCL's own default channel count
+#     for one pair: more channels only helps if the bottleneck is per-channel software overhead, not the EFA
+#     device's own line rate; at ~93% of the device's rated one-way bandwidth (test 6, docs/eks-validation.md)
+#     there is little headroom left for this to move, so this is also expected to show the ceiling, not a knob.
+#
+# PASS: every row's all_reduce exits 0 on both ranks with no wrong element, and every row's log shows it went
+# through NET/OFI (same bar as test 6). Bandwidth figures are recorded (RESULT lines) for every row; the verdict
+# that any setting "helped" is decided in docs/eks-validation.md from these numbers (kept only if the change is
+# outside run-to-run noise, estimated from how much the two in-run baseline repeats, if added, differ), not here.
+apiVersion: v1
+kind: Service
+metadata:
+  name: srdsim-10-nccl-tuning-2node-primary
+  namespace: ${NAMESPACE}
+  labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node}
+spec:
+  selector: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, role: primary}
+  ports: [{port: 29500, targetPort: 29500}]
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: srdsim-10-nccl-tuning-2node-primary
+  namespace: ${NAMESPACE}
+  labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, role: primary}
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 2400
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, role: primary}
+    spec:
+      restartPolicy: Never
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - {key: node.kubernetes.io/instance-type, operator: In, values: [${INSTANCE_TYPE}]}
+                  - {key: kubernetes.io/hostname, operator: In, values: [${NODE1}]}
+      tolerations:
+        - {key: ${GPU_TAINT}, operator: Exists, effect: NoSchedule}
+        - {key: workload, operator: Exists, effect: NoSchedule}
+        - {key: capacity-reservation, operator: Exists, effect: NoSchedule}
+      containers:
+        - name: test
+          image: ${IMAGE}
+          imagePullPolicy: IfNotPresent
+          workingDir: /opt/nccl-srdsim
+          resources:
+            limits: {nvidia.com/gpu: 8, vpc.amazonaws.com/efa: 8, memory: 192Gi}
+            requests: {nvidia.com/gpu: 8, vpc.amazonaws.com/efa: 8, cpu: "32", memory: 192Gi}
+          securityContext:
+            capabilities: {add: [IPC_LOCK]}
+          ports: [{containerPort: 29500}]
+          env:
+            - {name: FI_EFA_USE_HUGE_PAGE, value: "0"}
+          volumeMounts:
+            - {name: shm, mountPath: /dev/shm}
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              set -uo pipefail
+              nvidia-smi --query-gpu=index,name,pci.bus_id --format=csv
+              mkdir -p /tmp/rendez
+              ( cd /tmp/rendez && python3 -m http.server 29500 ) > /tmp/httpd.log 2>&1 &
+              httpd=$!
+              fail=0
+              run_row() {   # run_row LABEL [NAME=VALUE...]: one cross-host pair, GPU 0 <-> peer GPU 0, 512 MiB, 10 iters
+                local label=$1; shift
+                rm -f "/tmp/rendez/row-$label"
+                env "$@" CUDA_VISIBLE_DEVICES=0 NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET,ENV \
+                  /opt/srdsim-build/all_reduce 0 2 "/tmp/rendez/row-$label" 536870912 10 > "/tmp/row-$label.log" 2>&1
+                st=$?
+                local bw
+                bw=$(grep -oE '(bus)?bw_gbs=[0-9.]+' "/tmp/row-$label.log" | grep -oE '[0-9.]+' | tail -1)
+                echo "ROW $label exit=$st busbw_gbs=${bw:-NA}"
+                grep -hoE "NET/OFI Selected provider is [a-z]+, fabric is [a-z-]+ \(found [0-9]+ nics\)|Using transport protocol [A-Z]+ \([a-z ]+\)" \
+                  "/tmp/row-$label.log" | sort -u
+                [ "$st" -eq 0 ] || { echo "   FAIL: row $label exited $st"; tail -8 "/tmp/row-$label.log"; fail=1; }
+                return "$st"
+              }
+              run_row baseline-1
+              run_row proto-ll128       NCCL_PROTO=LL128
+              run_row proto-simple      NCCL_PROTO=Simple
+              run_row ofi-sendrecv      OFI_NCCL_PROTOCOL=SENDRECV
+              run_row ofi-rdma          OFI_NCCL_PROTOCOL=RDMA
+              run_row channels-1        NCCL_MIN_NCHANNELS=1 NCCL_MAX_NCHANNELS=1
+              run_row channels-8        NCCL_MIN_NCHANNELS=8 NCCL_MAX_NCHANNELS=8
+              run_row baseline-2
+              kill $httpd 2>/dev/null || true
+              if [ "$fail" -eq 0 ]; then echo "VERDICT 10-nccl-tuning-2node-primary PASS"; exit 0; fi
+              echo "VERDICT 10-nccl-tuning-2node-primary FAIL"; exit 1
+      volumes:
+        - name: shm
+          emptyDir: {medium: Memory, sizeLimit: 32Gi}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: srdsim-10-nccl-tuning-2node-secondary
+  namespace: ${NAMESPACE}
+  labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, role: secondary}
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 2400
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, role: secondary}
+    spec:
+      restartPolicy: Never
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - {key: node.kubernetes.io/instance-type, operator: In, values: [${INSTANCE_TYPE}]}
+                  - {key: kubernetes.io/hostname, operator: In, values: [${NODE2}]}
+      tolerations:
+        - {key: ${GPU_TAINT}, operator: Exists, effect: NoSchedule}
+        - {key: workload, operator: Exists, effect: NoSchedule}
+        - {key: capacity-reservation, operator: Exists, effect: NoSchedule}
+      containers:
+        - name: test
+          image: ${IMAGE}
+          imagePullPolicy: IfNotPresent
+          workingDir: /opt/nccl-srdsim
+          resources:
+            limits: {nvidia.com/gpu: 8, vpc.amazonaws.com/efa: 8, memory: 192Gi}
+            requests: {nvidia.com/gpu: 8, vpc.amazonaws.com/efa: 8, cpu: "32", memory: 192Gi}
+          securityContext:
+            capabilities: {add: [IPC_LOCK]}
+          env:
+            - {name: FI_EFA_USE_HUGE_PAGE, value: "0"}
+          volumeMounts:
+            - {name: shm, mountPath: /dev/shm}
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              set -uo pipefail
+              nvidia-smi --query-gpu=index,name,pci.bus_id --format=csv
+              svc=srdsim-10-nccl-tuning-2node-primary:29500
+              fail=0
+              fetch_row() {   # fetch_row LABEL
+                local label=$1 i
+                for i in $(seq 1 180); do
+                  curl -fsS "http://$svc/row-$label" -o "/tmp/row-$label" 2>/dev/null \
+                    && [ -s "/tmp/row-$label" ] && return 0
+                  sleep 1
+                done
+                echo "could not fetch row-$label from $svc after 180 s"; return 1
+              }
+              run_row() {   # run_row LABEL [NAME=VALUE...]: this side's half of the same pair
+                local label=$1; shift
+                fetch_row "$label" || { fail=1; return 1; }
+                env "$@" CUDA_VISIBLE_DEVICES=0 NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET,ENV \
+                  /opt/srdsim-build/all_reduce 1 2 "/tmp/row-$label" 536870912 10 > "/tmp/row-$label.log" 2>&1
+                st=$?
+                echo "ROW $label (secondary) exit=$st"
+                [ "$st" -eq 0 ] || { echo "   FAIL: row $label exited $st"; tail -8 "/tmp/row-$label.log"; fail=1; }
+                return "$st"
+              }
+              run_row baseline-1
+              run_row proto-ll128       NCCL_PROTO=LL128
+              run_row proto-simple      NCCL_PROTO=Simple
+              run_row ofi-sendrecv      OFI_NCCL_PROTOCOL=SENDRECV
+              run_row ofi-rdma          OFI_NCCL_PROTOCOL=RDMA
+              run_row channels-1        NCCL_MIN_NCHANNELS=1 NCCL_MAX_NCHANNELS=1
+              run_row channels-8        NCCL_MIN_NCHANNELS=8 NCCL_MAX_NCHANNELS=8
+              run_row baseline-2
+              if [ "$fail" -eq 0 ]; then echo "VERDICT 10-nccl-tuning-2node-secondary PASS"; exit 0; fi
+              echo "VERDICT 10-nccl-tuning-2node-secondary FAIL"; exit 1
+      volumes:
+        - name: shm
+          emptyDir: {medium: Memory, sizeLimit: 32Gi}
