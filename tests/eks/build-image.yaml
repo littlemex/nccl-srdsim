@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Builds tests/eks/Dockerfile in the cluster with rootless BuildKit and pushes it to ECR: tests/eks/run.sh build.
+# Builds tests/eks/Dockerfile in the cluster with BuildKit and pushes it to ECR: tests/eks/run.sh build.
 #
 # The context is a .tar.gz of the repository fetched over HTTPS (CONTEXT_URL), whose one top-level directory is the
 # repository root: a GitHub archive of a pushed commit (https://github.com/<owner>/nccl-srdsim/archive/<commit>.tar.gz)
@@ -7,10 +7,14 @@
 # it built, and needs no git credentials.
 #
 # BUILDER_SA must be able to push to REPOSITORY (ecr:GetAuthorizationToken and the push actions), through Pod Identity
-# or IRSA; the ecr-login init container turns its credentials into the Docker config BuildKit reads. Rootless BuildKit
-# needs seccomp Unconfined and no privilege, so NAMESPACE must not enforce the restricted or baseline Pod Security
-# level. It runs on any amd64 node that has the room (about 40 GiB of ephemeral storage for this image); it does not
-# need, and does not select, a GPU node.
+# or IRSA; the ecr-login init container turns its credentials into the Docker config BuildKit reads. The buildkit
+# container runs privileged (not the rootless image; see the comment on it below), so NAMESPACE must not enforce
+# the restricted or baseline Pod Security level. It needs no GPU, only an amd64 node with room for it (about 40 GiB
+# of ephemeral storage for this image);
+# NODE_NAMES (the hosts tests/eks/run.sh's Jobs are pinned to) still restricts it to those, and it tolerates their
+# GPU/workload/capacity-reservation taints, because on a shared pool with no untainted node of that size this is
+# the room available to the caller; it still requests no nvidia.com/gpu or vpc.amazonaws.com/efa, so it does not
+# compete with a GPU Job for the device plugins' resources, only for plain CPU and memory.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -27,6 +31,16 @@ spec:
       restartPolicy: Never
       serviceAccountName: ${BUILDER_SA}
       nodeSelector: {kubernetes.io/arch: amd64}
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - {key: kubernetes.io/hostname, operator: In, values: [${NODE_NAMES}]}
+      tolerations:
+        - {key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}
+        - {key: workload, operator: Exists, effect: NoSchedule}
+        - {key: capacity-reservation, operator: Exists, effect: NoSchedule}
       initContainers:
         - name: context
           image: public.ecr.aws/aws-cli/aws-cli:2.31.13@sha256:dcaa51e37b4b681f77e6fefe0e9702b7dc0c5e2ed035ba31775575144af7463c
@@ -72,7 +86,13 @@ spec:
             - {name: dockercfg, mountPath: /dockercfg}
       containers:
         - name: buildkit
-          image: moby/buildkit:v0.24.0-rootless@sha256:995077ff90af1afff56ff23018699d7511d122b2b111041f2011bd12afd5c0fe
+          # Not the -rootless image: rootlesskit re-execs into a new user namespace, which on this pool's nodes
+          # (Ubuntu's apparmor_restrict_unprivileged_userns, on by default since 23.10) an unconfined process may
+          # not create, failing every build with "failed to share mount point: /: permission denied" before
+          # buildkitd even starts (eks-results/*-build/log.txt, first attempt on this cluster, 2026-12-14). The
+          # plain image runs buildkitd as root in the container instead, which needs no user namespace of its own;
+          # this Job's own privilege (privileged: true below) is still confined to its one Pod, not the node.
+          image: moby/buildkit:v0.24.0
           command: ["/bin/sh", "-c"]
           args:
             - |
@@ -84,19 +104,15 @@ spec:
           env:
             - {name: REPOSITORY, value: "${REPOSITORY}"}
             - {name: TAG, value: "${TAG}"}
-            - {name: BUILDKITD_FLAGS, value: --oci-worker-no-process-sandbox}
             - {name: DOCKER_CONFIG, value: /dockercfg}
           securityContext:
-            runAsUser: 1000
-            runAsGroup: 1000
-            runAsNonRoot: true
-            seccompProfile: {type: Unconfined}
+            privileged: true
           resources:
             requests: {cpu: "8", memory: 16Gi, ephemeral-storage: 40Gi}
             limits: {memory: 16Gi, ephemeral-storage: 40Gi}
           volumeMounts:
             - {name: dockercfg, mountPath: /dockercfg}
-            - {name: buildkitd, mountPath: /home/user/.local/share/buildkit}
+            - {name: buildkitd, mountPath: /var/lib/buildkit}
             - {name: workspace, mountPath: /workspace}
       volumes:
         - {name: dockercfg, emptyDir: {}}

@@ -32,22 +32,26 @@ On any machine with Docker and BuildKit (not in the cluster):
 docker buildx build -f tests/eks/Dockerfile -t srdsim-eks .
 ```
 
-In the cluster, with rootless BuildKit, from a `.tar.gz` of the repository fetched over HTTPS. The service account must be able to push to the ECR repository:
+In the cluster, with BuildKit, from a `.tar.gz` of the repository fetched over HTTPS. The service account must be able to push to the ECR repository:
 
 ```bash
 export NAMESPACE=srdsim REPOSITORY=111122223333.dkr.ecr.us-east-1.amazonaws.com/nccl-srdsim TAG=p6-b200
 export BUILDER_SA=srdsim-builder
+export NODE_NAMES=node-a.example.internal,node-b.example.internal
 export CONTEXT_URL=https://github.com/littlemex/nccl-srdsim/archive/$(git rev-parse HEAD).tar.gz
 tests/eks/run.sh build
 ```
 
 For a commit that is not pushed, `git archive --format=tar.gz --prefix=nccl-srdsim/ HEAD` uploaded to S3 and a presigned URL of it serve as `CONTEXT_URL`. A build with an empty cache took about 4 minutes on a 36 vCPU machine, most of it fetching packages.
 
+`tests/eks/build-image.yaml` runs BuildKit privileged, not the usual rootless image: on a pool whose nodes have Ubuntu's `apparmor_restrict_unprivileged_userns` on (the default since 23.10), the rootless image's re-exec into a new user namespace fails before `buildkitd` even starts (`failed to share mount point: /: permission denied`), which this sidesteps by never creating that namespace. Nothing about the node changes; only this one build Pod runs privileged, for the few minutes the build takes.
+
 ## Running
 
 ```bash
 export NAMESPACE=srdsim IMAGE=111122223333.dkr.ecr.us-east-1.amazonaws.com/nccl-srdsim:p6-b200
 export INSTANCE_TYPE=p6-b200.48xlarge GPU_TAINT=nvidia.com/gpu
+export NODE_NAMES=node-a.example.internal,node-b.example.internal
 tests/eks/run.sh 4-topology
 tests/eks/run.sh 3-fi-beside-efa
 tests/eks/run.sh 1-gin-backend
@@ -57,7 +61,7 @@ tests/eks/run.sh 5-provider-vs-device
 
 `tests/eks/run.sh` applies the Job, waits for it, saves its log, its pod's description and its events under `eks-results/<time>-<name>/`, deletes the Job, and exits with the verdict. `tests/eks/run.sh render NAME` prints the manifest without applying it.
 
-`GPU_TAINT` is the key of the `NoSchedule` taint on the GPU nodes, which every Job tolerates; `nvidia.com/gpu` is the one distai-platform's capacity pools set (`accelerator.taint`). The Jobs do not tolerate a node-readiness taint such as `distai.dev/startup-not-ready`: they wait until the node is ready. Test 4 requests nothing, so running it first on a new node also pulls the image there while the node is still busy with other work.
+`GPU_TAINT` is the key of one of the `NoSchedule` taints the GPU nodes carry, which every Job tolerates along with `workload` and `capacity-reservation` (all three `operator: Exists`, since a shared pool's capacity reservation and workload taints carry values this test does not need to know); `nvidia.com/gpu` is the one distai-platform's own capacity pools set (`accelerator.taint`), so on that platform the other two tolerations are simply unused. The Jobs do not tolerate a node-readiness taint such as `distai.dev/startup-not-ready`: they wait until the node is ready. `NODE_NAMES` is a required comma-separated list of `kubernetes.io/hostname` values every Job's `nodeAffinity` restricts it to; on a shared pool with other tenants' nodes of the same instance type, instance-type alone is not a safe node selector. Test 4 requests nothing, so running it first on a new node also pulls the image there while the node is still busy with other work.
 
 | # | Job | GPUs | EFA | Time | PASS when |
 |---|---|---|---|---|---|

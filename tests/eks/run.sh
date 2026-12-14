@@ -40,7 +40,7 @@ if [ "$1" = render ]; then dry=1; shift; [ $# -eq 1 ] || usage; fi
 name=$1
 if [ "$name" = build ]; then
     manifest=$HERE/build-image.yaml
-    vars="NAMESPACE REPOSITORY TAG CONTEXT_URL BUILDER_SA"
+    vars="NAMESPACE REPOSITORY TAG CONTEXT_URL BUILDER_SA NODE_NAMES"
 else
     manifest=$HERE/jobs/$name.yaml
     vars="NAMESPACE IMAGE INSTANCE_TYPE GPU_TAINT NODE_NAMES"
