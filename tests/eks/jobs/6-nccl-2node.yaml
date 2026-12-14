@@ -24,7 +24,9 @@
 # plugin for every rank with a cross-host neighbour (checked by grep on "NET/OFI Selected" appearing in the logs: a
 # rank whose only neighbours were local would not need it, but on 16 ranks split 8/8 every rank has one), and the
 # Jobs on both hosts complete. Bandwidth figures are recorded (RESULT lines), not judged, and compared in
-# docs/eks-validation.md against 200 Gbit/s x 8 EFA devices per host (EC2's description of p6-b200.48xlarge).
+# docs/eks-validation.md against 400 Gbit/s (= 50 GB/s) x 8 EFA devices per host (AWS's published EFA bandwidth for
+# p6-b200.48xlarge; see docs/eks-validation.md's Test 6 section for citations — not the 200 Gbit/s ENA figure that
+# DescribeInstanceTypes reports for the same network card, which an earlier draft of this comment used by mistake).
 apiVersion: v1
 kind: Service
 metadata:
@@ -157,11 +159,13 @@ spec:
               # Fable 5.2's review of this file's first draft (STATUS.md) found that comparing all 8 run_pairs'
               # summed rate against an aggregate theoretical figure does not show the 8 pairs actually ran
               # concurrently (their timed windows, ~11.5 s each, were never barrier-synchronised against each
-              # other), and that a single pair's own rate (46 GB/s) already exceeds a single EFA device's
-              # published one-way rate (200 Gbit/s = 25 GB/s) on its own, which needs settling with device byte
-              # counters, not more arithmetic. probe_rail runs exactly one pair (GPU 0 only) alone, so there is
-              # only one candidate explanation left per device that moved bytes: either this host's EFA rating
-              # is not what was assumed, or more than one device carried this one pair's traffic (multi-rail).
+              # other), and whether a single pair's own rate (46 GB/s) is consistent with a single EFA device's
+              # published one-way rate needs settling with device byte counters, not more arithmetic. probe_rail
+              # runs exactly one pair (GPU 0 only) alone, so there is only one candidate explanation left per
+              # device that moved bytes: either more than one device carried this one pair's traffic (multi-rail),
+              # or it stayed on one device (single-rail). (Resolved in docs/eks-validation.md: the correct one-way
+              # ceiling is 400 Gbit/s = 50 GB/s per device, not the 200 Gbit/s ENA figure used in an earlier draft,
+              # so 46 GB/s is ~93% of one device's rating, and hw_counters below confirmed single-rail.)
               probe_rail() {
                 local label=probe-rail-0
                 rm -f "/tmp/rendez/pair-$label"
