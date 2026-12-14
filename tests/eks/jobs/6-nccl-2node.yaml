@@ -109,6 +109,36 @@ spec:
               run_case sendrecv       /opt/srdsim-build/sendrecv   8388608 20 || fail=1
               run_case all_to_all     /opt/srdsim-build/all_to_all 1048576 20 || fail=1
               run_case all_to_all-big /opt/srdsim-build/all_to_all 8388608  10 || fail=1
+              # The cases above ring 16 ranks together: on 8 GPUs per host, most of a 16-rank ring's hops are
+              # between two GPUs of the SAME host (NVLink), and only the hops that cross the ring's node boundary
+              # go over EFA at all, so their busbw is not a cross-node fabric number (confirmed on p6-b200: the
+              # 512 MiB all_reduce above measured 481 GB/s, above the 200 GB/s this host's 8 EFA devices add up to
+              # one way, which a number that is genuinely all cross-node traffic cannot do). run_pairs instead
+              # starts 8 independent 2-rank communicators, GPU g here with GPU g on the peer host, nothing else:
+              # every byte every one of them moves crosses hosts, so the sum of their rates is this host's
+              # measured aggregate cross-node bandwidth, comparable to the 200 GB/s figure.
+              run_pairs() {   # run_pairs LABEL BIN ARGS...: 8 independent 2-rank pairs, GPU g <-> peer host's GPU g
+                local label=$1 bin=$2; shift 2; local pids=() st=0 g
+                for g in 0 1 2 3 4 5 6 7; do
+                  rm -f "/tmp/rendez/pair-$label-$g"
+                  CUDA_VISIBLE_DEVICES=$g NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET \
+                    "$bin" 0 2 "/tmp/rendez/pair-$label-$g" "$@" > "/tmp/pair-$label-$g.log" 2>&1 &
+                  pids+=($!)
+                done
+                for g in 0 1 2 3 4 5 6 7; do wait "${pids[$g]}" || st=$?; done
+                echo "== $label (primary, 8 cross-node pairs): exit $st"
+                grep -h "^RESULT" /tmp/pair-$label-*.log
+                [ "$st" -eq 0 ] || { echo "   FAIL: a pair exited $st"; tail -5 /tmp/pair-$label-*.log; return 1; }
+                for g in 0 1 2 3 4 5 6 7; do
+                  grep -q "NET/OFI Selected provider" "/tmp/pair-$label-$g.log" || { echo "   FAIL: pair $g did not go through NET/OFI"; return 1; }
+                done
+                total=$(grep -h "^RESULT" /tmp/pair-$label-*.log | grep -oE '(bus)?bw_gbs=[0-9.]+' | grep -oE '[0-9.]+' \
+                  | awk '{s+=$1} END {printf "%.3f", s}')
+                echo "AGGREGATE $label cross_node_gbs=$total"
+                return 0
+              }
+              run_pairs all_reduce-pairs /opt/srdsim-build/all_reduce 536870912 10 || fail=1
+              run_pairs sendrecv-pairs   /opt/srdsim-build/sendrecv   536870912 10 || fail=1
               kill $httpd 2>/dev/null || true
               if [ "$fail" -eq 0 ]; then echo "VERDICT 6-nccl-2node-primary PASS"; exit 0; fi
               echo "VERDICT 6-nccl-2node-primary FAIL"; exit 1
@@ -196,6 +226,36 @@ spec:
               run_case sendrecv       /opt/srdsim-build/sendrecv   8388608 20 || fail=1
               run_case all_to_all     /opt/srdsim-build/all_to_all 1048576 20 || fail=1
               run_case all_to_all-big /opt/srdsim-build/all_to_all 8388608  10 || fail=1
+              # The counterpart of the primary's run_pairs: 8 independent 2-rank communicators, this host's GPU g
+              # as rank 1 of the pair the primary's GPU g started as rank 0. Fetch every pair's id file before
+              # starting any of them (tests/gpu/common.h's exchange_id only writes on rank 0; this side only reads).
+              fetch_pair() {   # fetch_pair LABEL G
+                local label=$1 g=$2 i
+                for i in $(seq 1 180); do
+                  curl -fsS "http://$svc/pair-$label-$g" -o "/tmp/pair-$label-$g" 2>/dev/null \
+                    && [ -s "/tmp/pair-$label-$g" ] && return 0
+                  sleep 1
+                done
+                echo "could not fetch pair-$label-$g from $svc after 180 s"; return 1
+              }
+              run_pairs() {   # run_pairs LABEL BIN ARGS...
+                local label=$1 bin=$2; shift 2; local pids=() st=0 g
+                for g in 0 1 2 3 4 5 6 7; do fetch_pair "$label" "$g" || return 1; done
+                for g in 0 1 2 3 4 5 6 7; do
+                  CUDA_VISIBLE_DEVICES=$g NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET \
+                    "$bin" 1 2 "/tmp/pair-$label-$g" "$@" > "/tmp/pair-$label-$g.log" 2>&1 &
+                  pids+=($!)
+                done
+                for g in 0 1 2 3 4 5 6 7; do wait "${pids[$g]}" || st=$?; done
+                echo "== $label (secondary, 8 cross-node pairs): exit $st"
+                [ "$st" -eq 0 ] || { echo "   FAIL: a pair exited $st"; tail -5 /tmp/pair-$label-*.log; return 1; }
+                for g in 0 1 2 3 4 5 6 7; do
+                  grep -q "NET/OFI Selected provider" "/tmp/pair-$label-$g.log" || { echo "   FAIL: pair $g did not go through NET/OFI"; return 1; }
+                done
+                return 0
+              }
+              run_pairs all_reduce-pairs /opt/srdsim-build/all_reduce 536870912 10 || fail=1
+              run_pairs sendrecv-pairs   /opt/srdsim-build/sendrecv   536870912 10 || fail=1
               if [ "$fail" -eq 0 ]; then echo "VERDICT 6-nccl-2node-secondary PASS"; exit 0; fi
               echo "VERDICT 6-nccl-2node-secondary FAIL"; exit 1
       volumes:
