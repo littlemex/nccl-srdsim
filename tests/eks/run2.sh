@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Runs one two-node hardware validation test of tests/eks/jobs on an EKS cluster: a Service plus exactly two Jobs,
+# one labeled role=primary and pinned to NODE1, one labeled role=secondary and pinned to NODE2, that talk to each
+# other over EFA. tests/eks/run.sh's single-Job model does not fit this shape (one Job's Pods cannot be pinned one
+# each to two specific hosts, and a lone Pod cannot serve as the NCCL bootstrap rendezvous for a Pod on another
+# host); this script is that shape's counterpart, built the same way: the manifest is the whole definition of the
+# test (what each side requests, where it may run, its commands, its verdict), this script only applies it, waits,
+# saves what it printed, and cleans up.
+#
+#   tests/eks/run2.sh JOB            JOB is a file in tests/eks/jobs without .yaml, such as 6-nccl-2node
+#   tests/eks/run2.sh render JOB     prints the manifest it would apply, and applies nothing
+#
+# The manifest's Service is named "srdsim-<job>-primary" and its two Jobs "srdsim-<job>-primary" and
+# "srdsim-<job>-secondary" (the Service selects the primary Job's Pods, by the label role: primary on its pod
+# template, so the secondary side can reach it by that one stable name for the NCCL unique id handoff over HTTP).
+# Each side's command prints "VERDICT <job>-primary PASS|FAIL" or "VERDICT <job>-secondary PASS|FAIL" as its last
+# line and exits 0 only on PASS; both must say PASS, and both Jobs must have completed, for this script to exit 0.
+#
+# Settings, from the environment:
+#   IMAGE          the validation image (tests/eks/Dockerfile)
+#   NAMESPACE      default srdsim; must exist
+#   INSTANCE_TYPE  default p6-b200.48xlarge; the node label the Jobs select
+#   GPU_TAINT      default nvidia.com/gpu; the key of one of the NoSchedule taints the pool puts on its nodes
+#   NODE1, NODE2   required kubernetes.io/hostname values; NODE1 runs the primary side, NODE2 the secondary
+#   TIMEOUT        seconds to wait for both Jobs, default the primary Job's own activeDeadlineSeconds + 600
+#   RESULTS        default ./eks-results
+set -euo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+NAMESPACE=${NAMESPACE:-srdsim}
+INSTANCE_TYPE=${INSTANCE_TYPE:-p6-b200.48xlarge}
+GPU_TAINT=${GPU_TAINT:-nvidia.com/gpu}
+RESULTS=${RESULTS:-./eks-results}
+
+usage() { sed -n '3,7p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+[ $# -ge 1 ] || usage
+dry=0
+if [ "$1" = render ]; then dry=1; shift; [ $# -eq 1 ] || usage; fi
+name=$1
+manifest=$HERE/jobs/$name.yaml
+[ -f "$manifest" ] || { echo "no such job: $manifest" >&2; exit 2; }
+vars="NAMESPACE IMAGE INSTANCE_TYPE GPU_TAINT NODE1 NODE2"
+
+# Same substitution rule as run.sh: only the named settings, each written ${NAME}, each required and single-line.
+render() {
+    local text v
+    text=$(cat "$manifest")
+    for v in $vars; do
+        [ -n "${!v:-}" ] || { echo "set $v" >&2; exit 2; }
+        case "${!v}" in *[$'\n'\"\\]*) echo "$v holds a newline, a quote or a backslash" >&2; exit 2 ;; esac
+        text=${text//"\${$v}"/"${!v}"}
+    done
+    printf '%s\n' "$text"
+}
+
+if [ "$dry" -eq 1 ]; then render; exit 0; fi
+command -v kubectl >/dev/null || { echo "kubectl is not on PATH" >&2; exit 2; }
+primary="srdsim-$name-primary"
+secondary="srdsim-$name-secondary"
+deadline=$(render | sed -n 's/^  activeDeadlineSeconds: //p' | head -1)
+TIMEOUT=${TIMEOUT:-$(( ${deadline:-3600} + 600 ))}
+stamp=$(date -u +%Y%m%dT%H%M%SZ)
+out=$RESULTS/$stamp-$name
+mkdir -p "$out"
+
+kubectl -n "$NAMESPACE" delete job "$primary" "$secondary" --ignore-not-found --wait=true >/dev/null
+kubectl -n "$NAMESPACE" delete service "$primary" --ignore-not-found --wait=true >/dev/null
+render > "$out/manifest.yaml"
+kubectl apply -f "$out/manifest.yaml"
+uid_p=$(kubectl -n "$NAMESPACE" get job "$primary" -o jsonpath='{.metadata.uid}')
+uid_s=$(kubectl -n "$NAMESPACE" get job "$secondary" -o jsonpath='{.metadata.uid}')
+echo "waiting up to ${TIMEOUT}s for job/$primary and job/$secondary in $NAMESPACE (logs under $out/)"
+
+cond() { kubectl -n "$NAMESPACE" get job "$1" -o jsonpath='{range .status.conditions[?(@.status=="True")]}{.type}{" "}{end}' 2>/dev/null || true; }
+done_state() { case " $1 " in *" Complete "*|*" Failed "*) return 0 ;; *) return 1 ;; esac; }
+
+end=$((SECONDS + TIMEOUT))
+state_p="" state_s=""
+while [ "$SECONDS" -lt "$end" ]; do
+    state_p=$(cond "$primary"); state_s=$(cond "$secondary")
+    done_state "$state_p" && done_state "$state_s" && break
+    sleep 10
+done
+
+save() {  # save ROLE JOB UID
+    local role=$1 job=$2 uid=$3 pod
+    pod=$(kubectl -n "$NAMESPACE" get pods -l controller-uid="$uid" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
+    [ -n "$pod" ] || return 0
+    kubectl -n "$NAMESPACE" logs "$pod" --all-containers > "$out/$role-log.txt" 2>&1 || true
+    kubectl -n "$NAMESPACE" describe pod "$pod" > "$out/$role-pod.txt" 2>&1 || true
+    kubectl -n "$NAMESPACE" get events --field-selector involvedObject.name="$pod" > "$out/$role-events.txt" 2>&1 || true
+}
+save primary "$primary" "$uid_p"
+save secondary "$secondary" "$uid_s"
+
+verdict() {  # verdict ROLE JOBNAME -> the last line "VERDICT JOBNAME PASS|FAIL ..." whose name is this job
+    grep -E "^VERDICT $2 (PASS|FAIL)( |\$)" "$out/$1-log.txt" 2>/dev/null | tail -1 || true
+}
+v_p=$(verdict primary "$primary"); v_s=$(verdict secondary "$secondary")
+w_p=$(printf '%s\n' "$v_p" | awk '{print $3}'); w_s=$(printf '%s\n' "$v_s" | awk '{print $3}')
+
+kubectl -n "$NAMESPACE" delete job "$primary" "$secondary" --wait=false >/dev/null
+kubectl -n "$NAMESPACE" delete service "$primary" --wait=false >/dev/null
+
+if ! done_state "$state_p" || ! done_state "$state_s"; then
+    echo "job/$primary ($state_p) and/or job/$secondary ($state_s) did not finish within ${TIMEOUT}s; see $out/"
+    exit 1
+fi
+echo "${v_p:-VERDICT $primary FAIL (no verdict line; see $out/primary-log.txt)}"
+echo "${v_s:-VERDICT $secondary FAIL (no verdict line; see $out/secondary-log.txt)}"
+ok_p=0; ok_s=0
+case " $state_p " in *" Complete "*) [ "$w_p" = PASS ] && ok_p=1 ;; esac
+case " $state_s " in *" Complete "*) [ "$w_s" = PASS ] && ok_s=1 ;; esac
+[ "$ok_p" -eq 1 ] && [ "$ok_s" -eq 1 ] && exit 0
+exit 1

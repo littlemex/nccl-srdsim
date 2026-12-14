@@ -1,0 +1,193 @@
+# SPDX-License-Identifier: Apache-2.0
+# Test 6 (docs/eks-validation.md): NCCL all_reduce, sendrecv and all_to_all across two real hosts, 8 ranks (one per
+# GPU) on each, every GPU's rank talking through its own EFA device (8 GPUs and 8 EFA devices requested per side, so
+# aws-ofi-nccl has all of them to pick from, as docs/eks-validation.md's topology test found: 4 GPUs and 4 EFA
+# devices per NUMA node). Run with tests/eks/run2.sh, not run.sh: this is two Jobs and a Service, not one Job.
+#
+# NCCL's unique id (one communicator of 16 ranks) must reach every rank before any of them calls ncclCommInitRank.
+# The primary side's rank 0 (global rank 0, tests/gpu/common.h's exchange_id) writes it to a file in a directory a
+# plain `python3 -m http.server` on the primary side serves for the whole Job; the primary's other 7 local ranks
+# read that file directly (one pod, one filesystem, as tests/eks/jobs/1-gin-backend.yaml and
+# 5-provider-vs-device.yaml already do on one node). The secondary side has no file to read until it fetches one:
+# it polls the Service this file puts in front of the primary Pod (which exists, with a stable DNS name, independent
+# of the primary Pod's own IP) until the file for the running test case appears, saves it locally, and only then
+# starts its own 8 local ranks, which read that local copy. Each of the three test cases (all_reduce, sendrecv,
+# all_to_all) gets its own id file and its own communicator, run one after another.
+#
+# Every rank is a process on GPU 0 of the ones it can see; CUDA_VISIBLE_DEVICES picks which physical GPU that is
+# (tests/gpu/all_reduce.cu's convention, shared with sendrecv.cu and all_to_all.cu). The global rank passed to each
+# binary is the NCCL rank (0-7 on the primary side, 8-15 on the secondary); it is not used to pick a GPU.
+#
+# PASS: both sides' processes for all three cases exit with no wrong element, both sides went through the network
+# plugin for every rank with a cross-host neighbour (checked by grep on "NET/OFI Selected" appearing in the logs: a
+# rank whose only neighbours were local would not need it, but on 16 ranks split 8/8 every rank has one), and the
+# Jobs on both hosts complete. Bandwidth figures are recorded (RESULT lines), not judged, and compared in
+# docs/eks-validation.md against 200 Gbit/s x 8 EFA devices per host (EC2's description of p6-b200.48xlarge).
+apiVersion: v1
+kind: Service
+metadata:
+  name: srdsim-6-nccl-2node-primary
+  namespace: ${NAMESPACE}
+  labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node}
+spec:
+  selector: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, role: primary}
+  ports: [{port: 29500, targetPort: 29500}]
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: srdsim-6-nccl-2node-primary
+  namespace: ${NAMESPACE}
+  labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, role: primary}
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 2400
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, role: primary}
+    spec:
+      restartPolicy: Never
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - {key: node.kubernetes.io/instance-type, operator: In, values: [${INSTANCE_TYPE}]}
+                  - {key: kubernetes.io/hostname, operator: In, values: [${NODE1}]}
+      tolerations:
+        - {key: ${GPU_TAINT}, operator: Exists, effect: NoSchedule}
+        - {key: workload, operator: Exists, effect: NoSchedule}
+        - {key: capacity-reservation, operator: Exists, effect: NoSchedule}
+      containers:
+        - name: test
+          image: ${IMAGE}
+          imagePullPolicy: IfNotPresent
+          workingDir: /opt/nccl-srdsim
+          resources:
+            limits: {nvidia.com/gpu: 8, vpc.amazonaws.com/efa: 8, memory: 192Gi}
+            requests: {nvidia.com/gpu: 8, vpc.amazonaws.com/efa: 8, cpu: "32", memory: 192Gi}
+          securityContext:
+            capabilities: {add: [IPC_LOCK]}
+          ports: [{containerPort: 29500}]
+          env:
+            - {name: FI_EFA_USE_HUGE_PAGE, value: "0"}
+          volumeMounts:
+            - {name: shm, mountPath: /dev/shm}
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              set -uo pipefail
+              nvidia-smi --query-gpu=index,name,pci.bus_id --format=csv
+              mkdir -p /tmp/rendez
+              ( cd /tmp/rendez && python3 -m http.server 29500 ) > /tmp/httpd.log 2>&1 &
+              httpd=$!
+              fail=0
+              run_case() {   # run_case LABEL BIN ARGS...: ranks 0-7 of 16, on GPUs 0-7 of this pod
+                local label=$1 bin=$2; shift 2; local pids=() st=0 r
+                rm -f "/tmp/rendez/id-$label"
+                for r in 0 1 2 3 4 5 6 7; do
+                  CUDA_VISIBLE_DEVICES=$r NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET \
+                    "$bin" "$r" 16 "/tmp/rendez/id-$label" "$@" > "/tmp/$label-$r.log" 2>&1 &
+                  pids+=($!)
+                done
+                for r in 0 1 2 3 4 5 6 7; do wait "${pids[$r]}" || st=$?; done
+                echo "== $label (primary): exit $st"
+                grep -h "^RESULT" /tmp/$label-*.log
+                grep -hoE "NET/OFI Selected provider is [a-z]+, fabric is [a-z-]+ \(found [0-9]+ nics\)" /tmp/$label-*.log | sort -u
+                [ "$st" -eq 0 ] || { echo "   FAIL: a rank exited $st"; tail -5 /tmp/$label-*.log; return 1; }
+                for r in 0 1 2 3 4 5 6 7; do
+                  grep -q "NET/OFI Selected provider" "/tmp/$label-$r.log" || { echo "   FAIL: rank $r did not go through NET/OFI"; return 1; }
+                done
+                return 0
+              }
+              run_case all_reduce /opt/srdsim-build/all_reduce 8388608 20 || fail=1
+              run_case sendrecv   /opt/srdsim-build/sendrecv   8388608 20 || fail=1
+              run_case all_to_all /opt/srdsim-build/all_to_all 1048576 20 || fail=1
+              kill $httpd 2>/dev/null || true
+              if [ "$fail" -eq 0 ]; then echo "VERDICT 6-nccl-2node-primary PASS"; exit 0; fi
+              echo "VERDICT 6-nccl-2node-primary FAIL"; exit 1
+      volumes:
+        - name: shm
+          emptyDir: {medium: Memory, sizeLimit: 32Gi}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: srdsim-6-nccl-2node-secondary
+  namespace: ${NAMESPACE}
+  labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, role: secondary}
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 2400
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, role: secondary}
+    spec:
+      restartPolicy: Never
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - {key: node.kubernetes.io/instance-type, operator: In, values: [${INSTANCE_TYPE}]}
+                  - {key: kubernetes.io/hostname, operator: In, values: [${NODE2}]}
+      tolerations:
+        - {key: ${GPU_TAINT}, operator: Exists, effect: NoSchedule}
+        - {key: workload, operator: Exists, effect: NoSchedule}
+        - {key: capacity-reservation, operator: Exists, effect: NoSchedule}
+      containers:
+        - name: test
+          image: ${IMAGE}
+          imagePullPolicy: IfNotPresent
+          workingDir: /opt/nccl-srdsim
+          resources:
+            limits: {nvidia.com/gpu: 8, vpc.amazonaws.com/efa: 8, memory: 192Gi}
+            requests: {nvidia.com/gpu: 8, vpc.amazonaws.com/efa: 8, cpu: "32", memory: 192Gi}
+          securityContext:
+            capabilities: {add: [IPC_LOCK]}
+          env:
+            - {name: FI_EFA_USE_HUGE_PAGE, value: "0"}
+          volumeMounts:
+            - {name: shm, mountPath: /dev/shm}
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              set -uo pipefail
+              nvidia-smi --query-gpu=index,name,pci.bus_id --format=csv
+              svc=srdsim-6-nccl-2node-primary:29500
+              fetch() {   # fetch LABEL: polls the primary's http server until /tmp/id-LABEL exists and is non-empty
+                local label=$1 i
+                for i in $(seq 1 180); do
+                  curl -fsS "http://$svc/id-$label" -o "/tmp/id-$label" 2>/dev/null && [ -s "/tmp/id-$label" ] && return 0
+                  sleep 1
+                done
+                echo "could not fetch id-$label from $svc after 180 s"; return 1
+              }
+              fail=0
+              run_case() {   # run_case LABEL BIN ARGS...: ranks 8-15 of 16, on GPUs 0-7 of this pod
+                local label=$1 bin=$2; shift 2; local pids=() st=0 r g
+                fetch "$label" || return 1
+                for r in 0 1 2 3 4 5 6 7; do
+                  g=$((r + 8))
+                  CUDA_VISIBLE_DEVICES=$r NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET \
+                    "$bin" "$g" 16 "/tmp/id-$label" "$@" > "/tmp/$label-$g.log" 2>&1 &
+                  pids+=($!)
+                done
+                for r in 0 1 2 3 4 5 6 7; do wait "${pids[$r]}" || st=$?; done
+                echo "== $label (secondary): exit $st"
+                grep -hoE "NET/OFI Selected provider is [a-z]+, fabric is [a-z-]+ \(found [0-9]+ nics\)" /tmp/$label-*.log | sort -u
+                [ "$st" -eq 0 ] || { echo "   FAIL: a rank exited $st"; tail -5 /tmp/$label-*.log; return 1; }
+                for r in 0 1 2 3 4 5 6 7; do
+                  g=$((r + 8))
+                  grep -q "NET/OFI Selected provider" "/tmp/$label-$g.log" || { echo "   FAIL: rank $g did not go through NET/OFI"; return 1; }
+                done
+                return 0
+              }
+              run_case all_reduce /opt/srdsim-build/all_reduce 8388608 20 || fail=1
+              run_case sendrecv   /opt/srdsim-build/sendrecv   8388608 20 || fail=1
+              run_case all_to_all /opt/srdsim-build/all_to_all 1048576 20 || fail=1
+              if [ "$fail" -eq 0 ]; then echo "VERDICT 6-nccl-2node-secondary PASS"; exit 0; fi
+              echo "VERDICT 6-nccl-2node-secondary FAIL"; exit 1
+      volumes:
+        - name: shm
+          emptyDir: {medium: Memory, sizeLimit: 32Gi}

@@ -94,7 +94,7 @@ RUN NCCL_ROOT=$(/opt/venv/bin/python -c 'import nvidia.nccl as m; print(list(m._
       -DSRDSIM_BUILD_FI_TEST=ON -DSRDSIM_BUILD_FI_EFA_TEST=ON \
       -DSRDSIM_FI_PROVIDER=/opt/srdsim-libfabric/lib/srdsim/libsrdsim-fi.so \
  && cmake --build /opt/srdsim-build -j"$(nproc)" \
- && for t in gin_signal_order gin_get all_reduce; do \
+ && for t in gin_signal_order gin_get all_reduce sendrecv all_to_all; do \
       nvcc -std=c++17 -arch="$CUDA_ARCH" -Werror all-warnings -I "$NCCL_ROOT/include" "tests/gpu/$t.cu" \
         -o "/opt/srdsim-build/$t" -L "$NCCL_ROOT/lib" -l:libnccl.so.2 -Xlinker -rpath -Xlinker "$NCCL_ROOT/lib" \
       || exit 1; \
