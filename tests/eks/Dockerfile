@@ -112,7 +112,9 @@ RUN NCCL_ROOT=$(/opt/venv/bin/python -c 'import nvidia.nccl as m; print(list(m._
 # only one commit needs auditing for both the topology check and the real transfer benchmark. NIXL's own
 # src/bindings/meson.build builds its Python bindings unconditionally (no option disables them), so pybind11-dev
 # and python3-dev are needed even though this image never imports the result; nixlbench is a standalone C++
-# binary and does not use them.
+# binary and does not use them. nixlbench's own meson_options.txt has no libfabric_path option (unlike NIXL
+# core's): it links only against NIXL's C++ API (-Dnixl_path=/opt/nixl) and loads the LIBFABRIC backend NIXL
+# core already built, as a plugin, at runtime (--backend LIBFABRIC), so it needs no libfabric of its own.
 RUN apt-get update -q \
  && apt-get install -y -q --no-install-recommends meson ninja-build libgflags-dev python3-dev pybind11-dev \
  && rm -rf /var/lib/apt/lists/* \
@@ -126,8 +128,7 @@ RUN apt-get update -q \
       -Dnixl_cuda_arch_list="${CUDA_ARCH#sm_}" \
  && ninja -C build -j"$(nproc)" && ninja -C build install \
  && cd benchmark/nixlbench \
- && meson setup build --prefix=/opt/nixl --libdir=lib --buildtype=release \
-      -Dnixl_path=/opt/nixl -Dlibfabric_path=/opt/srdsim-libfabric \
+ && meson setup build --prefix=/opt/nixl --libdir=lib --buildtype=release -Dnixl_path=/opt/nixl \
  && ninja -C build -j"$(nproc)" && ninja -C build install \
  && cd / && rm -rf /tmp/nixl-src \
  && ls -l /opt/nixl/bin/nixlbench /opt/nixl/lib/plugins/libplugin_LIBFABRIC.so
