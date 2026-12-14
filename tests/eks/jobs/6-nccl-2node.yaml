@@ -11,8 +11,10 @@
 # 5-provider-vs-device.yaml already do on one node). The secondary side has no file to read until it fetches one:
 # it polls the Service this file puts in front of the primary Pod (which exists, with a stable DNS name, independent
 # of the primary Pod's own IP) until the file for the running test case appears, saves it locally, and only then
-# starts its own 8 local ranks, which read that local copy. Each of the three test cases (all_reduce, sendrecv,
-# all_to_all) gets its own id file and its own communicator, run one after another.
+# starts its own 8 local ranks, which read that local copy. Each case gets its own id file and its own
+# communicator, run one after another: all_reduce at four sizes (1 MiB to 512 MiB, so the curve from
+# latency-bound to the fabric's achieved bandwidth is visible, not just one point), then sendrecv and all_to_all
+# at one size each.
 #
 # Every rank is a process on GPU 0 of the ones it can see; CUDA_VISIBLE_DEVICES picks which physical GPU that is
 # (tests/gpu/all_reduce.cu's convention, shared with sendrecv.cu and all_to_all.cu). The global rank passed to each
@@ -41,7 +43,7 @@ metadata:
   labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, role: primary}
 spec:
   backoffLimit: 0
-  activeDeadlineSeconds: 2400
+  activeDeadlineSeconds: 3000
   template:
     metadata:
       labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, role: primary}
@@ -100,9 +102,13 @@ spec:
                 done
                 return 0
               }
-              run_case all_reduce /opt/srdsim-build/all_reduce 8388608 20 || fail=1
-              run_case sendrecv   /opt/srdsim-build/sendrecv   8388608 20 || fail=1
-              run_case all_to_all /opt/srdsim-build/all_to_all 1048576 20 || fail=1
+              for sz in 1048576 8388608 134217728 536870912; do
+                iters=20; [ "$sz" -ge 134217728 ] && iters=5
+                run_case "all_reduce-$sz" /opt/srdsim-build/all_reduce "$sz" "$iters" || fail=1
+              done
+              run_case sendrecv       /opt/srdsim-build/sendrecv   8388608 20 || fail=1
+              run_case all_to_all     /opt/srdsim-build/all_to_all 1048576 20 || fail=1
+              run_case all_to_all-big /opt/srdsim-build/all_to_all 8388608  10 || fail=1
               kill $httpd 2>/dev/null || true
               if [ "$fail" -eq 0 ]; then echo "VERDICT 6-nccl-2node-primary PASS"; exit 0; fi
               echo "VERDICT 6-nccl-2node-primary FAIL"; exit 1
@@ -118,7 +124,7 @@ metadata:
   labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, role: secondary}
 spec:
   backoffLimit: 0
-  activeDeadlineSeconds: 2400
+  activeDeadlineSeconds: 3000
   template:
     metadata:
       labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, role: secondary}
@@ -183,9 +189,13 @@ spec:
                 done
                 return 0
               }
-              run_case all_reduce /opt/srdsim-build/all_reduce 8388608 20 || fail=1
-              run_case sendrecv   /opt/srdsim-build/sendrecv   8388608 20 || fail=1
-              run_case all_to_all /opt/srdsim-build/all_to_all 1048576 20 || fail=1
+              for sz in 1048576 8388608 134217728 536870912; do
+                iters=20; [ "$sz" -ge 134217728 ] && iters=5
+                run_case "all_reduce-$sz" /opt/srdsim-build/all_reduce "$sz" "$iters" || fail=1
+              done
+              run_case sendrecv       /opt/srdsim-build/sendrecv   8388608 20 || fail=1
+              run_case all_to_all     /opt/srdsim-build/all_to_all 1048576 20 || fail=1
+              run_case all_to_all-big /opt/srdsim-build/all_to_all 8388608  10 || fail=1
               if [ "$fail" -eq 0 ]; then echo "VERDICT 6-nccl-2node-secondary PASS"; exit 0; fi
               echo "VERDICT 6-nccl-2node-secondary FAIL"; exit 1
       volumes:

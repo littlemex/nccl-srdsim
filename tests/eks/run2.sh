@@ -57,6 +57,10 @@ if [ "$dry" -eq 1 ]; then render; exit 0; fi
 command -v kubectl >/dev/null || { echo "kubectl is not on PATH" >&2; exit 2; }
 primary="srdsim-$name-primary"
 secondary="srdsim-$name-secondary"
+# The verdict line each side prints names itself "<name>-primary"/"<name>-secondary" (tests/eks/run.sh's
+# convention: the Job resource is "srdsim-<name>", the name in the VERDICT line is not), not the Job's own name.
+vprimary="$name-primary"
+vsecondary="$name-secondary"
 deadline=$(render | sed -n 's/^  activeDeadlineSeconds: //p' | head -1)
 TIMEOUT=${TIMEOUT:-$(( ${deadline:-3600} + 600 ))}
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
@@ -93,10 +97,10 @@ save() {  # save ROLE JOB UID
 save primary "$primary" "$uid_p"
 save secondary "$secondary" "$uid_s"
 
-verdict() {  # verdict ROLE JOBNAME -> the last line "VERDICT JOBNAME PASS|FAIL ..." whose name is this job
+verdict() {  # verdict ROLE VNAME -> the last line "VERDICT VNAME PASS|FAIL ..." whose name is this side's
     grep -E "^VERDICT $2 (PASS|FAIL)( |\$)" "$out/$1-log.txt" 2>/dev/null | tail -1 || true
 }
-v_p=$(verdict primary "$primary"); v_s=$(verdict secondary "$secondary")
+v_p=$(verdict primary "$vprimary"); v_s=$(verdict secondary "$vsecondary")
 w_p=$(printf '%s\n' "$v_p" | awk '{print $3}'); w_s=$(printf '%s\n' "$v_s" | awk '{print $3}')
 
 kubectl -n "$NAMESPACE" delete job "$primary" "$secondary" --wait=false >/dev/null
@@ -106,8 +110,8 @@ if ! done_state "$state_p" || ! done_state "$state_s"; then
     echo "job/$primary ($state_p) and/or job/$secondary ($state_s) did not finish within ${TIMEOUT}s; see $out/"
     exit 1
 fi
-echo "${v_p:-VERDICT $primary FAIL (no verdict line; see $out/primary-log.txt)}"
-echo "${v_s:-VERDICT $secondary FAIL (no verdict line; see $out/secondary-log.txt)}"
+echo "${v_p:-VERDICT $vprimary FAIL (no verdict line; see $out/primary-log.txt)}"
+echo "${v_s:-VERDICT $vsecondary FAIL (no verdict line; see $out/secondary-log.txt)}"
 ok_p=0; ok_s=0
 case " $state_p " in *" Complete "*) [ "$w_p" = PASS ] && ok_p=1 ;; esac
 case " $state_s " in *" Complete "*) [ "$w_s" = PASS ] && ok_s=1 ;; esac
