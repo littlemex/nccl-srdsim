@@ -1,19 +1,189 @@
 # SPDX-License-Identifier: Apache-2.0
-# How the GPUs and EFA devices of a p6-b200.48xlarge sit in PCIe and NUMA. NOT YET CAPTURED: this file holds only
-# what is known without the machine, and has no [expect.nixl] table, so ci/nixl_topology.sh skips it. The rest is
-# written on the machine by tests/eks/jobs/4-topology.yaml (docs/eks-validation.md), which runs
-# tools/capture_profile.py and prints the entries to append below; lspci -tv and nvidia-smi topo -m from the same
-# run go into this comment, as in profiles/g7.48xlarge.toml.
+# How the GPUs and EFA devices of a p6-b200.48xlarge sit in PCIe and NUMA, as read on
+# ip-10-9-69-96.ap-south-2.compute.internal (ml-clusters-shared-ap-south-2, 2026-12-14):
+# tools/capture_profile.py's sysfs read and lspci -tv from the same run, tests/eks/jobs/4-topology.yaml
+# (docs/eks-validation.md). 8 GPUs and 8 EFA devices split 4+4 across the two NUMA nodes; every GPU and
+# EFA device sits under its own PCIe switch port (0000:4f/50/51/52:00.0 under root 0000:44, and so on for
+# the other three PCIe roots), so, unlike a g7.48xlarge, GPUs and EFA devices here do share a parent bridge
+# (one per NUMA half), not a PCI root of their own each.
 #
-# Known from EC2's own description of the type (describe-instance-types, 2026-11-25): 8 network cards, each
-# carrying one EFA interface (EfaInfo.MaximumEfaInterfaces 8), 200 Gbit/s per card; 8 GPUs.
+# lspci -tv (trimmed to the roots that carry a GPU or an EFA device; -[0000:00] and -[0000:01] carry
+# neither and are omitted):
 #
-# tools/hwloc_xml.py turns this into the hwloc XML topology that HWLOC_XMLFILE loads, and SRDSIM_DEVICE_PCI gives the
-# device stand-in the same EFA addresses, once the entries are here.
+#  +-[0000:44]---00.0-[45-54]----00.0-[46-54]--+-00.0-[47]----00.0  Amazon.com, Inc. Elastic Network Adapter (ENA)
+#  |                                           +-00.2-[49]----00.0  Amazon.com, Inc. Elastic Network Adapter (ENA)
+#  |                                           +-01.0-[4f]----00.0  Amazon.com, Inc. Device efa3   (rdmap79s0)
+#  |                                           +-01.1-[50]----00.0  Amazon.com, Inc. Device efa3   (rdmap80s0)
+#  |                                           +-01.2-[51]----00.0  NVIDIA Corporation Device 2901 (GPU 0000:51:00.0)
+#  |                                           +-01.3-[52]----00.0  NVIDIA Corporation Device 2901 (GPU 0000:52:00.0)
+#  |                                           +-01.4-[53]----00.0  Amazon.com, Inc. NVMe SSD Controller
+#  |                                           \-01.5-[54]----00.0  Amazon.com, Inc. NVMe SSD Controller
+#  +-[0000:55]---00.0-[56-65]----00.0-[57-65]--+-01.0-[60]----00.0  Amazon.com, Inc. Device efa3   (rdmap96s0)
+#  |                                           +-01.1-[61]----00.0  Amazon.com, Inc. Device efa3   (rdmap97s0)
+#  |                                           +-01.2-[62]----00.0  NVIDIA Corporation Device 2901 (GPU 0000:62:00.0)
+#  |                                           +-01.3-[63]----00.0  NVIDIA Corporation Device 2901 (GPU 0000:63:00.0)
+#  |                                           +-01.4-[64]----00.0  Amazon.com, Inc. NVMe SSD Controller
+#  |                                           \-01.5-[65]----00.0  Amazon.com, Inc. NVMe SSD Controller
+#  +-[0000:66]---00.0-[67-78]----00.0-[68-78]--+-01.0-[71]----00.0  Amazon.com, Inc. Device efa3   (rdmap113s0)
+#  |                                           +-01.1-[72]----00.0  Amazon.com, Inc. Device efa3   (rdmap114s0)
+#  |                                           +-01.2-[73]----00.0  Mellanox Technologies MT2910 Family [ConnectX-7]
+#  |                                           +-01.3-[74]----00.0  Mellanox Technologies MT2910 Family [ConnectX-7]
+#  |                                           +-01.4-[75]----00.0  NVIDIA Corporation Device 2901 (GPU 0000:75:00.0)
+#  |                                           +-01.5-[76]----00.0  NVIDIA Corporation Device 2901 (GPU 0000:76:00.0)
+#  |                                           +-01.6-[77]----00.0  Amazon.com, Inc. NVMe SSD Controller
+#  |                                           \-01.7-[78]----00.0  Amazon.com, Inc. NVMe SSD Controller
+#  \-[0000:79]---00.0-[7a-89]----00.0-[7b-89]--+-01.0-[84]----00.0  Amazon.com, Inc. Device efa3   (rdmap132s0)
+#                                              +-01.1-[85]----00.0  Amazon.com, Inc. Device efa3   (rdmap133s0)
+#                                              +-01.2-[86]----00.0  NVIDIA Corporation Device 2901 (GPU 0000:86:00.0)
+#                                              +-01.3-[87]----00.0  NVIDIA Corporation Device 2901 (GPU 0000:87:00.0)
+#                                              +-01.4-[88]----00.0  Amazon.com, Inc. NVMe SSD Controller
+#                                              \-01.5-[89]----00.0  Amazon.com, Inc. NVMe SSD Controller
+#
+# (the job did not also run nvidia-smi topo -m, unlike profiles/g7.48xlarge.toml's capture; lspci -tv and
+# the NUMA listing above are everything the Job printed.)
+#
+# tools/hwloc_xml.py turns this into the hwloc XML topology that HWLOC_XMLFILE loads, and SRDSIM_DEVICE_PCI
+# gives the device stand-in the same EFA addresses.
+#
+# NOT YET CAPTURED: [expect.nixl]. NIXL is not in tests/eks/Dockerfile's image yet (deferred, see
+# /Users/akazawt/tmp/daily/srdsim-aps2/STATUS.md), so ci/nixl_topology.sh has nothing to check this layout
+# against and this file still has no [expect.nixl] table.
 
 instance_type = "p6-b200.48xlarge"
+numa_nodes = 2
 
-# numa_nodes and the [[device]] entries: from tools/capture_profile.py on the machine.
+[[device]]
+kind = "gpu"
+bus = "0000:51:00.0"
+numa = 0
+vendor = 0x10de
+device = 0x2901
+path = ["0000:44", "0000:44:00.0", "0000:45:00.0", "0000:46:01.2"]
 
-# [expect.nixl]: what NIXL's libfabric topology gives each GPU on this layout, from ci/nixl_topology.sh once the
-# entries are in, and checked against the EFA devices a NIXL run on the machine reports using.
+[[device]]
+kind = "gpu"
+bus = "0000:52:00.0"
+numa = 0
+vendor = 0x10de
+device = 0x2901
+path = ["0000:44", "0000:44:00.0", "0000:45:00.0", "0000:46:01.3"]
+
+[[device]]
+kind = "gpu"
+bus = "0000:62:00.0"
+numa = 0
+vendor = 0x10de
+device = 0x2901
+path = ["0000:55", "0000:55:00.0", "0000:56:00.0", "0000:57:01.2"]
+
+[[device]]
+kind = "gpu"
+bus = "0000:63:00.0"
+numa = 0
+vendor = 0x10de
+device = 0x2901
+path = ["0000:55", "0000:55:00.0", "0000:56:00.0", "0000:57:01.3"]
+
+[[device]]
+kind = "efa"
+name = "rdmap79s0"
+bus = "0000:4f:00.0"
+numa = 0
+vendor = 0x1d0f
+device = 0xefa3
+path = ["0000:44", "0000:44:00.0", "0000:45:00.0", "0000:46:01.0"]
+
+[[device]]
+kind = "efa"
+name = "rdmap80s0"
+bus = "0000:50:00.0"
+numa = 0
+vendor = 0x1d0f
+device = 0xefa3
+path = ["0000:44", "0000:44:00.0", "0000:45:00.0", "0000:46:01.1"]
+
+[[device]]
+kind = "efa"
+name = "rdmap96s0"
+bus = "0000:60:00.0"
+numa = 0
+vendor = 0x1d0f
+device = 0xefa3
+path = ["0000:55", "0000:55:00.0", "0000:56:00.0", "0000:57:01.0"]
+
+[[device]]
+kind = "efa"
+name = "rdmap97s0"
+bus = "0000:61:00.0"
+numa = 0
+vendor = 0x1d0f
+device = 0xefa3
+path = ["0000:55", "0000:55:00.0", "0000:56:00.0", "0000:57:01.1"]
+
+[[device]]
+kind = "gpu"
+bus = "0000:75:00.0"
+numa = 1
+vendor = 0x10de
+device = 0x2901
+path = ["0000:66", "0000:66:00.0", "0000:67:00.0", "0000:68:01.4"]
+
+[[device]]
+kind = "gpu"
+bus = "0000:76:00.0"
+numa = 1
+vendor = 0x10de
+device = 0x2901
+path = ["0000:66", "0000:66:00.0", "0000:67:00.0", "0000:68:01.5"]
+
+[[device]]
+kind = "gpu"
+bus = "0000:86:00.0"
+numa = 1
+vendor = 0x10de
+device = 0x2901
+path = ["0000:79", "0000:79:00.0", "0000:7a:00.0", "0000:7b:01.2"]
+
+[[device]]
+kind = "gpu"
+bus = "0000:87:00.0"
+numa = 1
+vendor = 0x10de
+device = 0x2901
+path = ["0000:79", "0000:79:00.0", "0000:7a:00.0", "0000:7b:01.3"]
+
+[[device]]
+kind = "efa"
+name = "rdmap113s0"
+bus = "0000:71:00.0"
+numa = 1
+vendor = 0x1d0f
+device = 0xefa3
+path = ["0000:66", "0000:66:00.0", "0000:67:00.0", "0000:68:01.0"]
+
+[[device]]
+kind = "efa"
+name = "rdmap114s0"
+bus = "0000:72:00.0"
+numa = 1
+vendor = 0x1d0f
+device = 0xefa3
+path = ["0000:66", "0000:66:00.0", "0000:67:00.0", "0000:68:01.1"]
+
+[[device]]
+kind = "efa"
+name = "rdmap132s0"
+bus = "0000:84:00.0"
+numa = 1
+vendor = 0x1d0f
+device = 0xefa3
+path = ["0000:79", "0000:79:00.0", "0000:7a:00.0", "0000:7b:01.0"]
+
+[[device]]
+kind = "efa"
+name = "rdmap133s0"
+bus = "0000:85:00.0"
+numa = 1
+vendor = 0x1d0f
+device = 0xefa3
+path = ["0000:79", "0000:79:00.0", "0000:7a:00.0", "0000:7b:01.1"]
