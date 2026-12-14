@@ -109,9 +109,12 @@ RUN NCCL_ROOT=$(/opt/venv/bin/python -c 'import nvidia.nccl as m; print(list(m._
 # EFA/LIBFABRIC transfer is being measured, and nixlbench's ASIO runtime (plain TCP, no external service) is
 # enough to coordinate the two hosts. aa6d5f29f... is the same "NIXL main" commit ci/nixl_topology.sh already
 # pins in versions.env's NIXL_COMMITS (the one after ai-dynamo/nixl#2651's NIC-matching change), reused here so
-# only one commit needs auditing for both the topology check and the real transfer benchmark.
+# only one commit needs auditing for both the topology check and the real transfer benchmark. NIXL's own
+# src/bindings/meson.build builds its Python bindings unconditionally (no option disables them), so pybind11-dev
+# and python3-dev are needed even though this image never imports the result; nixlbench is a standalone C++
+# binary and does not use them.
 RUN apt-get update -q \
- && apt-get install -y -q --no-install-recommends meson ninja-build libgflags-dev \
+ && apt-get install -y -q --no-install-recommends meson ninja-build libgflags-dev python3-dev pybind11-dev \
  && rm -rf /var/lib/apt/lists/* \
  && git init -q /tmp/nixl-src \
  && git -C /tmp/nixl-src fetch -q --depth 1 https://github.com/ai-dynamo/nixl.git aa6d5f29f2bda86b7971821d364bfaa26c478f29 \
