@@ -32,7 +32,13 @@
 # only the first EFA device this host's /sys enumerates (the same one probe_rail's single isolated NCCL pair used,
 # test 6's rdmap79s0), run "efa8" uses every EFA device the host has (discovered the same way test 6's
 # efa_snapshot discovers them, not hardcoded, since the two hosts might not enumerate devices in the same PCI
-# order). --start_block_size to --max_block_size sweeps the message size nixlbench's one invocation already
+# order), filtered to the ones with real hw_counters (efa_snapshot's own test): this host's
+# /host/sys/class/infiniband/*/ has 10 entries, not 8 (found by actually running this without the filter --
+# results/20261214T120820Z-7-nixl-2node's secondary log shows 2 names starting "ibp" sorting before the 8
+# "rdmap*" ones, so a plain alphabetical top-8 silently swapped 2 of the real data-path devices for 2 others), and
+# only the ones carrying real byte counters are the ones every other test's efa_snapshot already treats as "a
+# real EFA device" (the same filter test 6/9/10 use to decide which /sys entries to sum at all).
+# --start_block_size to --max_block_size sweeps the message size nixlbench's one invocation already
 # covers (4 KiB to 512 MiB, the same upper end test 6's size sweep uses) in one run per device count, so the curve
 # from latency-bound to bandwidth-bound is visible without a separate invocation per size.
 #
@@ -124,7 +130,15 @@ spec:
               fail=0
               # Every EFA device this host's /sys enumerates, in the order it enumerates them (not hardcoded: the
               # two real hosts are the same instance type but need not list devices in the same PCI order).
-              mapfile -t devs < <(for d in /host/sys/class/infiniband/*/; do basename "$d"; done | sort)
+              mapfile -t devs < <(
+                for d in /host/sys/class/infiniband/*/; do
+                  cdir=""
+                  for c in "${d}ports/1/hw_counters" "${d}hw_counters"; do
+                    ls "$c"/*bytes* >/dev/null 2>&1 && { cdir=$c; break; }
+                  done
+                  [ -n "$cdir" ] && basename "$d"
+                done | sort
+              )
               echo "== EFA devices this host sees: ${devs[*]} (${#devs[@]} total)"
               [ "${#devs[@]}" -ge 8 ] || { echo "   FAIL: expected 8 EFA devices, saw ${#devs[@]}"; fail=1; }
               run_bench() {   # run_bench LABEL N DEVLIST: target side of one nixlbench run, N devices from DEVLIST
@@ -211,7 +225,15 @@ spec:
               nvidia-smi --query-gpu=index,name,pci.bus_id --format=csv
               svc=srdsim-7-nixl-2node-primary:29500
               fail=0
-              mapfile -t devs < <(for d in /host/sys/class/infiniband/*/; do basename "$d"; done | sort)
+              mapfile -t devs < <(
+                for d in /host/sys/class/infiniband/*/; do
+                  cdir=""
+                  for c in "${d}ports/1/hw_counters" "${d}hw_counters"; do
+                    ls "$c"/*bytes* >/dev/null 2>&1 && { cdir=$c; break; }
+                  done
+                  [ -n "$cdir" ] && basename "$d"
+                done | sort
+              )
               echo "== EFA devices this host sees: ${devs[*]} (${#devs[@]} total)"
               [ "${#devs[@]}" -ge 8 ] || { echo "   FAIL: expected 8 EFA devices, saw ${#devs[@]}"; fail=1; }
               wait_for() {   # wait_for PATH: polls the primary's http server until PATH exists on it
@@ -247,7 +269,14 @@ spec:
               wait_for ready-efa1 || fail=1
               all8=$(IFS=,; echo "${devs[*]:0:8}")
               run_bench efa8 8 "$all8" || fail=1
-              wait_for ready-efa8 || fail=1
+              # No wait_for ready-efa8 here (unlike ready-efa1, which genuinely has to gate entry into efa8 so
+              # this side does not reconnect to the primary's efa1 socket while it is still tearing down):
+              # found racy by actually running it (results/20261214T120820Z-7-nixl-2node) -- primary has nothing
+              # left to do after its own efa8 run, so it writes ready-efa8 and kills its http.server within the
+              # same instant this side's own run_bench just returned in, and most of the time secondary's first
+              # poll loses that race and the httpd (then the whole primary Pod) is already gone by the next one.
+              # This side's own run_bench return code is already the full, sufficient answer for whether its half
+              # of efa8 worked; nothing after it needs primary's confirmation.
               if [ "$fail" -eq 0 ]; then echo "VERDICT 7-nixl-2node-secondary PASS"; exit 0; fi
               echo "VERDICT 7-nixl-2node-secondary FAIL"; exit 1
       volumes:
