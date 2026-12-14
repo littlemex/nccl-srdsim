@@ -16,6 +16,11 @@
 #   NAMESPACE      default srdsim; must exist
 #   INSTANCE_TYPE  default p6-b200.48xlarge; the node label the Jobs select
 #   GPU_TAINT      default nvidia.com/gpu; the key of the NoSchedule taint the GPU pool puts on its nodes
+#   NODE_NAMES     required; a comma-separated list of kubernetes.io/hostname values (no spaces, no other
+#                  punctuation) the Jobs are pinned to with a required nodeAffinity. On a shared cluster with many
+#                  nodes of INSTANCE_TYPE, this keeps a Job off every node but the ones named here, even though the
+#                  caller only has rights to a subset. Single-node Jobs still need two names for the second ("peer")
+#                  rank to schedule only on a permitted node; the Job manifest itself decides which rank goes where.
 #   TIMEOUT        seconds to wait for the Job, default the Job's own activeDeadlineSeconds + 600
 #   RESULTS        default ./eks-results
 # For build: REPOSITORY (ECR repository URI), TAG, CONTEXT_URL (an HTTPS URL of a .tar.gz of the repository whose
@@ -38,7 +43,7 @@ if [ "$name" = build ]; then
     vars="NAMESPACE REPOSITORY TAG CONTEXT_URL BUILDER_SA"
 else
     manifest=$HERE/jobs/$name.yaml
-    vars="NAMESPACE IMAGE INSTANCE_TYPE GPU_TAINT"
+    vars="NAMESPACE IMAGE INSTANCE_TYPE GPU_TAINT NODE_NAMES"
 fi
 [ -f "$manifest" ] || { echo "no such job: $manifest" >&2; exit 2; }
 

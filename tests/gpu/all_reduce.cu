@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // One NCCL all_reduce between processes, timed and checked element by element: the job that compares a real EFA
 // device with the libfabric provider (docs/libfabric-provider.md, "What it costs to run"). Each rank is a process on
-// GPU RANK of the ones it can see. Run every rank with its own NCCL_HOSTID, so that NCCL treats them as separate
+// GPU 0 of the ones it can see; the caller picks which physical GPU that is with CUDA_VISIBLE_DEVICES, one rank per
+// GPU, the same convention tests/gpu/gin_signal_order.cu and tests/gpu/gin_get.cu already use. On a single host with
+// every GPU visible to every rank, run every rank with its own NCCL_HOSTID, so that NCCL treats them as separate
 // hosts and goes through the network plugin (aws-ofi-nccl), which reaches the device or the provider through
-// libfabric.
+// libfabric; across real hosts (tests/eks/jobs/6-nccl-2node.yaml) NCCL_HOSTID is not needed; the hosts are real.
 //
 //   all_reduce RANK NRANKS ID_FILE [BYTES] [ITERS]
 //
@@ -58,10 +60,7 @@ int main(int argc, char** argv) {
     const int iters = argc > 5 ? int(integer(argv[5], "ITERS", 1)) : 20;
     const size_t n = bytes / sizeof(uint32_t);
 
-    int ndev = 0;
-    CHECK_CUDA(cudaGetDeviceCount(&ndev));
-    if (rank >= ndev) { std::fprintf(stderr, "rank %d needs GPU %d, and %d are visible\n", rank, rank, ndev); return 2; }
-    CHECK_CUDA(cudaSetDevice(rank));
+    CHECK_CUDA(cudaSetDevice(0));
     ncclUniqueId id;
     exchange_id(rank, argv[3], &id);
     ncclComm_t comm;

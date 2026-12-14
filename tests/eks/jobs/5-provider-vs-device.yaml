@@ -35,9 +35,17 @@ spec:
       labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation}
     spec:
       restartPolicy: Never
-      nodeSelector: {node.kubernetes.io/instance-type: ${INSTANCE_TYPE}}
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - {key: node.kubernetes.io/instance-type, operator: In, values: [${INSTANCE_TYPE}]}
+                  - {key: kubernetes.io/hostname, operator: In, values: [${NODE_NAMES}]}
       tolerations:
         - {key: ${GPU_TAINT}, operator: Exists, effect: NoSchedule}
+        - {key: workload, operator: Exists, effect: NoSchedule}
+        - {key: capacity-reservation, operator: Exists, effect: NoSchedule}
       containers:
         - name: test
           image: ${IMAGE}
@@ -87,7 +95,7 @@ spec:
                 local label=$1 iters=$2 want_dev=$3; shift 3; local pids=() st=0 r c0 c1
                 rm -f "/tmp/id-$label"; c0=$(counted) || { echo "   UNMEASURED: counters unreadable before $label"; fail=1; return; }
                 for r in 0 1; do
-                  env "$@" NCCL_HOSTID="srdsim-rank-$r" NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET \
+                  env "$@" CUDA_VISIBLE_DEVICES=$r NCCL_HOSTID="srdsim-rank-$r" NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET \
                     timeout -k 10 600 "$bin" "$r" 2 "/tmp/id-$label" "$bytes" "$iters" > "/tmp/$label-$r" 2>&1 &
                   pids+=($!)
                 done
