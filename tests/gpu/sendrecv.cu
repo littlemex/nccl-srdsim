@@ -63,7 +63,7 @@ int main(int argc, char** argv) {
 
     CHECK_CUDA(cudaSetDevice(0));
     ncclUniqueId id;
-    exchange_id(rank, argv[3], &id);
+    exchange_id(rank, nranks, argv[3], &id);
     ncclComm_t comm;
     CHECK_NCCL(ncclCommInitRank(&comm, nranks, id, rank));
 

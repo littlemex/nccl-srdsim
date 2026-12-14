@@ -24,7 +24,15 @@ metadata:
   labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, app.kubernetes.io/instance: srdsim-9-srdsim-plugin-2node}
 spec:
   selector: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, app.kubernetes.io/instance: srdsim-9-srdsim-plugin-2node, role: primary}
-  ports: [{port: 29500, targetPort: 29500}]
+  ports:
+    - {name: p29500, port: 29500, targetPort: 29500}
+    - {name: p29501, port: 29501, targetPort: 29501}
+    - {name: p29502, port: 29502, targetPort: 29502}
+    - {name: p29503, port: 29503, targetPort: 29503}
+    - {name: p29504, port: 29504, targetPort: 29504}
+    - {name: p29505, port: 29505, targetPort: 29505}
+    - {name: p29506, port: 29506, targetPort: 29506}
+    - {name: p29507, port: 29507, targetPort: 29507}
 ---
 apiVersion: batch/v1
 kind: Job
@@ -61,7 +69,15 @@ spec:
             requests: {nvidia.com/gpu: 8, vpc.amazonaws.com/efa: 8, cpu: "32", memory: 192Gi}
           securityContext:
             capabilities: {add: [IPC_LOCK]}
-          ports: [{containerPort: 29500}]
+          ports:
+            - {containerPort: 29500}
+            - {containerPort: 29501}
+            - {containerPort: 29502}
+            - {containerPort: 29503}
+            - {containerPort: 29504}
+            - {containerPort: 29505}
+            - {containerPort: 29506}
+            - {containerPort: 29507}
           env:
             - {name: FI_EFA_USE_HUGE_PAGE, value: "0"}
             - {name: NCCL_RMA_PLUGIN, value: /opt/srdsim-build/libnccl-rma-srdsim.so}
@@ -74,9 +90,6 @@ spec:
             - |
               set -uo pipefail
               nvidia-smi --query-gpu=index,name,pci.bus_id --format=csv
-              mkdir -p /tmp/rendez
-              ( cd /tmp/rendez && python3 -m http.server 29500 ) > /tmp/httpd.log 2>&1 &
-              httpd=$!
               fail=0
               efa_snapshot() {   # same as test 6's: every EFA device's byte counters on this host
                 for d in /host/sys/class/infiniband/*/; do
@@ -94,9 +107,8 @@ spec:
                                    # ncclAllReduce either way, proven on real hardware).
                 local label=$1 bin=$2 g; local -a pids=() sts=(); local allok=0
                 for g in 0 1 2 3 4 5 6 7; do
-                  rm -f "/tmp/rendez/pair-$label-$g"
                   CUDA_VISIBLE_DEVICES=$g NCCL_HOSTID="srdsim-rank-0-$g" NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET \
-                    timeout -k 10 120 "$bin" 0 2 "/tmp/rendez/pair-$label-$g" 50 65536 16 60 \
+                    timeout -k 10 120 "$bin" 0 2 "tcp://127.0.0.1:$((29500 + g))" 50 65536 16 60 \
                     > "/tmp/pair-$label-$g.log" 2>&1 &
                   pids+=($!)
                 done
@@ -126,10 +138,9 @@ spec:
               # now on the srdsim plugin's own GIN path (gin_get, same reason as run_gin_pairs above).
               probe_rail() {
                 local label=probe-rail-srdsim st backend
-                rm -f "/tmp/rendez/pair-$label"
                 echo "== $label: EFA byte counters before"; efa_snapshot > /tmp/rail-before.txt; cat /tmp/rail-before.txt
                 CUDA_VISIBLE_DEVICES=0 NCCL_HOSTID=srdsim-rank-0-0 NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET \
-                  timeout -k 10 120 /opt/srdsim-build/gin_get 0 2 "/tmp/rendez/pair-$label" 50 65536 16 60 \
+                  timeout -k 10 120 /opt/srdsim-build/gin_get 0 2 "tcp://127.0.0.1:29500" 50 65536 16 60 \
                   > "/tmp/pair-$label.log" 2>&1
                 st=$?
                 echo "== $label: exit $st"; grep -hE "rounds, .* wrong elements" "/tmp/pair-$label.log"
@@ -148,7 +159,6 @@ spec:
                 return 0
               }
               probe_rail || fail=1
-              kill $httpd 2>/dev/null || true
               if [ "$fail" -eq 0 ]; then echo "VERDICT 9-srdsim-plugin-2node-primary PASS"; exit 0; fi
               echo "VERDICT 9-srdsim-plugin-2node-primary FAIL"; exit 1
       volumes:
@@ -204,7 +214,7 @@ spec:
             - |
               set -uo pipefail
               nvidia-smi --query-gpu=index,name,pci.bus_id --format=csv
-              svc=srdsim-9-srdsim-plugin-2node-primary:29500
+              svc=srdsim-9-srdsim-plugin-2node-primary
               fail=0
               efa_snapshot() {
                 for d in /host/sys/class/infiniband/*/; do
@@ -216,21 +226,11 @@ spec:
                   [ -n "$cdir" ] && echo "$dev $(cat "$cdir"/*bytes* | awk '{s+=$1} END {print s+0}')"
                 done
               }
-              fetch_pair() {   # fetch_pair LABEL G
-                local label=$1 g=$2 i
-                for i in $(seq 1 180); do
-                  curl -fsS "http://$svc/pair-$label-$g" -o "/tmp/pair-$label-$g" 2>/dev/null \
-                    && [ -s "/tmp/pair-$label-$g" ] && return 0
-                  sleep 1
-                done
-                echo "could not fetch pair-$label-$g from $svc after 180 s"; return 1
-              }
               run_gin_pairs() {   # run_gin_pairs LABEL BIN: secondary side, mirrors the primary's function above.
                 local label=$1 bin=$2 g; local -a pids=() sts=(); local allok=0
-                for g in 0 1 2 3 4 5 6 7; do fetch_pair "$label" "$g" || return 1; done
                 for g in 0 1 2 3 4 5 6 7; do
                   CUDA_VISIBLE_DEVICES=$g NCCL_HOSTID="srdsim-rank-1-$g" NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET \
-                    timeout -k 10 120 "$bin" 1 2 "/tmp/pair-$label-$g" 50 65536 16 60 \
+                    timeout -k 10 120 "$bin" 1 2 "tcp://$svc:$((29500 + g))" 50 65536 16 60 \
                     > "/tmp/pair-$label-$g.log" 2>&1 &
                   pids+=($!)
                 done
@@ -256,15 +256,9 @@ spec:
               run_gin_pairs gin-get-srdsim /opt/srdsim-build/gin_get || fail=1
               probe_rail() {   # mirrors the primary's probe_rail.
                 local label=probe-rail-srdsim st backend
-                for i in $(seq 1 180); do
-                  curl -fsS "http://$svc/pair-$label" -o "/tmp/pair-$label" 2>/dev/null \
-                    && [ -s "/tmp/pair-$label" ] && break
-                  sleep 1
-                done
-                [ -s "/tmp/pair-$label" ] || { echo "could not fetch pair-$label from $svc after 180 s"; return 1; }
                 echo "== $label: EFA byte counters before"; efa_snapshot > /tmp/rail-before.txt; cat /tmp/rail-before.txt
                 CUDA_VISIBLE_DEVICES=0 NCCL_HOSTID=srdsim-rank-1-0 NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET \
-                  timeout -k 10 120 /opt/srdsim-build/gin_get 1 2 "/tmp/pair-$label" 50 65536 16 60 \
+                  timeout -k 10 120 /opt/srdsim-build/gin_get 1 2 "tcp://$svc:29500" 50 65536 16 60 \
                   > "/tmp/pair-$label.log" 2>&1
                 st=$?
                 echo "== $label: exit $st"; grep -hE "rounds, .* wrong elements" "/tmp/pair-$label.log"

@@ -163,7 +163,7 @@ int main(int argc, char** argv) {
     if (nchunks > 1024) { std::fprintf(stderr, "at most 1024 chunks per block\n"); return 2; }
 
     ncclUniqueId id;
-    exchange_id(rank, argv[3], &id);
+    exchange_id(rank, nranks, argv[3], &id);
     CHECK_CUDA(cudaSetDevice(0));
     int clock_khz = 0;
     CHECK_CUDA(cudaDeviceGetAttribute(&clock_khz, cudaDevAttrClockRate, 0));

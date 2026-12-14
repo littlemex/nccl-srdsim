@@ -89,15 +89,11 @@ spec:
             - |
               set -uo pipefail
               nvidia-smi --query-gpu=index,name,pci.bus_id --format=csv
-              mkdir -p /tmp/rendez
-              ( cd /tmp/rendez && python3 -m http.server 29500 ) > /tmp/httpd.log 2>&1 &
-              httpd=$!
               fail=0
               run_row() {   # run_row LABEL [NAME=VALUE...]: one cross-host pair, GPU 0 <-> peer GPU 0, 512 MiB, 10 iters
                 local label=$1; shift
-                rm -f "/tmp/rendez/row-$label"
                 env "$@" CUDA_VISIBLE_DEVICES=0 NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET,ENV \
-                  /opt/srdsim-build/all_reduce 0 2 "/tmp/rendez/row-$label" 536870912 10 > "/tmp/row-$label.log" 2>&1
+                  /opt/srdsim-build/all_reduce 0 2 "tcp://127.0.0.1:29500" 536870912 10 > "/tmp/row-$label.log" 2>&1
                 st=$?
                 local bw
                 bw=$(grep -oE '(bus)?bw_gbs=[0-9.]+' "/tmp/row-$label.log" | grep -oE '[0-9.]+' | tail -1)
@@ -115,7 +111,6 @@ spec:
               run_row channels-1        NCCL_MIN_NCHANNELS=1 NCCL_MAX_NCHANNELS=1
               run_row channels-8        NCCL_MIN_NCHANNELS=8 NCCL_MAX_NCHANNELS=8
               run_row baseline-2
-              kill $httpd 2>/dev/null || true
               if [ "$fail" -eq 0 ]; then echo "VERDICT 10-nccl-tuning-2node-primary PASS"; exit 0; fi
               echo "VERDICT 10-nccl-tuning-2node-primary FAIL"; exit 1
       volumes:
@@ -166,22 +161,12 @@ spec:
             - |
               set -uo pipefail
               nvidia-smi --query-gpu=index,name,pci.bus_id --format=csv
-              svc=srdsim-10-nccl-tuning-2node-primary:29500
+              svc=srdsim-10-nccl-tuning-2node-primary
               fail=0
-              fetch_row() {   # fetch_row LABEL
-                local label=$1 i
-                for i in $(seq 1 180); do
-                  curl -fsS "http://$svc/row-$label" -o "/tmp/row-$label" 2>/dev/null \
-                    && [ -s "/tmp/row-$label" ] && return 0
-                  sleep 1
-                done
-                echo "could not fetch row-$label from $svc after 180 s"; return 1
-              }
               run_row() {   # run_row LABEL [NAME=VALUE...]: this side's half of the same pair
                 local label=$1; shift
-                fetch_row "$label" || { fail=1; return 1; }
                 env "$@" CUDA_VISIBLE_DEVICES=0 NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET,ENV \
-                  /opt/srdsim-build/all_reduce 1 2 "/tmp/row-$label" 536870912 10 > "/tmp/row-$label.log" 2>&1
+                  /opt/srdsim-build/all_reduce 1 2 "tcp://$svc:29500" 536870912 10 > "/tmp/row-$label.log" 2>&1
                 st=$?
                 echo "ROW $label (secondary) exit=$st"
                 [ "$st" -eq 0 ] || { echo "   FAIL: row $label exited $st"; tail -n 8 "/tmp/row-$label.log"; fail=1; }

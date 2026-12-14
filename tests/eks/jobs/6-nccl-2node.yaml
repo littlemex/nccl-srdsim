@@ -5,16 +5,15 @@
 # devices per NUMA node). Run with tests/eks/run2.sh, not run.sh: this is two Jobs and a Service, not one Job.
 #
 # NCCL's unique id (one communicator of 16 ranks) must reach every rank before any of them calls ncclCommInitRank.
-# The primary side's rank 0 (global rank 0, tests/gpu/common.h's exchange_id) writes it to a file in a directory a
-# plain `python3 -m http.server` on the primary side serves for the whole Job; the primary's other 7 local ranks
-# read that file directly (one pod, one filesystem, as tests/eks/jobs/1-gin-backend.yaml and
-# 5-provider-vs-device.yaml already do on one node). The secondary side has no file to read until it fetches one:
-# it polls the Service this file puts in front of the primary Pod (which exists, with a stable DNS name, independent
-# of the primary Pod's own IP) until the file for the running test case appears, saves it locally, and only then
-# starts its own 8 local ranks, which read that local copy. Each case gets its own id file and its own
-# communicator, run one after another: all_reduce at four sizes (1 MiB to 512 MiB, so the curve from
-# latency-bound to the fabric's achieved bandwidth is visible, not just one point), then sendrecv and all_to_all
-# at one size each.
+# The primary side's rank 0 (global rank 0, tests/gpu/common.h's exchange_id) listens on a TCP port and hands it
+# to the other 15 ranks as they each connect once: its own other 7 local ranks over loopback, and the secondary
+# side's 8 ranks through the Service this file puts in front of the primary Pod (a stable DNS name, independent
+# of the primary Pod's own IP). Rank 0 does not tell a local sibling apart from a rank on the peer host; both
+# connect to the same port the same way. Each case gets its own port (so a case that is slow to tear down cannot
+# hand its port's next listener a stale connection) and its own communicator, run one after another: all_reduce
+# at four sizes (1 MiB to 512 MiB, so the curve from latency-bound to the fabric's achieved bandwidth is visible,
+# not just one point), then sendrecv and all_to_all at one size each. run_pairs below needs 8 ports open at once
+# (its 8 pairs run concurrently); every other case here uses only the first.
 #
 # Every rank is a process on GPU 0 of the ones it can see; CUDA_VISIBLE_DEVICES picks which physical GPU that is
 # (tests/gpu/all_reduce.cu's convention, shared with sendrecv.cu and all_to_all.cu). The global rank passed to each
@@ -35,7 +34,15 @@ metadata:
   labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node}
 spec:
   selector: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, role: primary}
-  ports: [{port: 29500, targetPort: 29500}]
+  ports:
+    - {name: p29500, port: 29500, targetPort: 29500}
+    - {name: p29501, port: 29501, targetPort: 29501}
+    - {name: p29502, port: 29502, targetPort: 29502}
+    - {name: p29503, port: 29503, targetPort: 29503}
+    - {name: p29504, port: 29504, targetPort: 29504}
+    - {name: p29505, port: 29505, targetPort: 29505}
+    - {name: p29506, port: 29506, targetPort: 29506}
+    - {name: p29507, port: 29507, targetPort: 29507}
 ---
 apiVersion: batch/v1
 kind: Job
@@ -72,7 +79,15 @@ spec:
             requests: {nvidia.com/gpu: 8, vpc.amazonaws.com/efa: 8, cpu: "32", memory: 192Gi}
           securityContext:
             capabilities: {add: [IPC_LOCK]}
-          ports: [{containerPort: 29500}]
+          ports:
+            - {containerPort: 29500}
+            - {containerPort: 29501}
+            - {containerPort: 29502}
+            - {containerPort: 29503}
+            - {containerPort: 29504}
+            - {containerPort: 29505}
+            - {containerPort: 29506}
+            - {containerPort: 29507}
           env:
             - {name: FI_EFA_USE_HUGE_PAGE, value: "0"}
           volumeMounts:
@@ -83,9 +98,6 @@ spec:
             - |
               set -uo pipefail
               nvidia-smi --query-gpu=index,name,pci.bus_id --format=csv
-              mkdir -p /tmp/rendez
-              ( cd /tmp/rendez && python3 -m http.server 29500 ) > /tmp/httpd.log 2>&1 &
-              httpd=$!
               fail=0
               # Snapshot every EFA device's byte counters this host can see (not just the one device_plugin
               # happened to hand a given pod, as test 5 does with one device): read ports/1/hw_counters/*bytes*
@@ -103,10 +115,9 @@ spec:
               }
               run_case() {   # run_case LABEL BIN ARGS...: ranks 0-7 of 16, on GPUs 0-7 of this pod
                 local label=$1 bin=$2; shift 2; local pids=() st=0 r
-                rm -f "/tmp/rendez/id-$label"
                 for r in 0 1 2 3 4 5 6 7; do
                   CUDA_VISIBLE_DEVICES=$r NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET \
-                    "$bin" "$r" 16 "/tmp/rendez/id-$label" "$@" > "/tmp/$label-$r.log" 2>&1 &
+                    "$bin" "$r" 16 "tcp://127.0.0.1:29500" "$@" > "/tmp/$label-$r.log" 2>&1 &
                   pids+=($!)
                 done
                 for r in 0 1 2 3 4 5 6 7; do wait "${pids[$r]}" || st=$?; done
@@ -137,9 +148,8 @@ spec:
               run_pairs() {   # run_pairs LABEL BIN ARGS...: 8 independent 2-rank pairs, GPU g <-> peer host's GPU g
                 local label=$1 bin=$2; shift 2; local pids=() st=0 g
                 for g in 0 1 2 3 4 5 6 7; do
-                  rm -f "/tmp/rendez/pair-$label-$g"
                   CUDA_VISIBLE_DEVICES=$g NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET \
-                    "$bin" 0 2 "/tmp/rendez/pair-$label-$g" "$@" > "/tmp/pair-$label-$g.log" 2>&1 &
+                    "$bin" 0 2 "tcp://127.0.0.1:$((29500 + g))" "$@" > "/tmp/pair-$label-$g.log" 2>&1 &
                   pids+=($!)
                 done
                 for g in 0 1 2 3 4 5 6 7; do wait "${pids[$g]}" || st=$?; done
@@ -168,10 +178,9 @@ spec:
               # so 46 GB/s is ~93% of one device's rating, and hw_counters below confirmed single-rail.)
               probe_rail() {
                 local label=probe-rail-0
-                rm -f "/tmp/rendez/pair-$label"
                 echo "== $label: EFA byte counters before"; efa_snapshot > /tmp/rail-before.txt; cat /tmp/rail-before.txt
                 CUDA_VISIBLE_DEVICES=0 NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET \
-                  /opt/srdsim-build/all_reduce 0 2 "/tmp/rendez/pair-$label" 536870912 10 > "/tmp/pair-$label.log" 2>&1
+                  /opt/srdsim-build/all_reduce 0 2 "tcp://127.0.0.1:29500" 536870912 10 > "/tmp/pair-$label.log" 2>&1
                 st=$?
                 echo "== $label: exit $st"; grep -h "^RESULT" "/tmp/pair-$label.log"
                 grep -hoE "NET/OFI Selected provider is [a-z]+, fabric is [a-z-]+ \(found [0-9]+ nics\)" "/tmp/pair-$label.log"
@@ -182,7 +191,6 @@ spec:
                 return 0
               }
               probe_rail || fail=1
-              kill $httpd 2>/dev/null || true
               if [ "$fail" -eq 0 ]; then echo "VERDICT 6-nccl-2node-primary PASS"; exit 0; fi
               echo "VERDICT 6-nccl-2node-primary FAIL"; exit 1
       volumes:
@@ -236,7 +244,7 @@ spec:
             - |
               set -uo pipefail
               nvidia-smi --query-gpu=index,name,pci.bus_id --format=csv
-              svc=srdsim-6-nccl-2node-primary:29500
+              svc=srdsim-6-nccl-2node-primary
               efa_snapshot() {   # same as the primary's: every EFA device's byte counters on this host
                 for d in /host/sys/class/infiniband/*/; do
                   dev=$(basename "$d")
@@ -247,22 +255,13 @@ spec:
                   [ -n "$cdir" ] && echo "$dev $(cat "$cdir"/*bytes* | awk '{s+=$1} END {print s+0}')"
                 done
               }
-              fetch() {   # fetch LABEL: polls the primary's http server until /tmp/id-LABEL exists and is non-empty
-                local label=$1 i
-                for i in $(seq 1 180); do
-                  curl -fsS "http://$svc/id-$label" -o "/tmp/id-$label" 2>/dev/null && [ -s "/tmp/id-$label" ] && return 0
-                  sleep 1
-                done
-                echo "could not fetch id-$label from $svc after 180 s"; return 1
-              }
               fail=0
               run_case() {   # run_case LABEL BIN ARGS...: ranks 8-15 of 16, on GPUs 0-7 of this pod
                 local label=$1 bin=$2; shift 2; local pids=() st=0 r g
-                fetch "$label" || return 1
                 for r in 0 1 2 3 4 5 6 7; do
                   g=$((r + 8))
                   CUDA_VISIBLE_DEVICES=$r NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET \
-                    "$bin" "$g" 16 "/tmp/id-$label" "$@" > "/tmp/$label-$g.log" 2>&1 &
+                    "$bin" "$g" 16 "tcp://$svc:29500" "$@" > "/tmp/$label-$g.log" 2>&1 &
                   pids+=($!)
                 done
                 for r in 0 1 2 3 4 5 6 7; do wait "${pids[$r]}" || st=$?; done
@@ -283,23 +282,14 @@ spec:
               run_case all_to_all     /opt/srdsim-build/all_to_all 1048576 20 || fail=1
               run_case all_to_all-big /opt/srdsim-build/all_to_all 8388608  10 || fail=1
               # The counterpart of the primary's run_pairs: 8 independent 2-rank communicators, this host's GPU g
-              # as rank 1 of the pair the primary's GPU g started as rank 0. Fetch every pair's id file before
-              # starting any of them (tests/gpu/common.h's exchange_id only writes on rank 0; this side only reads).
-              fetch_pair() {   # fetch_pair LABEL G
-                local label=$1 g=$2 i
-                for i in $(seq 1 180); do
-                  curl -fsS "http://$svc/pair-$label-$g" -o "/tmp/pair-$label-$g" 2>/dev/null \
-                    && [ -s "/tmp/pair-$label-$g" ] && return 0
-                  sleep 1
-                done
-                echo "could not fetch pair-$label-$g from $svc after 180 s"; return 1
-              }
+              # as rank 1 of the pair the primary's GPU g started as rank 0. Every pair connects to the
+              # primary's port 29500+g directly, through the Service; tests/gpu/common.h's exchange_id handles
+              # the connection retrying for up to its own timeout, so nothing here needs to poll first.
               run_pairs() {   # run_pairs LABEL BIN ARGS...
                 local label=$1 bin=$2; shift 2; local pids=() st=0 g
-                for g in 0 1 2 3 4 5 6 7; do fetch_pair "$label" "$g" || return 1; done
                 for g in 0 1 2 3 4 5 6 7; do
                   CUDA_VISIBLE_DEVICES=$g NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET \
-                    "$bin" 1 2 "/tmp/pair-$label-$g" "$@" > "/tmp/pair-$label-$g.log" 2>&1 &
+                    "$bin" 1 2 "tcp://$svc:$((29500 + g))" "$@" > "/tmp/pair-$label-$g.log" 2>&1 &
                   pids+=($!)
                 done
                 for g in 0 1 2 3 4 5 6 7; do wait "${pids[$g]}" || st=$?; done
@@ -316,15 +306,9 @@ spec:
               # with the same before/after byte-counter snapshot on this host.
               probe_rail() {
                 local label=probe-rail-0
-                for i in $(seq 1 180); do
-                  curl -fsS "http://$svc/pair-$label" -o "/tmp/pair-$label" 2>/dev/null \
-                    && [ -s "/tmp/pair-$label" ] && break
-                  sleep 1
-                done
-                [ -s "/tmp/pair-$label" ] || { echo "could not fetch pair-$label from $svc after 180 s"; return 1; }
                 echo "== $label: EFA byte counters before"; efa_snapshot > /tmp/rail-before.txt; cat /tmp/rail-before.txt
                 CUDA_VISIBLE_DEVICES=0 NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET \
-                  /opt/srdsim-build/all_reduce 1 2 "/tmp/pair-$label" 536870912 10 > "/tmp/pair-$label.log" 2>&1
+                  /opt/srdsim-build/all_reduce 1 2 "tcp://$svc:29500" 536870912 10 > "/tmp/pair-$label.log" 2>&1
                 st=$?
                 echo "== $label: exit $st"; grep -h "^RESULT" "/tmp/pair-$label.log"
                 echo "== $label: EFA byte counters after"; efa_snapshot > /tmp/rail-after.txt; cat /tmp/rail-after.txt

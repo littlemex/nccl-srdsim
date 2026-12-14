@@ -173,7 +173,7 @@ int main(int argc, char** argv) {
     // A done-file left by an earlier run with the same id file would let the teardown barrier below pass early.
     std::remove((std::string(argv[3]) + ".done." + std::to_string(rank)).c_str());
     ncclUniqueId id;
-    exchange_id(rank, argv[3], &id);
+    exchange_id(rank, nranks, argv[3], &id);
     CHECK_CUDA(cudaSetDevice(0));
     int clock_khz = 0;
     CHECK_CUDA(cudaDeviceGetAttribute(&clock_khz, cudaDevAttrClockRate, 0));
