@@ -12,9 +12,20 @@
 # before the other side connects. Both are solved the same way test 6 already solves the NCCL unique id handoff:
 # the primary (nixlbench's "target") publishes its own real pod IP (status.podIP, not the Service's ClusterIP, so
 # nixlbench's ASIO socket binds to an address the kernel on that pod actually owns) through the same
-# `python3 -m http.server` the secondary already knows how to poll over the Service, then starts nixlbench target
-# in the background; the secondary (nixlbench's "initiator") fetches that IP, waits the ~10s nixlbench's own
-# README recommends between starting the target and the initiator, then runs nixlbench itself in the foreground.
+# `python3 -m http.server` the secondary already knows how to poll over the Service, then runs nixlbench target in
+# the foreground (both sides block in nixlbench itself for the run's duration; nothing here backgrounds it). Which
+# side becomes ASIO's "target" is not a flag, a role NIXL assigns, or a timing race: nixlbench's ASIO runtime
+# (benchmark/nixlbench/src/runtime/asio_runtime.h's attemptAcceptor(), at the pinned commit) tries to bind+listen
+# on the address it was given and falls back to connect() only if that bind fails, and both sides here are given
+# the SAME address — the primary's own pod IP. Only the primary can ever actually bind its own IP, so the primary
+# always ends up the acceptor ("target", ASIO rank 0) and the secondary always falls back to connect() ("initiator",
+# rank 1) regardless of which process starts first. The ~10s sleep before the secondary connects is not a guess:
+# it is nixlbench's own README's documented two-node pattern, verbatim ("Target node: start first, then wait about
+# 10 seconds before launching the initiator" and its own example script's `sleep 10`), reused here as-is rather
+# than invented. A too-early connect() is not silent either way: asio_runtime.h's connectSocket() throws on a
+# connection refusal and nixlbench surfaces that as a non-zero exit with the error on stderr, which this test
+# already captures (run_bench's `tail` of the log) and already fails on (`run_bench ... || fail=1`,
+# checked at the end of each side's script) -- so a too-short wait would show up as a readable FAIL, not a hang.
 #
 # Two runs, one EFA device list per run, so "1 本と 8 本の EFA" (the coordinator's item 3a) is a controlled before/
 # after on the same two GPUs (GPU 0 on both hosts) rather than a different GPU pair each time: run "efa1" uses
@@ -34,9 +45,9 @@ kind: Service
 metadata:
   name: srdsim-7-nixl-2node-primary
   namespace: ${NAMESPACE}
-  labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node}
+  labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, app.kubernetes.io/instance: srdsim-7-nixl-2node}
 spec:
-  selector: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, role: primary}
+  selector: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, app.kubernetes.io/instance: srdsim-7-nixl-2node, role: primary}
   ports: [{port: 29500, targetPort: 29500}]
 ---
 apiVersion: batch/v1
@@ -44,13 +55,13 @@ kind: Job
 metadata:
   name: srdsim-7-nixl-2node-primary
   namespace: ${NAMESPACE}
-  labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, role: primary}
+  labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, app.kubernetes.io/instance: srdsim-7-nixl-2node, role: primary}
 spec:
   backoffLimit: 0
   activeDeadlineSeconds: 3000
   template:
     metadata:
-      labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, role: primary}
+      labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, app.kubernetes.io/instance: srdsim-7-nixl-2node, role: primary}
     spec:
       restartPolicy: Never
       affinity:
@@ -142,13 +153,13 @@ kind: Job
 metadata:
   name: srdsim-7-nixl-2node-secondary
   namespace: ${NAMESPACE}
-  labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, role: secondary}
+  labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, app.kubernetes.io/instance: srdsim-7-nixl-2node, role: secondary}
 spec:
   backoffLimit: 0
   activeDeadlineSeconds: 3000
   template:
     metadata:
-      labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, role: secondary}
+      labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, app.kubernetes.io/instance: srdsim-7-nixl-2node, role: secondary}
     spec:
       restartPolicy: Never
       affinity:

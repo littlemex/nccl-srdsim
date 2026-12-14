@@ -14,6 +14,17 @@
 #     prefers RDMA when the platform init reports it, over SENDRECV; forcing SENDRECV is a negative control that
 #     shows how much the auto-selected protocol is worth, forcing RDMA is expected to match the (already
 #     RDMA-selected) baseline exactly.
+#
+# NCCL_PROTO is not guaranteed to survive: on EFA specifically, aws-ofi-nccl's platform-aws.cpp forces
+# NCCL_PROTO=simple itself when the endpoint cannot guarantee byte delivery ordering ("byte delivery ordering" ->
+# nccl_net_ofi_configure_nccl_proto_simple() -> env_manager::insert_envvar("NCCL_PROTO", "simple", /*overwrite=*/false),
+# at the pinned commit's src/platform-aws.cpp#L911-L930 and src/nccl_ofi_net.cpp#L963-L967). The overwrite=false
+# argument matters: env_manager::update_environment() (include/nccl_ofi_environ.h#L60-L112) only applies an entry
+# when either the variable is unset or overwrite=true; when it is already set and overwrite=false it logs
+# "Skipping adding NCCL_PROTO to environment, already set" (NCCL_INIT|NCCL_NET) and leaves the existing value
+# alone — so a user-set NCCL_PROTO=LL128 is not silently clobbered back to simple by this path, and that log line
+# (captured by run_row's NCCL_DEBUG_SUBSYS=INIT,NET,ENV below) is this test's actual evidence that it was not,
+# rather than assuming it from reading the source alone.
 #   - NCCL_MIN_NCHANNELS/NCCL_MAX_NCHANNELS fixed higher (8) and lower (1) than NCCL's own default channel count
 #     for one pair: more channels only helps if the bottleneck is per-channel software overhead, not the EFA
 #     device's own line rate; at ~93% of the device's rated one-way bandwidth (test 6, docs/eks-validation.md)
@@ -28,9 +39,9 @@ kind: Service
 metadata:
   name: srdsim-10-nccl-tuning-2node-primary
   namespace: ${NAMESPACE}
-  labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node}
+  labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, app.kubernetes.io/instance: srdsim-10-nccl-tuning-2node}
 spec:
-  selector: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, role: primary}
+  selector: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, app.kubernetes.io/instance: srdsim-10-nccl-tuning-2node, role: primary}
   ports: [{port: 29500, targetPort: 29500}]
 ---
 apiVersion: batch/v1
@@ -38,13 +49,13 @@ kind: Job
 metadata:
   name: srdsim-10-nccl-tuning-2node-primary
   namespace: ${NAMESPACE}
-  labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, role: primary}
+  labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, app.kubernetes.io/instance: srdsim-10-nccl-tuning-2node, role: primary}
 spec:
   backoffLimit: 0
   activeDeadlineSeconds: 2400
   template:
     metadata:
-      labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, role: primary}
+      labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, app.kubernetes.io/instance: srdsim-10-nccl-tuning-2node, role: primary}
     spec:
       restartPolicy: Never
       affinity:
@@ -91,7 +102,7 @@ spec:
                 local bw
                 bw=$(grep -oE '(bus)?bw_gbs=[0-9.]+' "/tmp/row-$label.log" | grep -oE '[0-9.]+' | tail -1)
                 echo "ROW $label exit=$st busbw_gbs=${bw:-NA}"
-                grep -hoE "NET/OFI Selected provider is [a-z]+, fabric is [a-z-]+ \(found [0-9]+ nics\)|Using transport protocol [A-Z]+ \([a-z ]+\)" \
+                grep -hoE "NET/OFI Selected provider is [a-z]+, fabric is [a-z-]+ \(found [0-9]+ nics\)|Using transport protocol [A-Z]+ \([a-z ]+\)|Skipping adding NCCL_PROTO to environment, already set" \
                   "/tmp/row-$label.log" | sort -u
                 [ "$st" -eq 0 ] || { echo "   FAIL: row $label exited $st"; tail -8 "/tmp/row-$label.log"; fail=1; }
                 return "$st"
@@ -116,13 +127,13 @@ kind: Job
 metadata:
   name: srdsim-10-nccl-tuning-2node-secondary
   namespace: ${NAMESPACE}
-  labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, role: secondary}
+  labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, app.kubernetes.io/instance: srdsim-10-nccl-tuning-2node, role: secondary}
 spec:
   backoffLimit: 0
   activeDeadlineSeconds: 2400
   template:
     metadata:
-      labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, role: secondary}
+      labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, app.kubernetes.io/instance: srdsim-10-nccl-tuning-2node, role: secondary}
     spec:
       restartPolicy: Never
       affinity:

@@ -134,5 +134,9 @@ RUN apt-get update -q \
  && ls -l /opt/nixl/bin/nixlbench /opt/nixl/lib/plugins/libplugin_LIBFABRIC.so
 
 ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility
-ENV LD_LIBRARY_PATH=/opt/nixl/lib:/opt/srdsim-libfabric/lib
-ENV NIXL_PLUGIN_DIR=/opt/nixl/lib/plugins
+
+# No image-wide LD_LIBRARY_PATH/NIXL_PLUGIN_DIR for NIXL: this image is also what tests 1/2/6/8/9/10 run in, and
+# they rely on the installer's own default search path (so aws-ofi-nccl dlopens /opt/amazon's libfabric, per the
+# comment at the top of this file) to stay comparable to each other and to the baselines already recorded under
+# docs/eks-validation.md. Only test 7 (tests/eks/jobs/7-nixl-2node.yaml) touches NIXL, and it already sets both
+# vars inline on nixlbench's own command line.

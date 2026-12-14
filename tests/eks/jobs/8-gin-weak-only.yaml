@@ -79,7 +79,7 @@ spec:
                 done
                 for r in 0 1; do wait "${pids[$r]}" || st=$?; done
                 echo "== $label: exit $st"
-                grep -hE "GIN: backend|GIN/Plugin|GIN Proxy|GIN: DevComm|RMA/|\[srdsim\] device delivery|NET/OFI (Selected|Using|Initializing|GIN|gin)|NCCL_GIN_TYPE|wrong elements|error|WARN" "/tmp/$label-0" | sed 's/^[^]]*] //' | awk '!seen[$0]++' | head -40
+                grep -hE "GIN: backend|GIN/Plugin|GIN Proxy|GIN: DevComm|RMA/|\[srdsim\] device delivery|NET/OFI (Selected|Using|Initializing|GIN|gin)|NCCL_GIN_TYPE|wrong elements|error|WARN|GDAKI|gdaki|DOCA|doca" "/tmp/$label-0" | sed 's/^[^]]*] //' | awk '!seen[$0]++' | head -40
                 tail -2 "/tmp/$label-1"
                 return "$st"
               }
@@ -93,8 +93,22 @@ spec:
               run get-efa-gda /opt/srdsim-build/gin_get 50 65536 16 60 NCCL_GIN_TYPE=5; st_efagda_get=$?
               backend=$(grep -hoE "GIN: backend [^ ]+ using [0-9]+ connections" /tmp/so-default-0 | head -1)
               echo "DEFAULT_BACKEND ${backend:-unknown}"
-              echo "EFA_GDA_SIGNAL_ORDER exit=$st_efagda_so devcomm=$(grep -q 'DevComm setup failed' /tmp/so-efa-gda-0 && echo rejected || echo accepted)"
-              echo "EFA_GDA_GET exit=$st_efagda_get devcomm=$(grep -q 'DevComm setup failed' /tmp/get-efa-gda-0 && echo rejected || echo accepted)"
+              # Three-way, not binary: clearing the two requirement flags only removes gin_host.cc's own rejection
+              # (https://github.com/NVIDIA/nccl/blob/ad2d192c1f279aefcaf340f67e07880b65a1116b/src/gin/gin_host.cc#L250-L256);
+              # it says nothing about whether EFA-GDA's devComm setup then succeeds for some other reason (a
+              # signal/counter-count cap, aws-ofi-nccl's getting-started doc gives 512 per device, and this run's
+              # ginSignalCount is chunks*rounds-sized; GDAKI/DOCA-GPUNetIO support in the installer's build; device
+              # or topology constraints). classify() reports which of the three actually happened instead of
+              # collapsing "setup accepted the request but the run still failed for an unrelated reason" into
+              # "accepted" as if it had passed.
+              classify() {   # classify LOGFILE EXIT -> rejected | setup-ok-but-failed | passed
+                if grep -q "DevComm setup failed" "$1"; then echo rejected
+                elif [ "$2" -ne 0 ]; then echo setup-ok-but-failed
+                else echo passed
+                fi
+              }
+              echo "EFA_GDA_SIGNAL_ORDER exit=$st_efagda_so devcomm=$(classify /tmp/so-efa-gda-0 "$st_efagda_so")"
+              echo "EFA_GDA_GET exit=$st_efagda_get devcomm=$(classify /tmp/get-efa-gda-0 "$st_efagda_get")"
               if [ "$st_so" -eq 0 ] && [ -n "$backend" ]; then echo "VERDICT 8-gin-weak-only PASS"; exit 0; fi
               echo "VERDICT 8-gin-weak-only FAIL"; exit 1
       volumes:
