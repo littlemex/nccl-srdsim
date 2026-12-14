@@ -102,4 +102,33 @@ RUN NCCL_ROOT=$(/opt/venv/bin/python -c 'import nvidia.nccl as m; print(list(m._
  && cuobjdump --list-elf /opt/srdsim-build/gin_signal_order | grep -q "$CUDA_ARCH" \
  && ls -l /opt/srdsim-build/libnccl-rma-srdsim.so /opt/srdsim-build/test_fi_beside_efa
 
+# NIXL (docs/eks-validation.md's NIXL section) and its benchmark tool nixlbench, built with only the LIBFABRIC
+# plugin against this repository's pinned upstream libfabric (the same /opt/srdsim-libfabric the RMA plugin above
+# is built and tested against), so the real efa provider and GDRCopy support this image already carries is what
+# NIXL's transfer runs on too. No other NIXL backend (UCX, storage) or coordination runtime (etcd) is built: only
+# EFA/LIBFABRIC transfer is being measured, and nixlbench's ASIO runtime (plain TCP, no external service) is
+# enough to coordinate the two hosts. aa6d5f29f... is the same "NIXL main" commit ci/nixl_topology.sh already
+# pins in versions.env's NIXL_COMMITS (the one after ai-dynamo/nixl#2651's NIC-matching change), reused here so
+# only one commit needs auditing for both the topology check and the real transfer benchmark.
+RUN apt-get update -q \
+ && apt-get install -y -q --no-install-recommends meson ninja-build libgflags-dev \
+ && rm -rf /var/lib/apt/lists/* \
+ && git init -q /tmp/nixl-src \
+ && git -C /tmp/nixl-src fetch -q --depth 1 https://github.com/ai-dynamo/nixl.git aa6d5f29f2bda86b7971821d364bfaa26c478f29 \
+ && git -C /tmp/nixl-src checkout -q FETCH_HEAD \
+ && test "$(git -C /tmp/nixl-src rev-parse HEAD)" = "aa6d5f29f2bda86b7971821d364bfaa26c478f29" \
+ && cd /tmp/nixl-src \
+ && meson setup build --prefix=/opt/nixl --libdir=lib -Denable_plugins=LIBFABRIC \
+      -Dlibfabric_path=/opt/srdsim-libfabric -Dbuild_tests=false -Dbuild_examples=false -Dbuild_docs=false \
+      -Dnixl_cuda_arch_list="${CUDA_ARCH#sm_}" \
+ && ninja -C build -j"$(nproc)" && ninja -C build install \
+ && cd benchmark/nixlbench \
+ && meson setup build --prefix=/opt/nixl --libdir=lib --buildtype=release \
+      -Dnixl_path=/opt/nixl -Dlibfabric_path=/opt/srdsim-libfabric \
+ && ninja -C build -j"$(nproc)" && ninja -C build install \
+ && cd / && rm -rf /tmp/nixl-src \
+ && ls -l /opt/nixl/bin/nixlbench /opt/nixl/lib/plugins/libplugin_LIBFABRIC.so
+
 ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility
+ENV LD_LIBRARY_PATH=/opt/nixl/lib:/opt/srdsim-libfabric/lib
+ENV NIXL_PLUGIN_DIR=/opt/nixl/lib/plugins

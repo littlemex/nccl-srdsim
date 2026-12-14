@@ -1,0 +1,236 @@
+# SPDX-License-Identifier: Apache-2.0
+# Test 7 (docs/eks-validation.md): NIXL's own LIBFABRIC backend, GPU memory to GPU memory, across the same two
+# real hosts test 6 uses, with nixlbench (NIXL's own benchmark tool, benchmark/nixlbench in the NIXL repository).
+# Unlike test 6 this is not NCCL/aws-ofi-nccl's RMA path at all: it is NIXL's own libfabric_backend.cpp, the
+# library the coordinator's instruction names as the one to measure "like Ergo's PD KV transfer" (same env vars:
+# FI_EFA_USE_DEVICE_RDMA=1, FI_EFA_ENABLE_SHM_TRANSFER=0, SGLANG_DISAGGREGATION_NIXL_BACKEND=LIBFABRIC's backend
+# choice). Run with tests/eks/run2.sh, not run.sh: a Service plus two Jobs, same shape as test 6.
+#
+# nixlbench has its own built-in two-node coordination (--runtime_type ASIO: a plain TCP control socket, no etcd),
+# but ASIO needs a real IP address, not a hostname (nixlbench's own README: "Use an IP address for --asio_address;
+# hostnames are not accepted by the ASIO runtime"), and the side that will accept the connection must be listening
+# before the other side connects. Both are solved the same way test 6 already solves the NCCL unique id handoff:
+# the primary (nixlbench's "target") publishes its own real pod IP (status.podIP, not the Service's ClusterIP, so
+# nixlbench's ASIO socket binds to an address the kernel on that pod actually owns) through the same
+# `python3 -m http.server` the secondary already knows how to poll over the Service, then starts nixlbench target
+# in the background; the secondary (nixlbench's "initiator") fetches that IP, waits the ~10s nixlbench's own
+# README recommends between starting the target and the initiator, then runs nixlbench itself in the foreground.
+#
+# Two runs, one EFA device list per run, so "1 本と 8 本の EFA" (the coordinator's item 3a) is a controlled before/
+# after on the same two GPUs (GPU 0 on both hosts) rather than a different GPU pair each time: run "efa1" uses
+# only the first EFA device this host's /sys enumerates (the same one probe_rail's single isolated NCCL pair used,
+# test 6's rdmap79s0), run "efa8" uses every EFA device the host has (discovered the same way test 6's
+# efa_snapshot discovers them, not hardcoded, since the two hosts might not enumerate devices in the same PCI
+# order). --start_block_size to --max_block_size sweeps the message size nixlbench's one invocation already
+# covers (4 KiB to 512 MiB, the same upper end test 6's size sweep uses) in one run per device count, so the curve
+# from latency-bound to bandwidth-bound is visible without a separate invocation per size.
+#
+# PASS: both nixlbench invocations (efa1, efa8) on both sides exit 0, nixlbench's own per-size result table is
+# captured (not judged: this is a transfer-size and device-count sweep, not a go/no-go on an absolute number), and
+# both Jobs complete. docs/eks-validation.md records and discusses the numbers, including a before/after comparison
+# with test 6's NCCL numbers at the same device counts.
+apiVersion: v1
+kind: Service
+metadata:
+  name: srdsim-7-nixl-2node-primary
+  namespace: ${NAMESPACE}
+  labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node}
+spec:
+  selector: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, role: primary}
+  ports: [{port: 29500, targetPort: 29500}]
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: srdsim-7-nixl-2node-primary
+  namespace: ${NAMESPACE}
+  labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, role: primary}
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 3000
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, role: primary}
+    spec:
+      restartPolicy: Never
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - {key: node.kubernetes.io/instance-type, operator: In, values: [${INSTANCE_TYPE}]}
+                  - {key: kubernetes.io/hostname, operator: In, values: [${NODE1}]}
+      tolerations:
+        - {key: ${GPU_TAINT}, operator: Exists, effect: NoSchedule}
+        - {key: workload, operator: Exists, effect: NoSchedule}
+        - {key: capacity-reservation, operator: Exists, effect: NoSchedule}
+      containers:
+        - name: test
+          image: ${IMAGE}
+          imagePullPolicy: IfNotPresent
+          workingDir: /opt/nccl-srdsim
+          resources:
+            limits: {nvidia.com/gpu: 8, vpc.amazonaws.com/efa: 8, memory: 192Gi}
+            requests: {nvidia.com/gpu: 8, vpc.amazonaws.com/efa: 8, cpu: "32", memory: 192Gi}
+          securityContext:
+            capabilities: {add: [IPC_LOCK]}
+          ports: [{containerPort: 29500}]
+          env:
+            - {name: FI_EFA_USE_HUGE_PAGE, value: "0"}
+            - {name: FI_PROVIDER, value: efa}
+            # Ergo's PD KV transfer setting (the coordinator's instruction): force every transfer over the EFA
+            # device itself, never the libfabric shm/CUDA-IPC shortcut, so a same-host loopback never masquerades
+            # as a cross-host measurement, and let libfabric use device RDMA (not a bounce buffer) for GPU memory.
+            - {name: FI_EFA_USE_DEVICE_RDMA, value: "1"}
+            - {name: FI_EFA_ENABLE_SHM_TRANSFER, value: "0"}
+            - {name: FI_LOG_LEVEL, value: warn}
+            - {name: FI_LOG_PROV, value: efa}
+            - {name: NIXL_LOG_LEVEL, value: INFO}
+            - name: POD_IP
+              valueFrom: {fieldRef: {fieldPath: status.podIP}}
+          volumeMounts:
+            - {name: shm, mountPath: /dev/shm}
+            - {name: host-sys, mountPath: /host/sys, readOnly: true}
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              set -uo pipefail
+              nvidia-smi --query-gpu=index,name,pci.bus_id --format=csv
+              mkdir -p /tmp/rendez
+              echo "$POD_IP" > /tmp/rendez/target-ip
+              ( cd /tmp/rendez && python3 -m http.server 29500 ) > /tmp/httpd.log 2>&1 &
+              httpd=$!
+              fail=0
+              # Every EFA device this host's /sys enumerates, in the order it enumerates them (not hardcoded: the
+              # two real hosts are the same instance type but need not list devices in the same PCI order).
+              mapfile -t devs < <(for d in /host/sys/class/infiniband/*/; do basename "$d"; done | sort)
+              echo "== EFA devices this host sees: ${devs[*]} (${#devs[@]} total)"
+              [ "${#devs[@]}" -ge 8 ] || { echo "   FAIL: expected 8 EFA devices, saw ${#devs[@]}"; fail=1; }
+              run_bench() {   # run_bench LABEL N DEVLIST: target side of one nixlbench run, N devices from DEVLIST
+                local label=$1 n=$2 devlist=$3
+                echo "== $label: target, $n device(s): $devlist"
+                LD_LIBRARY_PATH=/opt/nixl/lib:/opt/srdsim-libfabric/lib NIXL_PLUGIN_DIR=/opt/nixl/lib/plugins \
+                  /opt/nixl/bin/nixlbench --runtime_type ASIO --asio_address "$POD_IP" --asio_port 23456 \
+                  --backend LIBFABRIC --initiator_seg_type VRAM --target_seg_type VRAM \
+                  --device_list "$devlist" --num_initiator_dev "$n" --num_target_dev "$n" \
+                  --start_block_size 65536 --max_block_size 536870912 --num_iter 50 --warmup_iter 10 \
+                  > "/tmp/$label-target.log" 2>&1
+                st=$?
+                echo "== $label (target): exit $st"
+                grep -iE "error|Traceback|segfault" "/tmp/$label-target.log" | head -5
+                tail -40 "/tmp/$label-target.log"
+                return $st
+              }
+              rm -f /tmp/rendez/ready-efa1
+              run_bench efa1 1 "${devs[0]}" || fail=1
+              echo ready > /tmp/rendez/ready-efa1
+              rm -f /tmp/rendez/ready-efa8
+              all8=$(IFS=,; echo "${devs[*]:0:8}")
+              run_bench efa8 8 "$all8" || fail=1
+              echo ready > /tmp/rendez/ready-efa8
+              kill $httpd 2>/dev/null || true
+              if [ "$fail" -eq 0 ]; then echo "VERDICT 7-nixl-2node-primary PASS"; exit 0; fi
+              echo "VERDICT 7-nixl-2node-primary FAIL"; exit 1
+      volumes:
+        - name: shm
+          emptyDir: {medium: Memory, sizeLimit: 32Gi}
+        - name: host-sys
+          hostPath: {path: /sys, type: Directory}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: srdsim-7-nixl-2node-secondary
+  namespace: ${NAMESPACE}
+  labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, role: secondary}
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 3000
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, role: secondary}
+    spec:
+      restartPolicy: Never
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - {key: node.kubernetes.io/instance-type, operator: In, values: [${INSTANCE_TYPE}]}
+                  - {key: kubernetes.io/hostname, operator: In, values: [${NODE2}]}
+      tolerations:
+        - {key: ${GPU_TAINT}, operator: Exists, effect: NoSchedule}
+        - {key: workload, operator: Exists, effect: NoSchedule}
+        - {key: capacity-reservation, operator: Exists, effect: NoSchedule}
+      containers:
+        - name: test
+          image: ${IMAGE}
+          imagePullPolicy: IfNotPresent
+          workingDir: /opt/nccl-srdsim
+          resources:
+            limits: {nvidia.com/gpu: 8, vpc.amazonaws.com/efa: 8, memory: 192Gi}
+            requests: {nvidia.com/gpu: 8, vpc.amazonaws.com/efa: 8, cpu: "32", memory: 192Gi}
+          securityContext:
+            capabilities: {add: [IPC_LOCK]}
+          env:
+            - {name: FI_EFA_USE_HUGE_PAGE, value: "0"}
+            - {name: FI_PROVIDER, value: efa}
+            - {name: FI_EFA_USE_DEVICE_RDMA, value: "1"}
+            - {name: FI_EFA_ENABLE_SHM_TRANSFER, value: "0"}
+            - {name: FI_LOG_LEVEL, value: warn}
+            - {name: FI_LOG_PROV, value: efa}
+            - {name: NIXL_LOG_LEVEL, value: INFO}
+          volumeMounts:
+            - {name: shm, mountPath: /dev/shm}
+            - {name: host-sys, mountPath: /host/sys, readOnly: true}
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              set -uo pipefail
+              nvidia-smi --query-gpu=index,name,pci.bus_id --format=csv
+              svc=srdsim-7-nixl-2node-primary:29500
+              fail=0
+              mapfile -t devs < <(for d in /host/sys/class/infiniband/*/; do basename "$d"; done | sort)
+              echo "== EFA devices this host sees: ${devs[*]} (${#devs[@]} total)"
+              [ "${#devs[@]}" -ge 8 ] || { echo "   FAIL: expected 8 EFA devices, saw ${#devs[@]}"; fail=1; }
+              wait_for() {   # wait_for PATH: polls the primary's http server until PATH exists on it
+                local path=$1 i
+                for i in $(seq 1 180); do
+                  curl -fsS "http://$svc/$path" -o "/tmp/fetched-$path" 2>/dev/null \
+                    && [ -s "/tmp/fetched-$path" ] && return 0
+                  sleep 1
+                done
+                echo "could not fetch $path from $svc after 180 s"; return 1
+              }
+              wait_for target-ip || exit 1
+              target_ip=$(cat /tmp/fetched-target-ip)
+              echo "== target pod IP: $target_ip"
+              run_bench() {   # run_bench LABEL N DEVLIST: initiator side of one nixlbench run
+                local label=$1 n=$2 devlist=$3
+                echo "== $label: waiting ~10s after the target started (nixlbench README's own two-node timing)"
+                sleep 10
+                echo "== $label: initiator, $n device(s): $devlist, target $target_ip:23456"
+                LD_LIBRARY_PATH=/opt/nixl/lib:/opt/srdsim-libfabric/lib NIXL_PLUGIN_DIR=/opt/nixl/lib/plugins \
+                  /opt/nixl/bin/nixlbench --runtime_type ASIO --asio_address "$target_ip" --asio_port 23456 \
+                  --backend LIBFABRIC --initiator_seg_type VRAM --target_seg_type VRAM \
+                  --device_list "$devlist" --num_initiator_dev "$n" --num_target_dev "$n" \
+                  --start_block_size 65536 --max_block_size 536870912 --num_iter 50 --warmup_iter 10 \
+                  > "/tmp/$label-initiator.log" 2>&1
+                st=$?
+                echo "== $label (initiator): exit $st"
+                grep -iE "error|Traceback|segfault" "/tmp/$label-initiator.log" | head -5
+                tail -60 "/tmp/$label-initiator.log"
+                return $st
+              }
+              run_bench efa1 1 "${devs[0]}" || fail=1
+              wait_for ready-efa1 || fail=1
+              all8=$(IFS=,; echo "${devs[*]:0:8}")
+              run_bench efa8 8 "$all8" || fail=1
+              wait_for ready-efa8 || fail=1
+              if [ "$fail" -eq 0 ]; then echo "VERDICT 7-nixl-2node-secondary PASS"; exit 0; fi
+              echo "VERDICT 7-nixl-2node-secondary FAIL"; exit 1
+      volumes:
+        - name: shm
+          emptyDir: {medium: Memory, sizeLimit: 32Gi}
+        - name: host-sys
+          hostPath: {path: /sys, type: Directory}
