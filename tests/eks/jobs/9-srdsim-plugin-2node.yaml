@@ -3,44 +3,42 @@
 # the AWS EFA installer's own aws-ofi-nccl (the stock stack this machine already has); it never loads
 # nccl-srdsim's own RMA plugin (libnccl-rma-srdsim.so), the thing this repository actually builds.
 #
-# Two separate things are validated here, because they are not the same path:
+# This test uses only GIN-using programs (gin_signal_order / gin_get, run_gin_pairs/probe_rail below), not
+# all_reduce. An earlier version of this file also ran all_reduce.cu under NCCL_RMA_PLUGIN, expecting it to
+# exercise the plugin as a weaker check than the GIN path; running it on real hardware
+# (results/20261214T122015Z-9-srdsim-plugin-2node/) disproved that: NCCL_RMA_PLUGIN is a separate plugin slot
+# NCCL only consults for a GIN backend's RMA table, so ncclAllReduce never queries it at all, with or without
+# NCCL_RMA_PLUGIN set -- that run's all_reduce-srdsim row measured ~46 GB/s/pair (matching test 6's stock-stack
+# number exactly) and never once logged "[srdsim] device delivery", confirming it only ever went through the
+# installer's own aws-ofi-nccl and told nothing about this repository's plugin either way.
 #
-#   all_reduce (run_pairs/probe_rail below, same shape as test 6): ncclAllReduce goes through NCCL's ordinary
-#   host-proxy send/recv path. This never calls NCCL's device-initiated GIN API, regardless of what
-#   NCCL_GIN_TYPE is set to — all NCCL_GIN_TYPE controls is which GIN *backend* a GIN-using program would get,
-#   and all_reduce is not a GIN-using program. So this half answers "does the plugin's own cross-host data path
-#   (the thing test 6 measured through the installer's aws-ofi-nccl) work through nccl-srdsim's own plugin
-#   instead", not "does the plugin's GIN path work" — it is recorded as that and no more.
+# gin_signal_order / gin_get are the GIN-using programs (device-initiated puts and gets with signals, test 1's
+# own binaries). Test 1 already showed, on one host's two ranks "told they are separate hosts", that
+# NCCL_RMA_PLUGIN pointed at this repository's plugin with NCCL_GIN_TYPE=2 makes NCCL ask the plugin for the
+# proxy backend's RMA table and the run passes (results/20261214T094704Z-1-gin-backend/log.txt, written up in
+# docs/eks-validation.md: the "srdsim-proxy" row loads this plugin, "RMA/Plugin: Successfully loaded", and the
+# data itself is confirmed delivered by the plugin's own "[srdsim] device delivery" line). That same test 1 run
+# also found gin_signal_order needs strong GIN signals, which is why EFA-GDA (NCCL_GIN_TYPE=5) fails there
+# regardless of the plugin -- proxy (2), the backend this plugin serves, is the one that actually runs. This
+# test is that same combination (NCCL_RMA_PLUGIN + NCCL_GIN_TYPE=2, gin_signal_order and gin_get), run across
+# the real two hosts test 6 uses instead of one host's two ranks, so the plugin's actual GIN device path is
+# exercised cross-host.
 #
-#   gin_signal_order / gin_get (run_gin_pairs below): these are the GIN-using programs (device-initiated puts
-#   and gets with signals, test 1's own binaries). Test 1 already showed, on one host's two ranks "told they are
-#   separate hosts", that NCCL_RMA_PLUGIN pointed at this repository's plugin with NCCL_GIN_TYPE=2 makes NCCL ask
-#   the plugin for the proxy backend's RMA table and the run passes (results/20261214T094704Z-1-gin-backend/log.txt,
-#   written up in docs/eks-validation.md: the "srdsim-proxy" row loads this plugin, "RMA/Plugin: Successfully
-#   loaded", and the data itself is confirmed delivered by the plugin's own "[srdsim] device delivery" line).
-#   That same test 1 run also found gin_signal_order needs strong GIN signals, which is why EFA-GDA
-#   (NCCL_GIN_TYPE=5) fails there regardless of the plugin — proxy (2), the backend this plugin serves, is the
-#   one that actually runs. This test is that same combination (NCCL_RMA_PLUGIN + NCCL_GIN_TYPE=2,
-#   gin_signal_order and gin_get), run across the real two hosts test 6 uses instead of one host's two ranks, so
-#   the plugin's actual GIN device path — not just its ordinary send/recv path — is exercised cross-host. This is
-#   the part of item 3c a plain all_reduce run cannot answer.
+# Both run_gin_pairs and probe_rail use the same 8-independent-pair shape as test 6: GPU g on this host paired
+# with GPU g on the peer host, so every byte every pair moves is genuinely cross-host. gin_signal_order/gin_get
+# run with test 1's own rounds/elements/chunks/timeout (50/65536/16/60), the same arguments test 1 already
+# validated on one host.
 #
-# Both halves use the same run_pairs/run_gin_pairs shape as test 6: 8 independent 2-rank communicators, GPU g on
-# this host paired with GPU g on the peer host, so every byte every pair moves is genuinely cross-host. all_reduce
-# runs at one message size (512 MiB, test 6's largest) rather than test 6's full four-size sweep: this test exists
-# to answer "does the plugin's own cross-host path work", not to re-measure the size-vs-bandwidth curve test 6
-# already covers for the stock stack. gin_signal_order/gin_get run with test 1's own rounds/elements/chunks/timeout
-# (50/65536/16/60), the same arguments test 1 already validated on one host.
-#
-# PASS: every pair of every run (all_reduce, gin_signal_order, gin_get) on both sides exits 0; every pair's log
-# names the srdsim plugin ("[srdsim] device delivery" and "RMA/Plugin: Successfully loaded"), never
-# "NET/OFI Selected provider" (which would mean the installer's own plugin ran instead of this repository's);
-# gin_signal_order/gin_get additionally report 0 wrong elements on every pair; and probe_rail's before/after
-# byte-counter delta lands on the one EFA device the pod's rank 0 used (the same check test 6's probe_rail already
-# does, now with the plugin on the data path). Bandwidth figures (all_reduce's RESULT lines) are recorded, not
-# judged against test 6's aws-ofi-nccl numbers as a pass bar: the two plugins are different code, and a slower or
-# faster number from a different implementation is not this test's question — whether the plugin's cross-host
-# path (both halves of it) is correct is.
+# PASS: every pair of every run (gin_signal_order, gin_get, probe_rail's gin_get) on both sides exits 0; every
+# pair's log names the srdsim plugin ("[srdsim] device delivery" and "RMA/Plugin: Successfully loaded") and
+# reports 0 wrong elements. "NET/OFI Selected provider" is NOT gated on: NCCL's bootstrap/control-plane
+# handshake legitimately uses the installer's own aws-ofi-nccl even when the GIN data path itself goes through
+# this repository's plugin -- confirmed on the real first run, where a pair that printed "NET/OFI Selected
+# provider is efa..." in the same log also printed "RMA/Plugin: Successfully loaded", "GIN: backend srdsim
+# using 1 connections", "[srdsim] device delivery", and "0 wrong elements", i.e. a genuine success. An earlier
+# version of this test gated on this line's absence and misreported that success as a FAIL; that gate has been
+# removed. probe_rail's before/after byte-counter delta landing on the one EFA device the pod's rank 0 used is
+# the same check test 6's probe_rail already does, now with the plugin on the GIN data path.
 apiVersion: v1
 kind: Service
 metadata:
@@ -113,32 +111,16 @@ spec:
                   [ -n "$cdir" ] && echo "$dev $(cat "$cdir"/*bytes* | awk '{s+=$1} END {print s+0}')"
                 done
               }
-              run_pairs() {   # run_pairs LABEL BIN ARGS...: 8 independent 2-rank pairs, same shape as test 6's
-                local label=$1 bin=$2; shift 2; local pids=() st=0 g
-                for g in 0 1 2 3 4 5 6 7; do
-                  rm -f "/tmp/rendez/pair-$label-$g"
-                  CUDA_VISIBLE_DEVICES=$g NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET \
-                    "$bin" 0 2 "/tmp/rendez/pair-$label-$g" "$@" > "/tmp/pair-$label-$g.log" 2>&1 &
-                  pids+=($!)
-                done
-                for g in 0 1 2 3 4 5 6 7; do wait "${pids[$g]}" || st=$?; done
-                echo "== $label (primary, 8 cross-node pairs through the srdsim plugin): exit $st"
-                grep -h "^RESULT" /tmp/pair-$label-*.log
-                grep -hoE "\[srdsim\] device delivery|NET/OFI Selected provider is [a-z]+" /tmp/pair-$label-*.log | sort -u
-                [ "$st" -eq 0 ] || { echo "   FAIL: a pair exited $st"; tail -8 /tmp/pair-$label-*.log; return 1; }
-                for g in 0 1 2 3 4 5 6 7; do
-                  grep -q "\[srdsim\] device delivery" "/tmp/pair-$label-$g.log" \
-                    || { echo "   FAIL: pair $g did not go through the srdsim plugin"; return 1; }
-                done
-                total=$(grep -h "^RESULT" /tmp/pair-$label-*.log | grep -oE '(bus)?bw_gbs=[0-9.]+' | grep -oE '[0-9.]+' \
-                  | awk '{s+=$1} END {printf "%.3f", s}')
-                echo "AGGREGATE $label cross_node_gbs=$total"
-                return 0
-              }
-              run_pairs all_reduce-srdsim /opt/srdsim-build/all_reduce 536870912 10 || fail=1
               run_gin_pairs() {   # run_gin_pairs LABEL BIN: 8 cross-node pairs of a GIN-using binary (test 1's
                                    # own rounds/elements/chunks/timeout), through the srdsim plugin's GIN path.
-                local label=$1 bin=$2 pids=() st=0 g
+                                   # No all_reduce row here: NCCL_RMA_PLUGIN is a separate plugin slot NCCL only
+                                   # queries for a GIN backend's RMA table, so ncclAllReduce (all_reduce.cu) never
+                                   # touches it at all, with or without NCCL_RMA_PLUGIN set -- found by actually
+                                   # running the first version of this test (results/20261214T122015Z-
+                                   # 9-srdsim-plugin-2node), whose all_reduce-srdsim row measured ~46 GB/s/pair
+                                   # (test 6's own stock-stack number) and never once logged "[srdsim] device
+                                   # delivery", confirming it only ever exercised the installer's own aws-ofi-nccl.
+                local label=$1 bin=$2 g; local -a pids=() sts=() allok=0
                 for g in 0 1 2 3 4 5 6 7; do
                   rm -f "/tmp/rendez/pair-$label-$g"
                   CUDA_VISIBLE_DEVICES=$g NCCL_HOSTID="srdsim-rank-0-$g" NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET \
@@ -146,38 +128,45 @@ spec:
                     > "/tmp/pair-$label-$g.log" 2>&1 &
                   pids+=($!)
                 done
-                for g in 0 1 2 3 4 5 6 7; do wait "${pids[$g]}" || st=$?; done
-                echo "== $label (primary, 8 cross-node GIN pairs through the srdsim plugin): exit $st"
-                grep -hE "rounds, .* wrong elements|GIN: backend|RMA/Plugin|\[srdsim\] device delivery|NET/OFI Selected provider" \
+                for g in 0 1 2 3 4 5 6 7; do wait "${pids[$g]}"; sts[$g]=$?; done
+                echo "== $label (primary, 8 cross-node GIN pairs through the srdsim plugin): exits ${sts[*]}"
+                # "NET/OFI Selected provider" is expected here too (NCCL's bootstrap/control-plane handshake uses
+                # the installer's net plugin regardless of which GIN backend serves the actual data path) and is
+                # not itself a failure signal; kept in this diagnostic grep for visibility, not gated on below.
+                grep -hE "rounds, .* wrong elements|GIN: backend|RMA/Plugin: Successfully loaded|\[srdsim\] device delivery|NET/OFI Selected provider" \
                   /tmp/pair-$label-*.log | awk '!seen[$0]++'
-                [ "$st" -eq 0 ] || { echo "   FAIL: a pair exited $st"; tail -8 /tmp/pair-$label-*.log; return 1; }
                 for g in 0 1 2 3 4 5 6 7; do
                   local f="/tmp/pair-$label-$g.log"
-                  grep -q "\[srdsim\] device delivery" "$f" || { echo "   FAIL: pair $g did not go through the srdsim plugin's device delivery"; return 1; }
-                  grep -q "RMA/Plugin: Successfully loaded" "$f" || { echo "   FAIL: pair $g never logged the srdsim RMA plugin loading"; return 1; }
-                  grep -q "NET/OFI Selected provider" "$f" && { echo "   FAIL: pair $g's installer aws-ofi-nccl also selected a provider -- not a clean srdsim-plugin-only run"; return 1; }
-                  grep -qE " 0 wrong elements" "$f" || { echo "   FAIL: pair $g did not report 0 wrong elements"; return 1; }
+                  if [ "${sts[$g]}" -ne 0 ]; then
+                    echo "   FAIL: pair $g exited ${sts[$g]}"; tail -n 12 "$f"; allok=1; continue
+                  fi
+                  grep -q "\[srdsim\] device delivery" "$f" || { echo "   FAIL: pair $g did not go through the srdsim plugin's device delivery"; allok=1; }
+                  grep -q "RMA/Plugin: Successfully loaded" "$f" || { echo "   FAIL: pair $g never logged the srdsim RMA plugin loading"; allok=1; }
+                  grep -qE " 0 wrong elements" "$f" || { echo "   FAIL: pair $g did not report 0 wrong elements"; allok=1; }
                 done
-                return 0
+                return "$allok"
               }
               run_gin_pairs gin-signal-order-srdsim /opt/srdsim-build/gin_signal_order || fail=1
               run_gin_pairs gin-get-srdsim /opt/srdsim-build/gin_get || fail=1
               # probe_rail: the same single-pair, before/after byte-counter check test 6 ran on the stock stack,
-              # now on the srdsim plugin's own cross-host path.
+              # now on the srdsim plugin's own GIN path -- gin_get, not all_reduce (all_reduce never touches
+              # NCCL_RMA_PLUGIN at all, same reason run_gin_pairs above has no all_reduce row).
               probe_rail() {
                 local label=probe-rail-srdsim
                 rm -f "/tmp/rendez/pair-$label"
                 echo "== $label: EFA byte counters before"; efa_snapshot > /tmp/rail-before.txt; cat /tmp/rail-before.txt
-                CUDA_VISIBLE_DEVICES=0 NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET \
-                  /opt/srdsim-build/all_reduce 0 2 "/tmp/rendez/pair-$label" 536870912 10 > "/tmp/pair-$label.log" 2>&1
+                CUDA_VISIBLE_DEVICES=0 NCCL_HOSTID=srdsim-rank-0-0 NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET \
+                  timeout -k 10 120 /opt/srdsim-build/gin_get 0 2 "/tmp/rendez/pair-$label" 50 65536 16 60 \
+                  > "/tmp/pair-$label.log" 2>&1
                 st=$?
-                echo "== $label: exit $st"; grep -h "^RESULT" "/tmp/pair-$label.log"
+                echo "== $label: exit $st"; grep -hE "rounds, .* wrong elements" "/tmp/pair-$label.log"
                 grep -hoE "\[srdsim\] device delivery" "/tmp/pair-$label.log"
                 echo "== $label: EFA byte counters after"; efa_snapshot > /tmp/rail-after.txt; cat /tmp/rail-after.txt
                 echo "== $label: byte counter delta per device"
                 join /tmp/rail-before.txt /tmp/rail-after.txt | awk '{d=$3-$2; if (d!=0) printf "%s moved %d bytes\n", $1, d}'
-                [ "$st" -eq 0 ] || { echo "   FAIL: probe_rail exited $st"; return 1; }
+                [ "$st" -eq 0 ] || { echo "   FAIL: probe_rail exited $st"; tail -n 12 "/tmp/pair-$label.log"; return 1; }
                 grep -q "\[srdsim\] device delivery" "/tmp/pair-$label.log" || { echo "   FAIL: did not go through the srdsim plugin"; return 1; }
+                grep -qE " 0 wrong elements" "/tmp/pair-$label.log" || { echo "   FAIL: did not report 0 wrong elements"; return 1; }
                 return 0
               }
               probe_rail || fail=1
@@ -258,26 +247,10 @@ spec:
                 done
                 echo "could not fetch pair-$label-$g from $svc after 180 s"; return 1
               }
-              run_pairs() {
-                local label=$1 bin=$2; shift 2; local pids=() st=0 g
-                for g in 0 1 2 3 4 5 6 7; do fetch_pair "$label" "$g" || return 1; done
-                for g in 0 1 2 3 4 5 6 7; do
-                  CUDA_VISIBLE_DEVICES=$g NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET \
-                    "$bin" 1 2 "/tmp/pair-$label-$g" "$@" > "/tmp/pair-$label-$g.log" 2>&1 &
-                  pids+=($!)
-                done
-                for g in 0 1 2 3 4 5 6 7; do wait "${pids[$g]}" || st=$?; done
-                echo "== $label (secondary, 8 cross-node pairs through the srdsim plugin): exit $st"
-                [ "$st" -eq 0 ] || { echo "   FAIL: a pair exited $st"; tail -8 /tmp/pair-$label-*.log; return 1; }
-                for g in 0 1 2 3 4 5 6 7; do
-                  grep -q "\[srdsim\] device delivery" "/tmp/pair-$label-$g.log" \
-                    || { echo "   FAIL: pair $g did not go through the srdsim plugin"; return 1; }
-                done
-                return 0
-              }
-              run_pairs all_reduce-srdsim /opt/srdsim-build/all_reduce 536870912 10 || fail=1
               run_gin_pairs() {   # run_gin_pairs LABEL BIN: secondary side, mirrors the primary's function above.
-                local label=$1 bin=$2 pids=() st=0 g
+                                   # No all_reduce row (see primary's comment: NCCL_RMA_PLUGIN never affects
+                                   # ncclAllReduce, so that row could never validate the srdsim plugin either way).
+                local label=$1 bin=$2 g; local -a pids=() sts=(); local allok=0
                 for g in 0 1 2 3 4 5 6 7; do fetch_pair "$label" "$g" || return 1; done
                 for g in 0 1 2 3 4 5 6 7; do
                   CUDA_VISIBLE_DEVICES=$g NCCL_HOSTID="srdsim-rank-1-$g" NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET \
@@ -285,21 +258,24 @@ spec:
                     > "/tmp/pair-$label-$g.log" 2>&1 &
                   pids+=($!)
                 done
-                for g in 0 1 2 3 4 5 6 7; do wait "${pids[$g]}" || st=$?; done
-                echo "== $label (secondary, 8 cross-node GIN pairs through the srdsim plugin): exit $st"
-                [ "$st" -eq 0 ] || { echo "   FAIL: a pair exited $st"; tail -8 /tmp/pair-$label-*.log; return 1; }
+                for g in 0 1 2 3 4 5 6 7; do wait "${pids[$g]}"; sts[$g]=$?; done
+                echo "== $label (secondary, 8 cross-node GIN pairs through the srdsim plugin): exits ${sts[*]}"
+                grep -hE "rounds, .* wrong elements|GIN: backend|RMA/Plugin: Successfully loaded|\[srdsim\] device delivery|NET/OFI Selected provider" \
+                  /tmp/pair-$label-*.log | awk '!seen[$0]++'
                 for g in 0 1 2 3 4 5 6 7; do
                   local f="/tmp/pair-$label-$g.log"
-                  grep -q "\[srdsim\] device delivery" "$f" || { echo "   FAIL: pair $g did not go through the srdsim plugin's device delivery"; return 1; }
-                  grep -q "RMA/Plugin: Successfully loaded" "$f" || { echo "   FAIL: pair $g never logged the srdsim RMA plugin loading"; return 1; }
-                  grep -q "NET/OFI Selected provider" "$f" && { echo "   FAIL: pair $g's installer aws-ofi-nccl also selected a provider -- not a clean srdsim-plugin-only run"; return 1; }
-                  grep -qE " 0 wrong elements" "$f" || { echo "   FAIL: pair $g did not report 0 wrong elements"; return 1; }
+                  if [ "${sts[$g]}" -ne 0 ]; then
+                    echo "   FAIL: pair $g exited ${sts[$g]}"; tail -n 12 "$f"; allok=1; continue
+                  fi
+                  grep -q "\[srdsim\] device delivery" "$f" || { echo "   FAIL: pair $g did not go through the srdsim plugin's device delivery"; allok=1; }
+                  grep -q "RMA/Plugin: Successfully loaded" "$f" || { echo "   FAIL: pair $g never logged the srdsim RMA plugin loading"; allok=1; }
+                  grep -qE " 0 wrong elements" "$f" || { echo "   FAIL: pair $g did not report 0 wrong elements"; allok=1; }
                 done
-                return 0
+                return "$allok"
               }
               run_gin_pairs gin-signal-order-srdsim /opt/srdsim-build/gin_signal_order || fail=1
               run_gin_pairs gin-get-srdsim /opt/srdsim-build/gin_get || fail=1
-              probe_rail() {
+              probe_rail() {   # mirrors the primary's probe_rail: gin_get, not all_reduce (same reason as above).
                 local label=probe-rail-srdsim
                 for i in $(seq 1 180); do
                   curl -fsS "http://$svc/pair-$label" -o "/tmp/pair-$label" 2>/dev/null \
@@ -308,15 +284,18 @@ spec:
                 done
                 [ -s "/tmp/pair-$label" ] || { echo "could not fetch pair-$label from $svc after 180 s"; return 1; }
                 echo "== $label: EFA byte counters before"; efa_snapshot > /tmp/rail-before.txt; cat /tmp/rail-before.txt
-                CUDA_VISIBLE_DEVICES=0 NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET \
-                  /opt/srdsim-build/all_reduce 1 2 "/tmp/pair-$label" 536870912 10 > "/tmp/pair-$label.log" 2>&1
+                CUDA_VISIBLE_DEVICES=0 NCCL_HOSTID=srdsim-rank-1-0 NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET \
+                  timeout -k 10 120 /opt/srdsim-build/gin_get 1 2 "/tmp/pair-$label" 50 65536 16 60 \
+                  > "/tmp/pair-$label.log" 2>&1
                 st=$?
-                echo "== $label: exit $st"; grep -h "^RESULT" "/tmp/pair-$label.log"
+                echo "== $label: exit $st"; grep -hE "rounds, .* wrong elements" "/tmp/pair-$label.log"
+                grep -hoE "\[srdsim\] device delivery" "/tmp/pair-$label.log"
                 echo "== $label: EFA byte counters after"; efa_snapshot > /tmp/rail-after.txt; cat /tmp/rail-after.txt
                 echo "== $label: byte counter delta per device"
                 join /tmp/rail-before.txt /tmp/rail-after.txt | awk '{d=$3-$2; if (d!=0) printf "%s moved %d bytes\n", $1, d}'
-                [ "$st" -eq 0 ] || { echo "   FAIL: probe_rail exited $st"; return 1; }
+                [ "$st" -eq 0 ] || { echo "   FAIL: probe_rail exited $st"; tail -n 12 "/tmp/pair-$label.log"; return 1; }
                 grep -q "\[srdsim\] device delivery" "/tmp/pair-$label.log" || { echo "   FAIL: did not go through the srdsim plugin"; return 1; }
+                grep -qE " 0 wrong elements" "/tmp/pair-$label.log" || { echo "   FAIL: did not report 0 wrong elements"; return 1; }
                 return 0
               }
               probe_rail || fail=1
