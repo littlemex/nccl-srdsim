@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-# How the GPUs and EFA devices of a p6-b200.48xlarge sit in PCIe and NUMA, as read on
-# ip-10-9-69-96.ap-south-2.compute.internal (ml-clusters-shared-ap-south-2, 2026-12-14):
+# How the GPUs and EFA devices of a p6-b200.48xlarge sit in PCIe and NUMA, as read on a
+# shared EKS GPU node (2026-12-14):
 # tools/capture_profile.py's sysfs read and lspci -tv from the same run, tests/eks/jobs/4-topology.yaml
 # (docs/eks-validation.md). 8 GPUs and 8 EFA devices split 4+4 across the two NUMA nodes; every GPU and
 # EFA device sits under its own PCIe switch port (0000:4f/50/51/52:00.0 under root 0000:44, and so on for
