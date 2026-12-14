@@ -75,6 +75,7 @@ spec:
             - {name: FI_EFA_USE_HUGE_PAGE, value: "0"}
           volumeMounts:
             - {name: shm, mountPath: /dev/shm}
+            - {name: host-sys, mountPath: /host/sys, readOnly: true}
           command: ["/bin/bash", "-c"]
           args:
             - |
@@ -84,6 +85,20 @@ spec:
               ( cd /tmp/rendez && python3 -m http.server 29500 ) > /tmp/httpd.log 2>&1 &
               httpd=$!
               fail=0
+              # Snapshot every EFA device's byte counters this host can see (not just the one device_plugin
+              # happened to hand a given pod, as test 5 does with one device): read ports/1/hw_counters/*bytes*
+              # under every /host/sys/class/infiniband/<dev>, same host sysfs mount and the same "sum everything
+              # named *bytes*, a lower bound that still tells data from none" rule as 5-provider-vs-device.yaml.
+              efa_snapshot() {
+                for d in /host/sys/class/infiniband/*/; do
+                  dev=$(basename "$d")
+                  cdir=""
+                  for c in "${d}ports/1/hw_counters" "${d}hw_counters"; do
+                    ls "$c"/*bytes* >/dev/null 2>&1 && { cdir=$c; break; }
+                  done
+                  [ -n "$cdir" ] && echo "$dev $(cat "$cdir"/*bytes* | awk '{s+=$1} END {print s+0}')"
+                done
+              }
               run_case() {   # run_case LABEL BIN ARGS...: ranks 0-7 of 16, on GPUs 0-7 of this pod
                 local label=$1 bin=$2; shift 2; local pids=() st=0 r
                 rm -f "/tmp/rendez/id-$label"
@@ -139,12 +154,38 @@ spec:
               }
               run_pairs all_reduce-pairs /opt/srdsim-build/all_reduce 536870912 10 || fail=1
               run_pairs sendrecv-pairs   /opt/srdsim-build/sendrecv   536870912 10 || fail=1
+              # Fable 5.2's review of this file's first draft (STATUS.md) found that comparing all 8 run_pairs'
+              # summed rate against an aggregate theoretical figure does not show the 8 pairs actually ran
+              # concurrently (their timed windows, ~11.5 s each, were never barrier-synchronised against each
+              # other), and that a single pair's own rate (46 GB/s) already exceeds a single EFA device's
+              # published one-way rate (200 Gbit/s = 25 GB/s) on its own, which needs settling with device byte
+              # counters, not more arithmetic. probe_rail runs exactly one pair (GPU 0 only) alone, so there is
+              # only one candidate explanation left per device that moved bytes: either this host's EFA rating
+              # is not what was assumed, or more than one device carried this one pair's traffic (multi-rail).
+              probe_rail() {
+                local label=probe-rail-0
+                rm -f "/tmp/rendez/pair-$label"
+                echo "== $label: EFA byte counters before"; efa_snapshot > /tmp/rail-before.txt; cat /tmp/rail-before.txt
+                CUDA_VISIBLE_DEVICES=0 NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET \
+                  /opt/srdsim-build/all_reduce 0 2 "/tmp/rendez/pair-$label" 536870912 10 > "/tmp/pair-$label.log" 2>&1
+                st=$?
+                echo "== $label: exit $st"; grep -h "^RESULT" "/tmp/pair-$label.log"
+                grep -hoE "NET/OFI Selected provider is [a-z]+, fabric is [a-z-]+ \(found [0-9]+ nics\)" "/tmp/pair-$label.log"
+                echo "== $label: EFA byte counters after"; efa_snapshot > /tmp/rail-after.txt; cat /tmp/rail-after.txt
+                echo "== $label: byte counter delta per device"
+                join /tmp/rail-before.txt /tmp/rail-after.txt | awk '{d=$3-$2; if (d!=0) printf "%s moved %d bytes\n", $1, d}'
+                [ "$st" -eq 0 ] || { echo "   FAIL: probe_rail exited $st"; return 1; }
+                return 0
+              }
+              probe_rail || fail=1
               kill $httpd 2>/dev/null || true
               if [ "$fail" -eq 0 ]; then echo "VERDICT 6-nccl-2node-primary PASS"; exit 0; fi
               echo "VERDICT 6-nccl-2node-primary FAIL"; exit 1
       volumes:
         - name: shm
           emptyDir: {medium: Memory, sizeLimit: 32Gi}
+        - name: host-sys
+          hostPath: {path: /sys, type: Directory}
 ---
 apiVersion: batch/v1
 kind: Job
@@ -185,12 +226,23 @@ spec:
             - {name: FI_EFA_USE_HUGE_PAGE, value: "0"}
           volumeMounts:
             - {name: shm, mountPath: /dev/shm}
+            - {name: host-sys, mountPath: /host/sys, readOnly: true}
           command: ["/bin/bash", "-c"]
           args:
             - |
               set -uo pipefail
               nvidia-smi --query-gpu=index,name,pci.bus_id --format=csv
               svc=srdsim-6-nccl-2node-primary:29500
+              efa_snapshot() {   # same as the primary's: every EFA device's byte counters on this host
+                for d in /host/sys/class/infiniband/*/; do
+                  dev=$(basename "$d")
+                  cdir=""
+                  for c in "${d}ports/1/hw_counters" "${d}hw_counters"; do
+                    ls "$c"/*bytes* >/dev/null 2>&1 && { cdir=$c; break; }
+                  done
+                  [ -n "$cdir" ] && echo "$dev $(cat "$cdir"/*bytes* | awk '{s+=$1} END {print s+0}')"
+                done
+              }
               fetch() {   # fetch LABEL: polls the primary's http server until /tmp/id-LABEL exists and is non-empty
                 local label=$1 i
                 for i in $(seq 1 180); do
@@ -256,8 +308,32 @@ spec:
               }
               run_pairs all_reduce-pairs /opt/srdsim-build/all_reduce 536870912 10 || fail=1
               run_pairs sendrecv-pairs   /opt/srdsim-build/sendrecv   536870912 10 || fail=1
+              # The counterpart of the primary's probe_rail: fetch that one pair's id file, then be rank 1 of it,
+              # with the same before/after byte-counter snapshot on this host.
+              probe_rail() {
+                local label=probe-rail-0
+                for i in $(seq 1 180); do
+                  curl -fsS "http://$svc/pair-$label" -o "/tmp/pair-$label" 2>/dev/null \
+                    && [ -s "/tmp/pair-$label" ] && break
+                  sleep 1
+                done
+                [ -s "/tmp/pair-$label" ] || { echo "could not fetch pair-$label from $svc after 180 s"; return 1; }
+                echo "== $label: EFA byte counters before"; efa_snapshot > /tmp/rail-before.txt; cat /tmp/rail-before.txt
+                CUDA_VISIBLE_DEVICES=0 NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET \
+                  /opt/srdsim-build/all_reduce 1 2 "/tmp/pair-$label" 536870912 10 > "/tmp/pair-$label.log" 2>&1
+                st=$?
+                echo "== $label: exit $st"; grep -h "^RESULT" "/tmp/pair-$label.log"
+                echo "== $label: EFA byte counters after"; efa_snapshot > /tmp/rail-after.txt; cat /tmp/rail-after.txt
+                echo "== $label: byte counter delta per device"
+                join /tmp/rail-before.txt /tmp/rail-after.txt | awk '{d=$3-$2; if (d!=0) printf "%s moved %d bytes\n", $1, d}'
+                [ "$st" -eq 0 ] || { echo "   FAIL: probe_rail exited $st"; return 1; }
+                return 0
+              }
+              probe_rail || fail=1
               if [ "$fail" -eq 0 ]; then echo "VERDICT 6-nccl-2node-secondary PASS"; exit 0; fi
               echo "VERDICT 6-nccl-2node-secondary FAIL"; exit 1
       volumes:
         - name: shm
           emptyDir: {medium: Memory, sizeLimit: 32Gi}
+        - name: host-sys
+          hostPath: {path: /sys, type: Directory}

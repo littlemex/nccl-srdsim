@@ -79,7 +79,7 @@ tests/eks/run2.sh 6-nccl-2node
 | 1 | `1-gin-backend` | 2 | 1 | 10 分 | `NCCL_GIN_TYPE` を設定せずに、インストーラの部品の上で `gin_signal_order` が誤った要素 0 で終わり、NCCL のログに使ったバックエンドが出る (`DEFAULT_BACKEND` として表示)。`NCCL_GIN_TYPE=2` (proxy) と `5` (EFA-GDA)、および nccl-srdsim 自身のプラグインを通す 1 回の結果は記録するだけで判定しない |
 | 2 | `2-gpu-recipe` | 1 | 0 | 15 分 | `tests/gpu/recipe.sh 3 5` が 0 で終わる。つまり両方の GPU テストのすべての配達モードが求められる結果を出した |
 | 5 | `5-provider-vs-device` | 2 | 1 | 10 分 | 8 MiB の `all_reduce` がどの行でも誤った要素 0。デバイスの行はデバイスのバイト数カウンタを反復回数 x 8 MiB 以上動かし、プロバイダの行は 1 バイトも動かさない。読めるバイト数カウンタが無ければ `UNMEASURED` で失敗 |
-| 6 | `6-nccl-2node` | 8+8 | 8+8 | 15 分 (`run2.sh`、実機 2 台) | `all_reduce`・`sendrecv`・`all_to_all` (16 ランクのリング、両ホスト) と、`run_pairs` の 8 個の独立した 2-rank communicator のすべてのランクが誤った要素 0 で終わり、全ランクが `NET/OFI` を通り、両ホストの Job が完了する |
+| 6 | `6-nccl-2node` | 8+8 | 8+8 | 15 分 (`run2.sh`、実機 2 台) | `all_reduce`・`sendrecv`・`all_to_all` (16 ランクのリング、両ホスト) と、`run_pairs` の 8 個の独立した 2-rank communicator のすべてのランクが誤った要素 0 で終わり、全ランクが `NET/OFI` を通り、`probe_rail` の単独ペアも 0 で終わり、両ホストの Job が完了する |
 
 ## テスト 1: どの GIN バックエンドか
 
@@ -88,6 +88,8 @@ nccl-srdsim の RMA プラグインが受け持つのは NCCL の GIN の proxy 
 aws-ofi-nccl の GIN も NCCL のソケットの RMA も GDRCopy を使うので、Pod には `/dev/gdrdrv` が渡っていなければならない。ノードが `gdrdrv` モジュールを読み込み、NVIDIA の device plugin が GPU のコンテナにその装置を渡す (`gdrcopyEnabled` の設定) ことが要る。Job は実行の前に両方を出し、NCCL が GDRCopy を開けなかったときは `CAUSE` の行を出す。GDRCopy が無いと GIN のバックエンドは 1 つも立たず、この問いには答えが出ない。
 
 使うのはインストーラが入れたものだけである。NCCL は `ld.so.conf` を通して `/opt/amazon/ofi-nccl/lib` の `libnccl-net.so` を見つけ、そのライブラリが GIN と RMA の表を持つ。`NCCL_RMA_PLUGIN` は設定しない。
+
+p6-b200.48xlarge での実測 (`results/20261214T094704Z-1-gin-backend/log.txt`): 上の予想はこのワークロードでは外れていた。設定なしの実行は両方のバックエンドを初期化する (`GIN: backend Libfabric using 1 connections` と `GIN: backend Libfabric_GDAKI using 1 connections`) が、`gin_signal_order` は strong な GIN signal を要り、EFA-GDA だけを強制する (`NCCL_GIN_TYPE=5`) と失敗する (`GIN strong signals are required, but the GIN plugin does not support them` → `ncclDevCommCreate` が失敗)。そのため proxy (`2`) が実際に動くバックエンドであり、これは `NCCL_RMA_PLUGIN` を nccl-srdsim 自身のプラグイン (`/opt/srdsim-build/libnccl-rma-srdsim.so`、`RMA/Plugin: Successfully loaded` の行で確認) に向けた行でも同じだった。設定なし・`2`・`5` の 3 回はどれもインストーラ自身の `libnccl-net.so` を読み込んでおり、nccl-srdsim 自身のコードは通っていない。GDAKI そのもの (`3`、EFA-GDA の `5` とは別) は走らせていないので、「GDAKI は strong signal に非対応」とまでは言えない。成功した行はどれも (device stand-in 自身の行も含めて) `GIN Proxy will not be using GDRCopy` を出しており、実際に通る経路は GDRCopy を使っていない。つまり `/dev/gdrdrv` が開けること (確認済み、`crw-rw-rw-`) は、これらの行が通った理由そのものではない。GDRCopy が要るとすれば EFA-GDA/GDAKI 側だが、そちらは上記の無関係な理由で先に失敗するため、GDRCopy が実際に使われる場面はまだ検証できていない。
 
 ## テスト 4: 機械の配置
 
@@ -106,8 +108,12 @@ aws-ofi-nccl の GIN も NCCL のソケットの RMA も GDRCopy を使うので
 - **リング系** (`all_reduce` を 4 サイズ、`sendrecv`、`all_to_all`): 16 ランクを 1 本のリングか全対全でつなぐ。リングの 16 辺のうち 14 辺は同じホストの GPU 同士を NVLink でつなぎ、ホストの境界を跨ぐのは 2 辺だけの EFA なので、これらの busbw は NVLink と EFA が混ざった数字であり、単独ではホスト間ファブリックの数字にならない (512 MiB の `all_reduce` は 481-498 GB/s を測り、これはこのホストの EFA が送受信を合わせても出せる容量 (下記) すら上回る。NVLink 分を足さないと説明がつかない)。それでも残すのは、遅延支配から帯域支配までの本物のサイズ掃引であること、そして 16 ランクのホスト間 communicator としての最も単純な正しさの確認になるからである。
 - **`run_pairs` 系** (`all_reduce-pairs`、`sendrecv-pairs`): 8 個の独立した 2-rank communicator で、primary の GPU `g` は secondary の GPU `g` とだけ組む。どのペアが動かすバイトも必ずホストの境界を跨ぐので、8 個の速度の合計はそのままホスト間の実測合計になり、インスタンス自身の EFA の数字と比べられる。
 
-実測 (512 MiB、10 反復、`results/20261214T103044Z-6-nccl-2node/primary-log.txt`): `all_reduce-pairs` の 8 ペアはそれぞれ 46.3-46.8 GB/s (ばらつき 1% 未満。1 本の EFA を複数ペアが奪い合っていないことを示す) で、合計 **370.850 GB/s**。`sendrecv-pairs` の合計は **372.622 GB/s**。
+実測 (512 MiB、10 反復、`results/20261214T103044Z-6-nccl-2node/primary-log.txt`): `all_reduce-pairs` の 8 ペアはそれぞれ 46.3-46.8 GB/s (ばらつき 1% 未満) で、合計 **370.850 GB/s**。`sendrecv-pairs` の合計は **372.622 GB/s**。別の実行 (`results/20261214T105251Z-6-nccl-2node/`) でも誤差の範囲で再現 (370.481/372.370 GB/s)。
 
-p6-b200.48xlarge の EFA の容量は、`DescribeInstanceTypes` によれば 1 本 200 Gbit/s x 8 本 = **1 ホストあたり片方向合計 200 GB/s**。370 GB/s 超という実測はこれを超えて見えるが、矛盾ではない。`all_reduce` も `sendrecv` も、どちらのランクも同じ瞬間に送信と受信の両方を行う通信であり、比べるべきは片方向ではなく全二重の合計容量で、それはまさに `DescribeInstanceTypes` の `NetworkPerformance: "3200 Gigabit"` という欄そのものである (8 本 x (送信 200 Gbit/s + 受信 200 Gbit/s) = 3200 Gbit/s = **1 ホストあたり全二重合計 400 GB/s**)。この値に対しては、実測の合計は 370.850/400 = 92.7%、372.622/400 = 93.2% の効率であり、1 本あたり 46.3-46.8 GB/s も 1 本の全二重理論値 50 GB/s (=400/8) の 92-94% にあたる。どの段でもほぼ同じ効率で説明がつき、未確認の「マルチレール」(1 枚の GPU の通信が複数の物理 EFA に分かれる仕組み) を持ち出す必要が無い。16 ランクのリングで見えた 481-498 GB/s (片方向 200 GB/s はもちろん、全二重合計 400 GB/s にも迫る数字) も、前述のとおり NVLink 分を含むからで、同じく矛盾しない。ユーザーが当初見積もっていた「3.2 Tbps」は、構造 (8 本分の全二重合計) はそのとおりだったが、単位が 1 桁違っていた: `NetworkPerformance` 欄の値をそのまま Gbit/s として読めば 3.2 Tbit/s になり、そこからさらに 10 倍する必要は無かった。
+**このページは以前、この合計が `DescribeInstanceTypes` の `NetworkPerformance: "3200 Gigabit"` から導いた「全二重合計 400 GB/s」の 92-93% に一致すると書いていた。Fable 5.2 にレビューさせたところこの説明は根拠不十分と指摘され、`all_reduce.cu` のソースで裏取りした結果その指摘は正しかったため、以下のとおり撤回する。** `all_reduce.cu` は `busbw = bytes * 2*(nranks-1)/nranks / time` を計算しており、`nranks=2` では係数が `2*(2-1)/2 = 1` になるので、ここでの `busbw` はそのまま `bytes/time` であり、NCCL の設計では**片方向のリンクのレートと直接比べるための量**である。全二重 (送受信を足した) 量と比べていたのが取り違えだった。1 本の EFA の公開値である片方向 200 Gbit/s (=25 GB/s) と比べると、46.3-46.8 GB/s は **186%** になり、1 本のデバイスだけでは物理的に説明がつかない。
 
-まとめると、一方向だけのバルク転送と比べるときは 1 ホストあたり 200 GB/s、`all_reduce`・`sendrecv` のように双方向を同時に使う collective と比べるときは 1 ホストあたり 400 GB/s (全二重合計) が正しい理論値である。
+考えられる説明は 2 つ: (a) 1 つの GPU の通信が Pod から見える 8 本の EFA のうち複数本に分散している (マルチレール)、(b) EC2 の公開する 200 Gbit/s という値が、EFA (RDMA/SRD のカーネルバイパス通信) の実際の上限を表していない (`DescribeInstanceTypes` には EFA 専用の帯域値が無く、`EfaInfo` にはインターフェース数 `MaximumEfaInterfaces: 8` しか無い)。これは議論でなく実機で決着させた: `tests/eks/jobs/6-nccl-2node.yaml` の `probe_rail` が、host の sysfs を読み取り専用でマウントし (テスト 5 と同じ方法)、8 ペア同時ではなく 1 ペア (GPU 0 のみ) だけを単独で走らせて、ホストが持つ 8 本の EFA 全部のバイト数カウンタを前後で読む。実測 (`results/20261214T105251Z-6-nccl-2node/primary-log.txt`・`secondary-log.txt`): 両ホストとも、バイトが動いたのは 8 本中ちょうど 1 本 (`rdmap79s0`) だけで、残り 7 本は 0 だった。**(a) はこの実機測定で否定された: 1 つの GPU の通信は 1 本の EFA に閉じている (single-rail)。** 公開値 200 Gbit/s を超える分は (b) の仮説のまま残り、今回のセッションではこれを裏付ける AWS 側の別の公開数値が無いため、効率の% として言い切ることができない開いた結果として記録する。
+
+8 ペアの合計 (370-372 GB/s) についても一言: これは 8 本の独立したペアをほぼ同時に起動して測った値の単純な合計であり、8 本が実際に同時に動いていたことをバリアや時刻で確認してはいない。1 ペアあたりの測定区間は約 11.5 ms x 10 反復 ≈ 116 ms と短く、全部を同じループで同時に起動しているので同時に動いていた可能性は高いが、独立に確認した証拠ではない。単独ペアの 46.5 GB/s・single-rail 確定という事実は、他のペアの有無によらず単独で成立する。16 ランクのリングで見えた 481-498 GB/s は、前述のとおり NVLink 分を含むので、上のどちらの数字とも比較できないままである。
+
+なお、このテストは `NCCL_RMA_PLUGIN`・`NCCL_NET_PLUGIN`・`LD_LIBRARY_PATH` のどれも上書きしておらず、`NET/OFI Selected provider is efa` という行もインストーラ自身の aws-ofi-nccl が出す標準の行である (nccl-srdsim 自身の RMA プラグインはテスト 1 の `srdsim-proxy` control でのみロードされ、このテストでは一度もロードしていない)。つまりテスト 6 が検証しているのは実機 EFA とインストーラの標準 aws-ofi-nccl の組み合わせであり、nccl-srdsim 自身を 2 ノードで検証したものではない。
