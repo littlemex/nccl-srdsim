@@ -239,17 +239,42 @@ int main(int argc, char** argv) {
     if (host.timeouts) { std::fflush(stdout); std::_Exit(3); }
     // Every rank's last signal (the one that frees its upstream owner's source) is still on its way when its kernel
     // ends, and a rank that tore down now could take it with it; the owner waits for it before its own kernel ends.
-    // So no rank tears down until every rank's kernel has ended.
+    // So no rank tears down until every rank's kernel has ended: enforced with a trivial NCCL collective
+    // (ncclAllReduce of one int32) on the same communicator, not a shared-filesystem "done file" as an earlier
+    // version of this barrier used. A done-file barrier only works when every rank's ID_FILE names the same
+    // inode, true only for one host's ranks "told they are separate hosts" (test 1's own setup, where the
+    // harness runs both ranks against one shared path); run genuinely cross-host, each rank's ID_FILE is its
+    // own local copy on its own node (the harness copies the id file's bytes once, before the binary starts,
+    // not a live two-way sync while it runs), so no rank ever sees another rank's done file and every rank
+    // waits out its own 10*timeout_s poll and exits 3. Found by actually running gin_get across two real EKS
+    // nodes (results/20261214T123105Z-9-srdsim-plugin-2node/): both ranks of every pair had already printed
+    // their own "0 wrong elements" line -- the data path itself was correct -- before this now-removed
+    // done-file wait hung for 60 s and exited 3 with "rank <peer> never finished" on both sides. A watchdog
+    // thread aborts the communicator if the collective itself does not complete within the same timeout_s
+    // bound the old poll used, so a genuinely dead peer still ends this rank in a bounded time instead of an
+    // indefinite hang, and this rank exits 3 ("a wait timed out") rather than reaching the teardown calls below.
     {
-        const std::string mine = std::string(argv[3]) + ".done." + std::to_string(rank);
-        std::ofstream(mine).put('1');
-        for (int other = 0; other < nranks; ++other) {
-            const std::string theirs = std::string(argv[3]) + ".done." + std::to_string(other);
-            int waited = 0;
-            while (not std::ifstream(theirs).good()) {
-                if (++waited > 10 * timeout_s) { std::fprintf(stderr, "rank %d never finished\n", other); std::_Exit(3); }
+        int32_t* barrier_buf;
+        CHECK_CUDA(cudaMalloc(&barrier_buf, sizeof(int32_t)));
+        CHECK_CUDA(cudaMemset(barrier_buf, 0, sizeof(int32_t)));
+        volatile bool barrier_done = false;
+        std::thread watchdog([&] {
+            for (int waited = 0; waited < 10 * timeout_s and not barrier_done; ++waited)
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            if (not barrier_done) {
+                std::fprintf(stderr, "rank %d: teardown barrier did not complete after %d s\n", rank, timeout_s);
+                ncclCommAbort(comm);
             }
+        });
+        const ncclResult_t br = ncclAllReduce(barrier_buf, barrier_buf, 1, ncclInt32, ncclSum, comm, 0);
+        const cudaError_t sr = br == ncclSuccess ? cudaStreamSynchronize(0) : cudaSuccess;
+        barrier_done = true;
+        watchdog.join();
+        CHECK_CUDA(cudaFree(barrier_buf));
+        if (br != ncclSuccess or sr != cudaSuccess) {
+            std::fprintf(stderr, "rank %d: teardown barrier failed: %s\n", rank,
+                         br != ncclSuccess ? ncclGetErrorString(br) : cudaGetErrorString(sr));
+            std::_Exit(3);
         }
     }
     CHECK_NCCL(ncclDevCommDestroy(comm, &dcomm));
