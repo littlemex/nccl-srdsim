@@ -174,6 +174,19 @@ int main(int argc, char** argv) {
     ncclDevCommRequirements reqs = NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;
     reqs.ginSignalCount = blocks * nchunks + blocks;
     reqs.ginConnectionType = NCCL_GIN_CONNECTION_FULL;
+    // ring() below only ever calls ncclGin_WeakSignalInc (never a strong signal or a VA signal), so the
+    // initializer's defaults of true for both (src/include/nccl_device/host.h#L62,L66,L109-L110 at
+    // https://github.com/NVIDIA/nccl/blob/ad2d192c1f279aefcaf340f67e07880b65a1116b/src/include/nccl_device/host.h)
+    // overstate what this kernel needs. NCCL's own devComm validation rejects a backend whose plugin cannot
+    // serve what was requested before ever asking that backend to set up
+    // (https://github.com/NVIDIA/nccl/blob/ad2d192c1f279aefcaf340f67e07880b65a1116b/src/gin/gin_host.cc#L250-L256),
+    // so leaving these true silently ruled out any backend that reports no strong/VA-signal support, such as
+    // aws-ofi-nccl 1.23.0's EFA-GDA (NCCL_GIN_TYPE=5), whose plugin always answers supportsStrongSignals=false
+    // and supportsVASignals=false
+    // (https://github.com/aws/aws-ofi-nccl/blob/2475c4c736907e68ebeadb3848f31231ee4a44d0/src/rdma/gin/nccl_ofi_gin_gdaki.cpp#L1175-L1178),
+    // with no connection to whether this test's own kernel (which never uses either) could have run on it.
+    reqs.ginStrongSignalsRequired = false;
+    reqs.ginVaSignalsRequired = false;
     ncclDevResourceHandle hbuf;
     ncclDevResourceRequirements buf = {};
     buf.bufferSize = size_t(2) * blocks * elts * sizeof(uint32_t);

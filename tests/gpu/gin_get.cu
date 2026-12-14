@@ -183,6 +183,10 @@ int main(int argc, char** argv) {
     ncclDevCommRequirements reqs = NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;
     reqs.ginSignalCount = 2 * blocks;
     reqs.ginConnectionType = NCCL_GIN_CONNECTION_FULL;
+    // ring() below only ever calls ncclGin_WeakSignalInc, never a strong or VA signal: the same overstatement
+    // gin_signal_order.cu's comment on this same assignment explains and cites, with the same fix.
+    reqs.ginStrongSignalsRequired = false;
+    reqs.ginVaSignalsRequired = false;
     ncclDevResourceHandle hbuf;
     ncclDevResourceRequirements buf = {};
     buf.bufferSize = size_t(2) * blocks * elts * sizeof(uint32_t);
