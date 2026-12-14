@@ -148,11 +148,12 @@ spec:
               run_pairs() {   # run_pairs LABEL BIN ARGS...: 8 independent 2-rank pairs, GPU g <-> peer host's GPU g
                 local label=$1 bin=$2; shift 2; local pids=() st=0 g
                 for g in 0 1 2 3 4 5 6 7; do
+                  echo "DISPATCH $label primary g=$g t=$(date +%s.%3N)"
                   CUDA_VISIBLE_DEVICES=$g NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET \
                     "$bin" 0 2 "tcp://127.0.0.1:$((29500 + g))" "$@" > "/tmp/pair-$label-$g.log" 2>&1 &
                   pids+=($!)
                 done
-                for g in 0 1 2 3 4 5 6 7; do wait "${pids[$g]}" || st=$?; done
+                for g in 0 1 2 3 4 5 6 7; do wait "${pids[$g]}" || st=$?; echo "FINISH $label primary g=$g t=$(date +%s.%3N)"; done
                 echo "== $label (primary, 8 cross-node pairs): exit $st"
                 grep -h "^RESULT" /tmp/pair-$label-*.log
                 [ "$st" -eq 0 ] || { echo "   FAIL: a pair exited $st"; tail -5 /tmp/pair-$label-*.log; return 1; }
@@ -288,11 +289,12 @@ spec:
               run_pairs() {   # run_pairs LABEL BIN ARGS...
                 local label=$1 bin=$2; shift 2; local pids=() st=0 g
                 for g in 0 1 2 3 4 5 6 7; do
+                  echo "DISPATCH $label secondary g=$g t=$(date +%s.%3N)"
                   CUDA_VISIBLE_DEVICES=$g NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET \
                     "$bin" 1 2 "tcp://$svc:$((29500 + g))" "$@" > "/tmp/pair-$label-$g.log" 2>&1 &
                   pids+=($!)
                 done
-                for g in 0 1 2 3 4 5 6 7; do wait "${pids[$g]}" || st=$?; done
+                for g in 0 1 2 3 4 5 6 7; do wait "${pids[$g]}" || st=$?; echo "FINISH $label secondary g=$g t=$(date +%s.%3N)"; done
                 echo "== $label (secondary, 8 cross-node pairs): exit $st"
                 [ "$st" -eq 0 ] || { echo "   FAIL: a pair exited $st"; tail -5 /tmp/pair-$label-*.log; return 1; }
                 for g in 0 1 2 3 4 5 6 7; do
