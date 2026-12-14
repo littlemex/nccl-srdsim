@@ -36,6 +36,16 @@
 # covers (4 KiB to 512 MiB, the same upper end test 6's size sweep uses) in one run per device count, so the curve
 # from latency-bound to bandwidth-bound is visible without a separate invocation per size.
 #
+# --mode MG (Multi GPU per proc): found necessary by actually running efa8 without it (results/
+# 20261214T120127Z-7-nixl-2node), which failed with nixlbench's own "Invalid total 16 for ASIO runtime -- supports
+# only 2". nixlbench's default mode, SG (Single GPU per proc), expects one process PER device (its
+# determineTotal(), benchmark/nixlbench/src/worker/worker.cpp, sets total=num_initiator_dev+num_target_dev and
+# assigns "initiator"/"target" by rank across that many separate processes/ranks), which is what ASIO's always-2
+# rendezvous cannot represent once num_initiator_dev/num_target_dev > 1; efa1 happened to pass only because
+# 1+1=2 by coincidence. MG keeps exactly 2 ranks (rank 0 = initiator, rank 1 = target) no matter how many devices
+# --device_list/--num_initiator_dev/--num_target_dev give one process to drive itself, which is what this test's
+# single nixlbench-per-host design actually wants and is compatible with ASIO's 2-party rule unconditionally.
+#
 # PASS: both nixlbench invocations (efa1, efa8) on both sides exit 0, nixlbench's own per-size result table is
 # captured (not judged: this is a transfer-size and device-count sweep, not a go/no-go on an absolute number), and
 # both Jobs complete. docs/eks-validation.md records and discusses the numbers, including a before/after comparison
@@ -122,7 +132,7 @@ spec:
                 echo "== $label: target, $n device(s): $devlist"
                 LD_LIBRARY_PATH=/opt/nixl/lib:/opt/srdsim-libfabric/lib NIXL_PLUGIN_DIR=/opt/nixl/lib/plugins \
                   /opt/nixl/bin/nixlbench --runtime_type ASIO --asio_address "$POD_IP" --asio_port 23456 \
-                  --backend LIBFABRIC --initiator_seg_type VRAM --target_seg_type VRAM \
+                  --backend LIBFABRIC --mode MG --initiator_seg_type VRAM --target_seg_type VRAM \
                   --device_list "$devlist" --num_initiator_dev "$n" --num_target_dev "$n" \
                   --start_block_size 65536 --max_block_size 536870912 --num_iter 50 --warmup_iter 10 \
                   > "/tmp/$label-target.log" 2>&1
@@ -223,7 +233,7 @@ spec:
                 echo "== $label: initiator, $n device(s): $devlist, target $target_ip:23456"
                 LD_LIBRARY_PATH=/opt/nixl/lib:/opt/srdsim-libfabric/lib NIXL_PLUGIN_DIR=/opt/nixl/lib/plugins \
                   /opt/nixl/bin/nixlbench --runtime_type ASIO --asio_address "$target_ip" --asio_port 23456 \
-                  --backend LIBFABRIC --initiator_seg_type VRAM --target_seg_type VRAM \
+                  --backend LIBFABRIC --mode MG --initiator_seg_type VRAM --target_seg_type VRAM \
                   --device_list "$devlist" --num_initiator_dev "$n" --num_target_dev "$n" \
                   --start_block_size 65536 --max_block_size 536870912 --num_iter 50 --warmup_iter 10 \
                   > "/tmp/$label-initiator.log" 2>&1
