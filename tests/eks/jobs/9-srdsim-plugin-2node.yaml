@@ -84,7 +84,8 @@ spec:
             - {name: NCCL_GIN_TYPE, value: "2"}
           volumeMounts:
             - {name: shm, mountPath: /dev/shm}
-            - {name: host-sys, mountPath: /host/sys, readOnly: true}
+            - {name: host-sys-class-ib, mountPath: /host/sys/class/infiniband, readOnly: true, recursiveReadOnly: Enabled}
+            - {name: host-sys-devices, mountPath: /host/sys/devices, readOnly: true, recursiveReadOnly: Enabled}
           command: ["/bin/bash", "-c"]
           args:
             - |
@@ -164,8 +165,10 @@ spec:
       volumes:
         - name: shm
           emptyDir: {medium: Memory, sizeLimit: 32Gi}
-        - name: host-sys
-          hostPath: {path: /sys, type: Directory}
+        - name: host-sys-class-ib
+          hostPath: {path: /sys/class/infiniband, type: Directory}
+        - name: host-sys-devices
+          hostPath: {path: /sys/devices, type: Directory}
 ---
 apiVersion: batch/v1
 kind: Job
@@ -208,7 +211,8 @@ spec:
             - {name: NCCL_GIN_TYPE, value: "2"}
           volumeMounts:
             - {name: shm, mountPath: /dev/shm}
-            - {name: host-sys, mountPath: /host/sys, readOnly: true}
+            - {name: host-sys-class-ib, mountPath: /host/sys/class/infiniband, readOnly: true, recursiveReadOnly: Enabled}
+            - {name: host-sys-devices, mountPath: /host/sys/devices, readOnly: true, recursiveReadOnly: Enabled}
           command: ["/bin/bash", "-c"]
           args:
             - |
@@ -282,5 +286,7 @@ spec:
       volumes:
         - name: shm
           emptyDir: {medium: Memory, sizeLimit: 32Gi}
-        - name: host-sys
-          hostPath: {path: /sys, type: Directory}
+        - name: host-sys-class-ib
+          hostPath: {path: /sys/class/infiniband, type: Directory}
+        - name: host-sys-devices
+          hostPath: {path: /sys/devices, type: Directory}
