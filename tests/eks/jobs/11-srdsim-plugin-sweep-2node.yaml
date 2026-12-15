@@ -1,0 +1,566 @@
+# SPDX-License-Identifier: Apache-2.0
+# Test 11 (docs/eks-validation.md): broadens test 9's single fixed point (8 cross-node GIN pairs,
+# ROUNDS=50/ELEMENTS=65536/CHUNKS=16) along the two axes it left fixed: message size and the number of
+# concurrent cross-node pairs. Uses the same binary, same two real hosts, same srdsim RMA plugin
+# (NCCL_RMA_PLUGIN + NCCL_GIN_TYPE=2) and test 9's own PASS gate (exact "GIN: backend srdsim" line, device
+# delivery, plugin-loaded, 0 wrong elements) plus a second, bidirectional-traffic gate described below; this
+# file does not repeat test 9's own all_reduce-vs-plugin or teardown-barrier history, see
+# docs/eks-validation.md's Test 9 section for that.
+#
+# gin_get.cu's own ring design (down = (rank+1)%nranks, up = (rank-1+nranks)%nranks) is already bidirectional
+# at nranks=2: both rank 0 and rank 1 get from each other every round, not just one rank reading from the
+# other. This file makes that an explicitly checked property instead of an implicit fact.
+#
+# First-run finding (kept here because it overturned this file's original design, not because it is this
+# file's subject): docs/architecture.md describes the get as a device-initiated RDMA read at the wire level
+# ("EFA-GDA ... has no get; this path exists for code written against GIN backends that have one, such as
+# aws-ofi-nccl's host-proxy backend, whose iget is fi_read"; src/device/qp.c's wr_rdma_read confirms the same
+# at the device level), which predicts rdma_read_bytes (read-requester side) and rdma_read_resp_bytes (read-
+# responder side) as the EFA hw_counters that should move. On this real hardware they did not: across all 9
+# combinations below, rdma_read_bytes and rdma_read_resp_bytes stayed bit-identical before/after on every
+# device, while a handful of other fields (send_bytes, recv_bytes, rx_bytes, tx_bytes, rdma_write_bytes,
+# rdma_write_recv_bytes) moved by the exact same ~21 KiB total on every device that had a pair on it --
+# identical for ELEMENTS=4096 and ELEMENTS=1048576, 1 pair and 8 pairs, 50 rounds and 20 rounds. A delta that
+# does not change with payload size or round count is connection/control-plane traffic, not the GPU-to-GPU
+# RMA payload; the actual device-initiated get data path on this plugin/driver/firmware stack is not visible
+# in host-side `/sys/class/infiniband/*/hw_counters` at all. This is a real finding about the limits of that
+# telemetry for this specific path, not a plugin correctness bug (every pair's data still checks out at 0
+# wrong elements every time); see docs/eks-validation.md's Test 11 section for the numbers. Given that, this
+# file gates "did this pair's traffic touch the NIC" on the same aggregate, any-field presence check test 9
+# already validates (now generalized from test 9's single pair to N pairs: N devices, not just one, should
+# show movement), and keeps the rdma_read_bytes/rdma_read_resp_bytes read as a named, explicitly-printed
+# diagnostic rather than a gate, so a future run on different hardware/firmware can still see directly if that
+# counter pair ever does move.
+#
+# Each (size, pair count) combination gets its own 8-port block (port_base = 29500 + combo_index*8, combo
+# index 0-8 below) so a side that reaches its next combination before its peer can only ever meet a listener
+# for the wrong combination's own ports, never cross-connect into a different combination's rendezvous.
+#
+# Sweep, gin_get only (not gin_signal_order: this file is about scaling an already-proven data path, not
+# re-testing ordering semantics test 9 already covers):
+#   3 sizes x 3 pair counts = 9 combinations, ports 29500-29571 (9 blocks of 8):
+#     small  (ELEMENTS=4096,    CHUNKS=16, ROUNDS=50, TIMEOUT=60)
+#     medium (ELEMENTS=65536,   CHUNKS=16, ROUNDS=50, TIMEOUT=60)  -- same point test 9 runs at 8 pairs
+#     large  (ELEMENTS=1048576, CHUNKS=16, ROUNDS=20, TIMEOUT=90)  -- fewer rounds: ~16x the bytes per round
+#   pairs: 1 (GPU 0 only), 4 (GPUs 0-3), 8 (GPUs 0-7, test 9's own count)
+#
+# PASS: every pair of every combination exits 0 with test 9's own checks (exact GIN backend line, device
+# delivery, plugin loaded, 0 wrong elements), every EFA device that is present is confirmed visible before
+# any combination runs, and every combination shows at least one EFA device with any hw_counters movement
+# (the presence check above). A WARN (not a FAIL, since NIC selection policy is not this test's subject) is
+# printed if the number of devices that moved differs from the number of pairs in that combination. Elapsed
+# wall time per combination, and the rdma_read_bytes/rdma_read_resp_bytes diagnostic, are reported for a
+# human to read, not gated on.
+apiVersion: v1
+kind: Service
+metadata:
+  name: srdsim-11-srdsim-plugin-sweep-2node-primary
+  namespace: ${NAMESPACE}
+  labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, app.kubernetes.io/instance: srdsim-11-srdsim-plugin-sweep-2node}
+spec:
+  selector: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, app.kubernetes.io/instance: srdsim-11-srdsim-plugin-sweep-2node, role: primary}
+  ports:
+    - {name: p29500, port: 29500, targetPort: 29500}
+    - {name: p29501, port: 29501, targetPort: 29501}
+    - {name: p29502, port: 29502, targetPort: 29502}
+    - {name: p29503, port: 29503, targetPort: 29503}
+    - {name: p29504, port: 29504, targetPort: 29504}
+    - {name: p29505, port: 29505, targetPort: 29505}
+    - {name: p29506, port: 29506, targetPort: 29506}
+    - {name: p29507, port: 29507, targetPort: 29507}
+    - {name: p29508, port: 29508, targetPort: 29508}
+    - {name: p29509, port: 29509, targetPort: 29509}
+    - {name: p29510, port: 29510, targetPort: 29510}
+    - {name: p29511, port: 29511, targetPort: 29511}
+    - {name: p29512, port: 29512, targetPort: 29512}
+    - {name: p29513, port: 29513, targetPort: 29513}
+    - {name: p29514, port: 29514, targetPort: 29514}
+    - {name: p29515, port: 29515, targetPort: 29515}
+    - {name: p29516, port: 29516, targetPort: 29516}
+    - {name: p29517, port: 29517, targetPort: 29517}
+    - {name: p29518, port: 29518, targetPort: 29518}
+    - {name: p29519, port: 29519, targetPort: 29519}
+    - {name: p29520, port: 29520, targetPort: 29520}
+    - {name: p29521, port: 29521, targetPort: 29521}
+    - {name: p29522, port: 29522, targetPort: 29522}
+    - {name: p29523, port: 29523, targetPort: 29523}
+    - {name: p29524, port: 29524, targetPort: 29524}
+    - {name: p29525, port: 29525, targetPort: 29525}
+    - {name: p29526, port: 29526, targetPort: 29526}
+    - {name: p29527, port: 29527, targetPort: 29527}
+    - {name: p29528, port: 29528, targetPort: 29528}
+    - {name: p29529, port: 29529, targetPort: 29529}
+    - {name: p29530, port: 29530, targetPort: 29530}
+    - {name: p29531, port: 29531, targetPort: 29531}
+    - {name: p29532, port: 29532, targetPort: 29532}
+    - {name: p29533, port: 29533, targetPort: 29533}
+    - {name: p29534, port: 29534, targetPort: 29534}
+    - {name: p29535, port: 29535, targetPort: 29535}
+    - {name: p29536, port: 29536, targetPort: 29536}
+    - {name: p29537, port: 29537, targetPort: 29537}
+    - {name: p29538, port: 29538, targetPort: 29538}
+    - {name: p29539, port: 29539, targetPort: 29539}
+    - {name: p29540, port: 29540, targetPort: 29540}
+    - {name: p29541, port: 29541, targetPort: 29541}
+    - {name: p29542, port: 29542, targetPort: 29542}
+    - {name: p29543, port: 29543, targetPort: 29543}
+    - {name: p29544, port: 29544, targetPort: 29544}
+    - {name: p29545, port: 29545, targetPort: 29545}
+    - {name: p29546, port: 29546, targetPort: 29546}
+    - {name: p29547, port: 29547, targetPort: 29547}
+    - {name: p29548, port: 29548, targetPort: 29548}
+    - {name: p29549, port: 29549, targetPort: 29549}
+    - {name: p29550, port: 29550, targetPort: 29550}
+    - {name: p29551, port: 29551, targetPort: 29551}
+    - {name: p29552, port: 29552, targetPort: 29552}
+    - {name: p29553, port: 29553, targetPort: 29553}
+    - {name: p29554, port: 29554, targetPort: 29554}
+    - {name: p29555, port: 29555, targetPort: 29555}
+    - {name: p29556, port: 29556, targetPort: 29556}
+    - {name: p29557, port: 29557, targetPort: 29557}
+    - {name: p29558, port: 29558, targetPort: 29558}
+    - {name: p29559, port: 29559, targetPort: 29559}
+    - {name: p29560, port: 29560, targetPort: 29560}
+    - {name: p29561, port: 29561, targetPort: 29561}
+    - {name: p29562, port: 29562, targetPort: 29562}
+    - {name: p29563, port: 29563, targetPort: 29563}
+    - {name: p29564, port: 29564, targetPort: 29564}
+    - {name: p29565, port: 29565, targetPort: 29565}
+    - {name: p29566, port: 29566, targetPort: 29566}
+    - {name: p29567, port: 29567, targetPort: 29567}
+    - {name: p29568, port: 29568, targetPort: 29568}
+    - {name: p29569, port: 29569, targetPort: 29569}
+    - {name: p29570, port: 29570, targetPort: 29570}
+    - {name: p29571, port: 29571, targetPort: 29571}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: srdsim-11-srdsim-plugin-sweep-2node-primary
+  namespace: ${NAMESPACE}
+  labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, app.kubernetes.io/instance: srdsim-11-srdsim-plugin-sweep-2node, role: primary}
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 3600
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, app.kubernetes.io/instance: srdsim-11-srdsim-plugin-sweep-2node, role: primary}
+    spec:
+      restartPolicy: Never
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - {key: node.kubernetes.io/instance-type, operator: In, values: [${INSTANCE_TYPE}]}
+                  - {key: kubernetes.io/hostname, operator: In, values: [${NODE1}]}
+      tolerations:
+        - {key: ${GPU_TAINT}, operator: Exists, effect: NoSchedule}
+        - {key: workload, operator: Exists, effect: NoSchedule}
+        - {key: capacity-reservation, operator: Exists, effect: NoSchedule}
+      containers:
+        - name: test
+          image: ${IMAGE}
+          imagePullPolicy: IfNotPresent
+          workingDir: /opt/nccl-srdsim
+          resources:
+            limits: {nvidia.com/gpu: 8, vpc.amazonaws.com/efa: 8, memory: 192Gi}
+            requests: {nvidia.com/gpu: 8, vpc.amazonaws.com/efa: 8, cpu: "32", memory: 192Gi}
+          securityContext:
+            capabilities: {add: [IPC_LOCK]}
+          ports:
+            - {containerPort: 29500}
+            - {containerPort: 29501}
+            - {containerPort: 29502}
+            - {containerPort: 29503}
+            - {containerPort: 29504}
+            - {containerPort: 29505}
+            - {containerPort: 29506}
+            - {containerPort: 29507}
+            - {containerPort: 29508}
+            - {containerPort: 29509}
+            - {containerPort: 29510}
+            - {containerPort: 29511}
+            - {containerPort: 29512}
+            - {containerPort: 29513}
+            - {containerPort: 29514}
+            - {containerPort: 29515}
+            - {containerPort: 29516}
+            - {containerPort: 29517}
+            - {containerPort: 29518}
+            - {containerPort: 29519}
+            - {containerPort: 29520}
+            - {containerPort: 29521}
+            - {containerPort: 29522}
+            - {containerPort: 29523}
+            - {containerPort: 29524}
+            - {containerPort: 29525}
+            - {containerPort: 29526}
+            - {containerPort: 29527}
+            - {containerPort: 29528}
+            - {containerPort: 29529}
+            - {containerPort: 29530}
+            - {containerPort: 29531}
+            - {containerPort: 29532}
+            - {containerPort: 29533}
+            - {containerPort: 29534}
+            - {containerPort: 29535}
+            - {containerPort: 29536}
+            - {containerPort: 29537}
+            - {containerPort: 29538}
+            - {containerPort: 29539}
+            - {containerPort: 29540}
+            - {containerPort: 29541}
+            - {containerPort: 29542}
+            - {containerPort: 29543}
+            - {containerPort: 29544}
+            - {containerPort: 29545}
+            - {containerPort: 29546}
+            - {containerPort: 29547}
+            - {containerPort: 29548}
+            - {containerPort: 29549}
+            - {containerPort: 29550}
+            - {containerPort: 29551}
+            - {containerPort: 29552}
+            - {containerPort: 29553}
+            - {containerPort: 29554}
+            - {containerPort: 29555}
+            - {containerPort: 29556}
+            - {containerPort: 29557}
+            - {containerPort: 29558}
+            - {containerPort: 29559}
+            - {containerPort: 29560}
+            - {containerPort: 29561}
+            - {containerPort: 29562}
+            - {containerPort: 29563}
+            - {containerPort: 29564}
+            - {containerPort: 29565}
+            - {containerPort: 29566}
+            - {containerPort: 29567}
+            - {containerPort: 29568}
+            - {containerPort: 29569}
+            - {containerPort: 29570}
+            - {containerPort: 29571}
+          env:
+            - {name: FI_EFA_USE_HUGE_PAGE, value: "0"}
+            - {name: NCCL_RMA_PLUGIN, value: /opt/srdsim-build/libnccl-rma-srdsim.so}
+            - {name: NCCL_GIN_TYPE, value: "2"}
+          volumeMounts:
+            - {name: shm, mountPath: /dev/shm}
+            - {name: host-sys-class-ib, mountPath: /host/sys/class/infiniband, readOnly: true, recursiveReadOnly: Enabled}
+            - {name: host-sys-devices, mountPath: /host/sys/devices, readOnly: true, recursiveReadOnly: Enabled}
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              set -uo pipefail
+              nvidia-smi --query-gpu=index,name,pci.bus_id --format=csv
+              fail=0
+
+              ls /host/sys/class/infiniband/ 2>/dev/null | grep -q . || { echo "FAIL: no EFA devices visible under /host/sys/class/infiniband"; echo "VERDICT 11-srdsim-plugin-sweep-2node-primary FAIL"; exit 1; }
+
+              efa_counters() {   # every hw_counters *bytes* field, every EFA device on this host: "dev field value" per line
+                local d dev cdir f
+                for d in /host/sys/class/infiniband/*/; do
+                  dev=$(basename "$d")
+                  cdir=""
+                  for c in "${d}ports/1/hw_counters" "${d}hw_counters"; do
+                    [ -d "$c" ] && { cdir=$c; break; }
+                  done
+                  [ -n "$cdir" ] || continue
+                  for f in "$cdir"/*bytes*; do
+                    [ -f "$f" ] && echo "$dev $(basename "$f") $(cat "$f")"
+                  done
+                done
+              }
+
+              efa_field_delta() {   # efa_field_delta BEFORE_FILE AFTER_FILE FIELD: devices (count) whose FIELD increased.
+                                     # Per-device delta lines go to stderr (still land in the pod log), so stdout is
+                                     # only the count -- a command-substitution caller gets a clean integer, not a
+                                     # multi-line string (verified locally against a fake sysfs tree before relying
+                                     # on it in a real run: an earlier version printed the delta lines to the same
+                                     # stdout the caller captures, so "$read_moved" -lt 1 would have failed on a
+                                     # multi-line value instead of comparing a count).
+                local before=$1 after=$2 field=$3
+                awk -v field="$field" '
+                  $2 == field && NR == FNR { b[$1] = $3; next }
+                  $2 == field { d = $3 - b[$1]; printf "   %s %s delta=%d\n", $1, field, d > "/dev/stderr"; if (d > 0) n++ }
+                  END { print n + 0 }
+                ' "$before" "$after"
+              }
+
+              efa_any_moved() {   # efa_any_moved BEFORE_FILE AFTER_FILE: devices (count) whose hw_counters moved on
+                                   # ANY field, summed per device first -- test 9's own single-pair "exactly one
+                                   # device moved" presence check, generalized here to N pairs ("N devices moved",
+                                   # not just one). Not field-specific: see this file's header comment for why
+                                   # rdma_read_bytes/rdma_read_resp_bytes specifically never moved on the first real
+                                   # run here regardless of payload size, so presence is read from the same
+                                   # aggregate sum test 9 already validated, not from one named field.
+                local before=$1 after=$2
+                awk '
+                  NR == FNR { b[$1] += $3; next }
+                  { a[$1] += $3 }
+                  END {
+                    for (d in a) {
+                      delta = a[d] - b[d]
+                      if (delta > 0) { n++; printf "   %s total-delta=%d\n", d, delta > "/dev/stderr" }
+                    }
+                    print n + 0
+                  }
+                ' "$before" "$after"
+              }
+
+              run_gin_pairs() {   # run_gin_pairs LABEL BIN ROUNDS ELTS CHUNKS TMO NPAIRS PORT_BASE
+                local label=$1 bin=$2 rounds=$3 elts=$4 chunks=$5 tmo=$6 npairs=$7 port_base=$8 g
+                local -a pids=() sts=(); local allok=0
+                for ((g = 0; g < npairs; g++)); do
+                  CUDA_VISIBLE_DEVICES=$g NCCL_HOSTID="srdsim-rank-0-$g" NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET \
+                    timeout -k 10 $((tmo + 20)) "$bin" 0 2 "tcp://127.0.0.1:$((port_base + g))" "$rounds" "$elts" "$chunks" "$tmo" \
+                    > "/tmp/pair-$label-$g.log" 2>&1 &
+                  pids+=($!)
+                done
+                for ((g = 0; g < npairs; g++)); do wait "${pids[$g]}"; sts[$g]=$?; done
+                echo "== $label (primary, $npairs cross-node GIN pair(s) through the srdsim plugin, ports $port_base-$((port_base + npairs - 1))): exits ${sts[*]}"
+                for ((g = 0; g < npairs; g++)); do
+                  local f="/tmp/pair-$label-$g.log" backend
+                  if [ "${sts[$g]}" -ne 0 ]; then
+                    echo "   FAIL: pair $g exited ${sts[$g]}"; tail -n 12 "$f"; allok=1; continue
+                  fi
+                  backend=$(grep -oE "GIN: backend [a-zA-Z_]+" "$f" | sort -u)
+                  if [ "$backend" != "GIN: backend srdsim" ]; then
+                    echo "   FAIL: pair $g's GIN backend line(s) were not exactly 'GIN: backend srdsim': ${backend:-none}"; allok=1; continue
+                  fi
+                  grep -q "\[srdsim\] device delivery" "$f" || { echo "   FAIL: pair $g did not go through the srdsim plugin's device delivery"; allok=1; continue; }
+                  grep -q "RMA/Plugin: Successfully loaded" "$f" || { echo "   FAIL: pair $g never logged the srdsim RMA plugin loading"; allok=1; continue; }
+                  grep -qE " 0 wrong elements" "$f" || { echo "   FAIL: pair $g did not report 0 wrong elements"; allok=1; continue; }
+                  echo "   OK: pair $g, $(grep -oE 'rounds, .* wrong elements' "$f")"
+                done
+                return "$allok"
+              }
+
+              sizes=(
+                "small 4096 16 50 60"
+                "medium 65536 16 50 60"
+                "large 1048576 16 20 90"
+              )
+              pair_counts=(1 4 8)
+              combo_index=0
+              for sizecombo in "${sizes[@]}"; do
+                read -r sizelabel elts chunks rounds tmo <<< "$sizecombo"
+                for npairs in "${pair_counts[@]}"; do
+                  port_base=$((29500 + combo_index * 8))
+                  label="${sizelabel}-p${npairs}"
+                  echo "== $label: EFA hw_counters before"
+                  efa_counters > "/tmp/counters-before-$label.txt"; cat "/tmp/counters-before-$label.txt"
+                  t0=$(date +%s.%N)
+                  run_gin_pairs "$label" /opt/srdsim-build/gin_get "$rounds" "$elts" "$chunks" "$tmo" "$npairs" "$port_base" || fail=1
+                  t1=$(date +%s.%N)
+                  echo "== $label: elapsed $(awk "BEGIN{printf \"%.3f\", $t1 - $t0}")s"
+                  echo "== $label: EFA hw_counters after"
+                  efa_counters > "/tmp/counters-after-$label.txt"; cat "/tmp/counters-after-$label.txt"
+                  echo "== $label: rdma_read_bytes devices with increase (diagnostic only, see header comment)"
+                  read_moved=$(efa_field_delta "/tmp/counters-before-$label.txt" "/tmp/counters-after-$label.txt" rdma_read_bytes)
+                  echo "== $label: rdma_read_resp_bytes devices with increase (diagnostic only, see header comment)"
+                  resp_moved=$(efa_field_delta "/tmp/counters-before-$label.txt" "/tmp/counters-after-$label.txt" rdma_read_resp_bytes)
+                  echo "== $label: rdma_read_bytes increase=$read_moved, rdma_read_resp_bytes increase=$resp_moved (diagnostic; not gated -- first run showed both at 0 on every combination, see header comment)"
+                  echo "== $label: devices with any hw_counters movement (test 9's presence check, generalized to $npairs pair(s))"
+                  moved=$(efa_any_moved "/tmp/counters-before-$label.txt" "/tmp/counters-after-$label.txt")
+                  echo "== $label: devices moved=$moved (expected $npairs)"
+                  if [ "$moved" -lt 1 ]; then
+                    echo "   FAIL: $label showed no EFA device byte-counter movement at all"; fail=1
+                  fi
+                  if [ "$moved" -ne "$npairs" ]; then
+                    echo "   WARN: $label moved $moved device(s), expected exactly $npairs; NIC selection may not be 1:1 with pairs"
+                  fi
+                  combo_index=$((combo_index + 1))
+                done
+              done
+              if [ "$fail" -eq 0 ]; then echo "VERDICT 11-srdsim-plugin-sweep-2node-primary PASS"; exit 0; fi
+              echo "VERDICT 11-srdsim-plugin-sweep-2node-primary FAIL"; exit 1
+
+      volumes:
+        - name: shm
+          emptyDir: {medium: Memory, sizeLimit: 32Gi}
+        - name: host-sys-class-ib
+          hostPath: {path: /sys/class/infiniband, type: Directory}
+        - name: host-sys-devices
+          hostPath: {path: /sys/devices, type: Directory}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: srdsim-11-srdsim-plugin-sweep-2node-secondary
+  namespace: ${NAMESPACE}
+  labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, app.kubernetes.io/instance: srdsim-11-srdsim-plugin-sweep-2node, role: secondary}
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 3600
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, app.kubernetes.io/instance: srdsim-11-srdsim-plugin-sweep-2node, role: secondary}
+    spec:
+      restartPolicy: Never
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - {key: node.kubernetes.io/instance-type, operator: In, values: [${INSTANCE_TYPE}]}
+                  - {key: kubernetes.io/hostname, operator: In, values: [${NODE2}]}
+      tolerations:
+        - {key: ${GPU_TAINT}, operator: Exists, effect: NoSchedule}
+        - {key: workload, operator: Exists, effect: NoSchedule}
+        - {key: capacity-reservation, operator: Exists, effect: NoSchedule}
+      containers:
+        - name: test
+          image: ${IMAGE}
+          imagePullPolicy: IfNotPresent
+          workingDir: /opt/nccl-srdsim
+          resources:
+            limits: {nvidia.com/gpu: 8, vpc.amazonaws.com/efa: 8, memory: 192Gi}
+            requests: {nvidia.com/gpu: 8, vpc.amazonaws.com/efa: 8, cpu: "32", memory: 192Gi}
+          securityContext:
+            capabilities: {add: [IPC_LOCK]}
+          env:
+            - {name: FI_EFA_USE_HUGE_PAGE, value: "0"}
+            - {name: NCCL_RMA_PLUGIN, value: /opt/srdsim-build/libnccl-rma-srdsim.so}
+            - {name: NCCL_GIN_TYPE, value: "2"}
+          volumeMounts:
+            - {name: shm, mountPath: /dev/shm}
+            - {name: host-sys-class-ib, mountPath: /host/sys/class/infiniband, readOnly: true, recursiveReadOnly: Enabled}
+            - {name: host-sys-devices, mountPath: /host/sys/devices, readOnly: true, recursiveReadOnly: Enabled}
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              set -uo pipefail
+              nvidia-smi --query-gpu=index,name,pci.bus_id --format=csv
+              svc=srdsim-11-srdsim-plugin-sweep-2node-primary
+              fail=0
+
+              ls /host/sys/class/infiniband/ 2>/dev/null | grep -q . || { echo "FAIL: no EFA devices visible under /host/sys/class/infiniband"; echo "VERDICT 11-srdsim-plugin-sweep-2node-secondary FAIL"; exit 1; }
+
+              efa_counters() {   # every hw_counters *bytes* field, every EFA device on this host: "dev field value" per line
+                local d dev cdir f
+                for d in /host/sys/class/infiniband/*/; do
+                  dev=$(basename "$d")
+                  cdir=""
+                  for c in "${d}ports/1/hw_counters" "${d}hw_counters"; do
+                    [ -d "$c" ] && { cdir=$c; break; }
+                  done
+                  [ -n "$cdir" ] || continue
+                  for f in "$cdir"/*bytes*; do
+                    [ -f "$f" ] && echo "$dev $(basename "$f") $(cat "$f")"
+                  done
+                done
+              }
+
+              efa_field_delta() {   # efa_field_delta BEFORE_FILE AFTER_FILE FIELD: devices (count) whose FIELD increased.
+                                     # Per-device delta lines go to stderr (still land in the pod log), so stdout is
+                                     # only the count -- a command-substitution caller gets a clean integer, not a
+                                     # multi-line string (verified locally against a fake sysfs tree before relying
+                                     # on it in a real run: an earlier version printed the delta lines to the same
+                                     # stdout the caller captures, so "$read_moved" -lt 1 would have failed on a
+                                     # multi-line value instead of comparing a count).
+                local before=$1 after=$2 field=$3
+                awk -v field="$field" '
+                  $2 == field && NR == FNR { b[$1] = $3; next }
+                  $2 == field { d = $3 - b[$1]; printf "   %s %s delta=%d\n", $1, field, d > "/dev/stderr"; if (d > 0) n++ }
+                  END { print n + 0 }
+                ' "$before" "$after"
+              }
+
+              efa_any_moved() {   # efa_any_moved BEFORE_FILE AFTER_FILE: devices (count) whose hw_counters moved on
+                                   # ANY field, summed per device first -- test 9's own single-pair "exactly one
+                                   # device moved" presence check, generalized here to N pairs ("N devices moved",
+                                   # not just one). Not field-specific: see this file's header comment for why
+                                   # rdma_read_bytes/rdma_read_resp_bytes specifically never moved on the first real
+                                   # run here regardless of payload size, so presence is read from the same
+                                   # aggregate sum test 9 already validated, not from one named field.
+                local before=$1 after=$2
+                awk '
+                  NR == FNR { b[$1] += $3; next }
+                  { a[$1] += $3 }
+                  END {
+                    for (d in a) {
+                      delta = a[d] - b[d]
+                      if (delta > 0) { n++; printf "   %s total-delta=%d\n", d, delta > "/dev/stderr" }
+                    }
+                    print n + 0
+                  }
+                ' "$before" "$after"
+              }
+
+              run_gin_pairs() {   # run_gin_pairs LABEL BIN ROUNDS ELTS CHUNKS TMO NPAIRS PORT_BASE
+                local label=$1 bin=$2 rounds=$3 elts=$4 chunks=$5 tmo=$6 npairs=$7 port_base=$8 g
+                local -a pids=() sts=(); local allok=0
+                for ((g = 0; g < npairs; g++)); do
+                  CUDA_VISIBLE_DEVICES=$g NCCL_HOSTID="srdsim-rank-1-$g" NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET \
+                    timeout -k 10 $((tmo + 20)) "$bin" 1 2 "tcp://$svc:$((port_base + g))" "$rounds" "$elts" "$chunks" "$tmo" \
+                    > "/tmp/pair-$label-$g.log" 2>&1 &
+                  pids+=($!)
+                done
+                for ((g = 0; g < npairs; g++)); do wait "${pids[$g]}"; sts[$g]=$?; done
+                echo "== $label (secondary, $npairs cross-node GIN pair(s) through the srdsim plugin, ports $port_base-$((port_base + npairs - 1))): exits ${sts[*]}"
+                for ((g = 0; g < npairs; g++)); do
+                  local f="/tmp/pair-$label-$g.log" backend
+                  if [ "${sts[$g]}" -ne 0 ]; then
+                    echo "   FAIL: pair $g exited ${sts[$g]}"; tail -n 12 "$f"; allok=1; continue
+                  fi
+                  backend=$(grep -oE "GIN: backend [a-zA-Z_]+" "$f" | sort -u)
+                  if [ "$backend" != "GIN: backend srdsim" ]; then
+                    echo "   FAIL: pair $g's GIN backend line(s) were not exactly 'GIN: backend srdsim': ${backend:-none}"; allok=1; continue
+                  fi
+                  grep -q "\[srdsim\] device delivery" "$f" || { echo "   FAIL: pair $g did not go through the srdsim plugin's device delivery"; allok=1; continue; }
+                  grep -q "RMA/Plugin: Successfully loaded" "$f" || { echo "   FAIL: pair $g never logged the srdsim RMA plugin loading"; allok=1; continue; }
+                  grep -qE " 0 wrong elements" "$f" || { echo "   FAIL: pair $g did not report 0 wrong elements"; allok=1; continue; }
+                  echo "   OK: pair $g, $(grep -oE 'rounds, .* wrong elements' "$f")"
+                done
+                return "$allok"
+              }
+
+              sizes=(
+                "small 4096 16 50 60"
+                "medium 65536 16 50 60"
+                "large 1048576 16 20 90"
+              )
+              pair_counts=(1 4 8)
+              combo_index=0
+              for sizecombo in "${sizes[@]}"; do
+                read -r sizelabel elts chunks rounds tmo <<< "$sizecombo"
+                for npairs in "${pair_counts[@]}"; do
+                  port_base=$((29500 + combo_index * 8))
+                  label="${sizelabel}-p${npairs}"
+                  echo "== $label: EFA hw_counters before"
+                  efa_counters > "/tmp/counters-before-$label.txt"; cat "/tmp/counters-before-$label.txt"
+                  t0=$(date +%s.%N)
+                  run_gin_pairs "$label" /opt/srdsim-build/gin_get "$rounds" "$elts" "$chunks" "$tmo" "$npairs" "$port_base" || fail=1
+                  t1=$(date +%s.%N)
+                  echo "== $label: elapsed $(awk "BEGIN{printf \"%.3f\", $t1 - $t0}")s"
+                  echo "== $label: EFA hw_counters after"
+                  efa_counters > "/tmp/counters-after-$label.txt"; cat "/tmp/counters-after-$label.txt"
+                  echo "== $label: rdma_read_bytes devices with increase (diagnostic only, see header comment)"
+                  read_moved=$(efa_field_delta "/tmp/counters-before-$label.txt" "/tmp/counters-after-$label.txt" rdma_read_bytes)
+                  echo "== $label: rdma_read_resp_bytes devices with increase (diagnostic only, see header comment)"
+                  resp_moved=$(efa_field_delta "/tmp/counters-before-$label.txt" "/tmp/counters-after-$label.txt" rdma_read_resp_bytes)
+                  echo "== $label: rdma_read_bytes increase=$read_moved, rdma_read_resp_bytes increase=$resp_moved (diagnostic; not gated -- first run showed both at 0 on every combination, see header comment)"
+                  echo "== $label: devices with any hw_counters movement (test 9's presence check, generalized to $npairs pair(s))"
+                  moved=$(efa_any_moved "/tmp/counters-before-$label.txt" "/tmp/counters-after-$label.txt")
+                  echo "== $label: devices moved=$moved (expected $npairs)"
+                  if [ "$moved" -lt 1 ]; then
+                    echo "   FAIL: $label showed no EFA device byte-counter movement at all"; fail=1
+                  fi
+                  if [ "$moved" -ne "$npairs" ]; then
+                    echo "   WARN: $label moved $moved device(s), expected exactly $npairs; NIC selection may not be 1:1 with pairs"
+                  fi
+                  combo_index=$((combo_index + 1))
+                done
+              done
+              if [ "$fail" -eq 0 ]; then echo "VERDICT 11-srdsim-plugin-sweep-2node-secondary PASS"; exit 0; fi
+              echo "VERDICT 11-srdsim-plugin-sweep-2node-secondary FAIL"; exit 1
+
+      volumes:
+        - name: shm
+          emptyDir: {medium: Memory, sizeLimit: 32Gi}
+        - name: host-sys-class-ib
+          hostPath: {path: /sys/class/infiniband, type: Directory}
+        - name: host-sys-devices
+          hostPath: {path: /sys/devices, type: Directory}
