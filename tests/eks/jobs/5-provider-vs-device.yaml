@@ -10,12 +10,25 @@
 # reads the byte counters of the one EFA device this pod was given (ports/1/hw_counters/*bytes*), so that which path
 # carried the data is measured, not inferred from the configuration.
 #
-# The counters are read from the host's sysfs, mounted read-only at /host/sys: the pod's own /sys belongs to its network
-# namespace, where the kernel shows each RDMA device as a compatibility copy without hw_counters, so every row would
-# read 0 bytes. A read-only view of sysfs is what this needs, not the host's network (which would also reach the node's
-# instance metadata and loopback services). A device with no byte counter to read is reported UNMEASURED and fails: a
-# missing counter is not 0. Every row must also have gone through the network plugin (NET/Libfabric): a row that fell
-# back to NCCL's socket transport moves no device bytes either, and would otherwise pass as a provider row.
+# The counters are read from the host's sysfs: the pod's own /sys belongs to its network namespace, where the kernel
+# shows each RDMA device as a compatibility copy without hw_counters, so every row would read 0 bytes. What this needs
+# is a read-only view of sysfs, not the host's network (which would also reach the node's instance metadata and
+# loopback services); and only two subtrees of it, /sys/class/infiniband and /sys/devices, not all of /sys, because
+# its other branches (/sys/fs/cgroup, /sys/kernel/debug, /sys/fs/bpf, /sys/kernel/tracing, /sys/firmware/efi/efivars
+# and more) are themselves separate mounts: binding all of /sys read-only still carries every one of them into the
+# container (a bind mount shows whatever is mounted under its source), but the readOnly flag on that single outer
+# bind does not propagate onto them, so each stays writable from inside the pod. Picking only /sys/class/infiniband
+# and /sys/devices avoids the problem a different way, by not selecting a source that has any of these separate
+# mounts under it: on the tested EKS node, none of its nine such mounts sat under /sys/class or /sys/devices
+# (`findmnt -R /sys`) -- an empirical property of that node's layout, not a guarantee for every node, which is why
+# both mounts also carry recursiveReadOnly: Enabled below, so a node that did have one would fail the pod rather
+# than silently expose a writable path. A device with no byte counter to read is reported UNMEASURED and fails: a
+# missing counter is not 0. Every row must also have gone through the network plugin (NET/Libfabric): a row that
+# fell back to NCCL's socket transport moves no device bytes either, and would otherwise pass as a provider row.
+#
+# Residual: /sys/devices also exposes this node's other tenants' host-side network interfaces (veth, ENI) and their
+# other EFA devices' hw_counters (traffic volume, not payload) -- a read-only, low-severity side channel accepted for
+# this test harness; recursiveReadOnly closes the write path, not this read one.
 #
 # PASS: every row finished with no wrong element on either rank; the device row moved at least ITERS x 8 MiB through the
 # device's counters; every provider row moved nothing through them. A provider row that silently fell back to the device
@@ -64,7 +77,8 @@ spec:
             - {name: FI_EFA_USE_HUGE_PAGE, value: "0"}
           volumeMounts:
             - {name: shm, mountPath: /dev/shm}
-            - {name: host-sys, mountPath: /host/sys, readOnly: true}
+            - {name: host-sys-class-ib, mountPath: /host/sys/class/infiniband, readOnly: true, recursiveReadOnly: Enabled}
+            - {name: host-sys-devices, mountPath: /host/sys/devices, readOnly: true, recursiveReadOnly: Enabled}
           command: ["/bin/bash", "-c"]
           args:
             - |
@@ -125,5 +139,7 @@ spec:
       volumes:
         - name: shm
           emptyDir: {medium: Memory, sizeLimit: 8Gi}
-        - name: host-sys
-          hostPath: {path: /sys, type: Directory}
+        - name: host-sys-class-ib
+          hostPath: {path: /sys/class/infiniband, type: Directory}
+        - name: host-sys-devices
+          hostPath: {path: /sys/devices, type: Directory}
