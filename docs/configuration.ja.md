@@ -102,3 +102,18 @@ libfabric プロバイダ (`libsrdsim-fi.so`、[プロバイダの説明](libfab
 | `SRDSIM_FI_CQ_DATA_EARLY` | `0` か `1`、`0` | `1` は、CQ データつき書き込みの相手側の完了を最後ではなく最初のチャンクで出す。EFA の保証をわざと破る、それに頼るコードのための陰性対照 |
 | `SRDSIM_FI_GUARD_CQ` | `0` か `1`、`1` | `1` のとき、ドメインの util オブジェクトは、使う側が求めた threading にかかわらずロックを取る。これで `FI_THREAD_COMPLETION` と `FI_THREAD_DOMAIN` でも完了キューが守られる。libfabric の util 層はこの 2 つのときロックを外し、直列化を使う側に負わせる。`0` は libfabric の選択をそのままにする。保証を確かめる試験に失敗する道を残すための負の対照。それ以外の値はログに出して `1` を使う |
 | `SRDSIM_FI_TRACE` | `0` か `1`、`0` | `1` にすると、libfabric プロバイダが出した操作、適用したフレーム、書いた完了の 1 件ごとに stderr へ 1 行書く |
+
+## device stand-in
+
+device stand-in (`libibverbs.so.1` と `libefa.so.1`。[その文書](device-stand-in.ja.md) を参照) が読む。これは rdma-core 自身のライブラリの代わりとなり、改変していない libfabric の efa provider を EFA デバイスの無いホストで動かす。上の `SRDSIM_MODE`・`SRDSIM_SEED`・`SRDSIM_CHUNK_BYTES` もここで読まれ、意味は device-stand-in.ja.md がこの部品について与えているものと同じ。
+
+| 変数 | 種類 | 既定 | 効果 |
+|---|---|---|---|
+| `SRDSIM_DEVICE_COUNT` | 個数 | `1` | `SRDSIM_DEVICE_PCI` が無いときに stand-in が報告する EFA デバイスの数 (最大 32) |
+| `SRDSIM_DEVICE_PCI` | リスト | `0000:00:10.0`, `0000:00:11.0`, ... | デバイスの PCI アドレスをカンマで区切って並べる。数もこれで決まる |
+| `SRDSIM_DEVICE_NAMES` | リスト | `srdsim0`, `srdsim1`, ... | デバイスの名前を、`SRDSIM_DEVICE_PCI` と同じ順にカンマで区切って並べる |
+| `SRDSIM_RUN_DIR` | パス | `/tmp/srdsim-EUID` | QP の socket を置くディレクトリ (79 バイトまで)。2 つのプロセスは同じディレクトリを使うときだけつながる |
+| `SRDSIM_EFA_DEVICE_CAPS` | ビットマスク | `profile.h` を参照 | stand-in が報告する efadv の capability ビット |
+| `SRDSIM_DEVICE_LOG` | フラグ | 無し | オブジェクトを作る・変える・消す verbs の呼び出しと、すべてのフレームを stderr に記録する |
+| `SRDSIM_DEVICE_STATS` | フラグ | 無し | デバイスの context を閉じるときに 1 行追記する: 扱ったフレームの数、同じ QP から同じ宛先への先の操作を追い越したフレームの数、順番を入れ替えて選んだ塊の数 |
+| `SRDSIM_DEVICE_TRACE` | フラグ | 無し | `tools/trace_check.py` がデバイスのモデルと照らし合わせる軌跡を書き出す |

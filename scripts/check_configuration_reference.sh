@@ -29,9 +29,11 @@ opaque=$(grep -vE "\\b($READERS)[[:space:]]*\\([[:space:]]*(\"SRDSIM_[A-Z0-9_]+\
 built=$(grep -rnE --include='*.cc' --include='*.c' --include='*.h' '"SRDSIM_"|"SRDSIM_[A-Z0-9_]*%' "$ROOT/src" \
         | grep -vE '^[^:]+:[0-9]+:[[:space:]]*(//|\*)' || true)
 # A full name in quotes that no read helper takes, for instance one passed to a helper this script does
-# not know.
+# not know. Excludes dlvsym()'s third argument, an ELF symbol-version string (SRDSIM_PRIVATE_1 in
+# src/device/efadv.c), not an environment variable: it has no resemblance to a read helper's call shape.
 quoted=$(grep -rhE --include='*.cc' --include='*.c' --include='*.h' '"SRDSIM_[A-Z0-9_]+"' "$ROOT/src" \
-         | grep -vE '^[[:space:]]*(//|\*)' | grep -oE '"SRDSIM_[A-Z0-9_]+"' | tr -d '"' | sort -u || true)
+         | grep -vE '^[[:space:]]*(//|\*)' | grep -vE 'dlvsym\(' \
+         | grep -oE '"SRDSIM_[A-Z0-9_]+"' | tr -d '"' | sort -u || true)
 if [ -z "$read_vars" ]; then
     echo "found no variables read; the patterns in this script no longer match" >&2
     exit 1

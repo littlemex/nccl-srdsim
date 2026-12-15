@@ -631,11 +631,15 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     needs: versions
-    env:
-      WORK: ${{ runner.temp }}/efa-device
-      LIBFABRIC_SRC: ${{ runner.temp }}/libfabric-src
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      # WORK and LIBFABRIC_SRC are under runner-temp: the "runner" context (unlike the plain $RUNNER_TEMP
+      # environment variable every step already has) is not available in a job's own `env:`, only in a
+      # step's; writing them to $GITHUB_ENV here makes them ordinary variables for every later step.
+      - name: Set WORK and LIBFABRIC_SRC
+        run: |
+          echo "WORK=$RUNNER_TEMP/efa-device" >> "$GITHUB_ENV"
+          echo "LIBFABRIC_SRC=$RUNNER_TEMP/libfabric-src" >> "$GITHUB_ENV"
       - name: Build libfabric, fabtests and the stand-in
         id: build
         env:
