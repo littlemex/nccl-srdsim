@@ -92,6 +92,17 @@ The provider carries a consumer's traffic correctly; it does not carry it at the
 
 The cost is per chunk, not the simulated jitter: removing the jitter at the default chunk size made it slower, not faster, while a 1 MiB chunk took the same transfer from 4.1 s to 6.5 ms. So for a test that moves data rather than one that checks orderings, raise `SRDSIM_CHUNK_BYTES`; a large chunk leaves fewer pieces to reorder, which is the thing the default size exists to produce.
 
+The same shape holds on a newer GPU/EFA generation. Measured on a p6-b200.48xlarge (B200, one real EFA device present, `tests/eks/jobs/5-provider-vs-device.yaml` on EKS), same aws-ofi-nccl v1.21.1 / `OFI_NCCL_PROTOCOL=RDMA` setup, one 8 MiB `all_reduce`, every row validated with no wrong values:
+
+| Through | Time | Bandwidth |
+|---|---|---|
+| The real EFA device | 0.69 ms | 12.2 GB/s |
+| This provider, defaults (8 KiB chunks, 200 us jitter) | 2.81 s | 0.003 GB/s |
+| This provider, `SRDSIM_FI_JITTER_US=0` and `SRDSIM_CHUNK_BYTES=1048576` | 9.18 ms | 0.91 GB/s |
+| The same, with `SRDSIM_MODE=inorder` | 7.68 ms | 1.09 GB/s |
+
+The device itself moved from 0.83 ms to 0.69 ms and the default-chunk provider path from 4.1 s to 2.81 s, both plausible generation-over-generation differences rather than a change in shape; the `SRDSIM_FI_JITTER_US=0`, 8 KiB-chunk row (no large-chunk override) was not re-run on this generation. The same one order of magnitude gap between "defaults" and "1 MiB chunk" is present on both generations, and is the point the table exists to make, not the absolute numbers.
+
 ## Testing
 
 `tests/fi/test_fi_provider.cc` reaches the provider through libfabric, with the hints aws-ofi-nccl and NIXL build, and expects the answers libfabric's efa provider gives for its RDM endpoint. CI runs it against a libfabric built with its own efa provider, checks that the provider is loaded only when it is named, and checks that the test fails against a copy of the provider that claims write-after-write ordering.

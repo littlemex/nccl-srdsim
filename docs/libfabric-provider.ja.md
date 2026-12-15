@@ -81,6 +81,17 @@ endpoint のオプションには、libfabric の `prov/efa/src/rdm/efa_rdm_ep_f
 
 費用はチャンクごとに掛かるもので、模擬した jitter ではない。既定のチャンク長で jitter を 0 にしても速くならず、むしろ遅くなった。一方チャンクを 1 MiB にすると同じ転送が 4.1 秒から 6.5 ms になった。したがって、順序を確かめる試験ではなくデータを動かす試験をしたいときは `SRDSIM_CHUNK_BYTES` を上げる。チャンクが大きいと入れ替わる断片が減るが、それは既定のチャンク長がわざと作っているものである。
 
+新しい GPU/EFA 世代でも同じ形になる。p6-b200.48xlarge (B200、本物の EFA デバイスが在る、EKS 上の `tests/eks/jobs/5-provider-vs-device.yaml`) で、同じ aws-ofi-nccl v1.21.1 / `OFI_NCCL_PROTOCOL=RDMA` 構成、8 MiB の `all_reduce` を 1 回流した。どの行も検証済みで誤った値は 0。
+
+| 経路 | 時間 | 帯域 |
+|---|---|---|
+| 本物の EFA デバイス | 0.69 ms | 12.2 GB/s |
+| この部品、既定 (8 KiB チャンク、jitter 200us) | 2.81 s | 0.003 GB/s |
+| この部品、`SRDSIM_FI_JITTER_US=0` と `SRDSIM_CHUNK_BYTES=1048576` | 9.18 ms | 0.91 GB/s |
+| 同じ設定で `SRDSIM_MODE=inorder` | 7.68 ms | 1.09 GB/s |
+
+デバイス自体は 0.83 ms から 0.69 ms、既定チャンクの部品経路は 4.1 秒から 2.81 秒になったが、これは形の変化ではなく世代差として妥当な範囲。`SRDSIM_FI_JITTER_US=0`、8 KiB チャンク (大チャンクへの変更なし) の行はこの世代では再実行していない。「既定」と「1 MiB チャンク」の間に 1 桁の差があるのは両世代で共通しており、この表が示したいのはその形であって絶対値ではない。
+
 ## テスト
 
 `tests/fi/test_fi_provider.cc` は、aws-ofi-nccl と NIXL が組む hints を使って libfabric を通してプロバイダに届き、libfabric の efa プロバイダが RDM endpoint について返すのと同じ答えを期待する。CI は、自前の efa プロバイダつきでビルドした libfabric に対してこれを流す。あわせて、名指ししたときだけプロバイダが読み込まれること、write-after-write の順序を名乗るように壊したプロバイダに対してテストが失敗することを確かめる。
