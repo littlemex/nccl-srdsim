@@ -102,3 +102,18 @@ Read by the libfabric provider (`libsrdsim-fi.so`, see [the provider's documenta
 | `SRDSIM_FI_CQ_DATA_EARLY` | `0` or `1` | `0` | `1` raises a write's remote completion with CQ data on its first chunk instead of its last, which breaks EFA's guarantee on purpose: the negative control for code that relies on it |
 | `SRDSIM_FI_GUARD_CQ` | `0` or `1` | `1` | `1` makes the domain's utility objects lock whatever threading the consumer asked for, so a completion queue stays guarded under `FI_THREAD_COMPLETION` and `FI_THREAD_DOMAIN`, where libfabric's utility layer would leave it unlocked and a consumer owes it serialisation of its own. `0` leaves libfabric's choice alone: the negative control, so that the test of the guarantee has a way to fail. Any other value is logged and `1` is used |
 | `SRDSIM_FI_TRACE` | `0` or `1` | `0` | `1` writes one line to stderr for every operation the libfabric provider submits, every frame it applies and every completion it writes |
+
+## Device stand-in
+
+Read by the device stand-in (`libibverbs.so.1` and `libefa.so.1`, see [its documentation](device-stand-in.md)), which takes the place of rdma-core's own libraries so an unmodified libfabric efa provider runs with no EFA device present. `SRDSIM_MODE`, `SRDSIM_SEED` and `SRDSIM_CHUNK_BYTES` above are also read here, with the meanings device-stand-in.md gives them for this component.
+
+| Variable | Type | Default | Effect |
+|---|---|---|---|
+| `SRDSIM_DEVICE_COUNT` | count | `1` | How many EFA devices the stand-in reports (at most 32), when `SRDSIM_DEVICE_PCI` is not set |
+| `SRDSIM_DEVICE_PCI` | list | `0000:00:10.0`, `0000:00:11.0`, ... | The devices' PCI addresses, comma separated; also sets how many there are |
+| `SRDSIM_DEVICE_NAMES` | list | `srdsim0`, `srdsim1`, ... | The devices' names, comma separated, in the same order as `SRDSIM_DEVICE_PCI` |
+| `SRDSIM_RUN_DIR` | path | `/tmp/srdsim-EUID` | The directory of the QP sockets, at most 79 bytes. Two processes reach each other only through the same one |
+| `SRDSIM_EFA_DEVICE_CAPS` | bitmask | see `profile.h` | The efadv device capability bits the stand-in reports |
+| `SRDSIM_DEVICE_LOG` | flag | unset | Logs the verbs calls that create, change or destroy objects, and every frame, to stderr |
+| `SRDSIM_DEVICE_STATS` | flag | unset | Appends one line per device context at close: frames handled, frames that overtook an earlier operation of the same QP to the same destination, and chunks drawn out of order |
+| `SRDSIM_DEVICE_TRACE` | flag | unset | Writes the trace `tools/trace_check.py` checks against the device model |
