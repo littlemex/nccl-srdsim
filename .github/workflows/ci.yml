@@ -669,6 +669,15 @@ jobs:
       - name: NIXL's EFA device choice
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: ./ci/nixl_topology.sh "$WORK/libfabric" "$WORK/nixl"
+      - name: NIXL two-agent transfer on the device stand-in
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          sudo apt-get install -y -q meson ninja-build
+          cmake -S . -B "$WORK/nixl-ctest-build" -DSRDSIM_BUILD_NIXL_DEVICE_TEST=ON \
+            -DSRDSIM_NIXL_LIBFABRIC="$WORK/libfabric" -DSRDSIM_NIXL_WORK="$WORK/nixl-two-agent" \
+            -DCMAKE_CXX_FLAGS=-Werror
+          cmake --build "$WORK/nixl-ctest-build" -j
+          ctest --test-dir "$WORK/nixl-ctest-build" -R '^two_agent_transfer_' --output-on-failure --verbose
 
   # The device stand-in's copies of libefa's completion statuses and their mapping, against rdma-core.
   libefa-contract:

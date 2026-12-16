@@ -393,3 +393,25 @@ sources = [
 checked_by = []
 unchecked = "No test aborts a send."
 srdsim = { status = "unverified", note = "Not yet established how the provider behaves here." }
+
+# ---- Consumer: NIXL's LIBFABRIC backend ------------------------------------------------------
+
+[[guarantee]]
+id = "EFA-NIXL-001"
+title = "NIXL's LIBFABRIC backend moves host memory between two agents through the efa provider"
+kind = "permits"
+statement = "On the efa fabric, with SHM transfer disabled, two NIXL agents in separate processes can register host memory, exchange metadata, and complete a WRITE or a READ transfer end to end through NIXL's LIBFABRIC backend and the efa provider, with the destination holding exactly the source's bytes."
+scope = { fabric = ["efa"], operations = ["write", "read"], when = ["FI_EFA_ENABLE_SHM_TRANSFER=0, so the two agents cannot fall back to shared memory between processes of one host"] }
+layer = "efa-provider"
+basis = "documented"
+basis_note = "NIXL's own README and source (ai-dynamo/nixl, utils/libfabric) document the LIBFABRIC backend as a libfabric client of the efa provider; this record does not claim anything about the device stand-in's own fidelity beyond what the device stand-in's checked_by entries below establish."
+sources = [
+  { source = "nixl", quote = "LibfabricBackend: LIBFABRIC provider-based backend using efa provider for RDMA operations" },
+]
+checked_by = [
+  "test:two_agent_transfer_pass",
+  "test:two_agent_transfer_no_standin",
+  "test:two_agent_transfer_escape",
+  "test:two_agent_transfer_corrupt",
+]
+srdsim = { status = "unverified", note = "hides-bugs candidate once the no-standin/escape/corrupt controls are confirmed to fail for the stated reason on CI and the real-hardware comparison is recorded (not yet run against real EFA hardware, so basis cannot yet be observed-on-hardware). Known blind spots once promoted: no efa-direct data path, no packet loss, one host's device stand-in only, and only the first of versions.env's NIXL_COMMITS (ci/nixl_topology.sh already covers all three for topology/rail selection, not for an actual data transfer)." }

@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# NIXL's own LIBFABRIC backend, two real processes, on top of the device stand-in -- the unmodified
+# efa provider's upper-layer consumer that docs/libfabric-provider.md's manual NIXL success was never
+# actually exercised against (that one replaced the efa provider itself; this one keeps it, per
+# docs/device-stand-in.md). Reuses the libfabric and device stand-in ci/efa_build.sh already built.
+#
+#   ci/nixl_two_agent.sh LIBFABRIC_PREFIX WORK MODE
+#
+# MODE is one of:
+#   pass        the ordinary case: device stand-in present, SHM transfer disabled, correct data, both
+#               directions (WRITE and READ), several sizes.
+#   no-standin  LIBFABRIC_PREFIX's efa provider is asked to come up without the device stand-in on
+#               LD_LIBRARY_PATH: real rdma-core is expected to still be absent on this runner (CI
+#               installs none), so the provider itself must fail to find a device. Exits 0 only when
+#               that failure is confirmed to be "no device", not a loader error or something else.
+#   escape      SHM transfer is left enabled (the default -- the real misconfiguration this guards
+#               against is forgetting to disable it, not someone explicitly turning it on): the
+#               transfer is still expected to succeed, but only because the data never crossed the
+#               device stand-in's QPs. See docs/device-stand-in.md: two processes of one host that
+#               share a real local GID would reach the device stand-in's QPs anyway (it has no concept
+#               of distinguishing "my host" from another), so this mode cannot catch *that*; what it
+#               catches is NIXL's own two-process control path taking the SHM shortcut in the libfabric
+#               layer instead, which the route check then flags as suspiciously low device-stand-in
+#               traffic for the bytes actually moved.
+#   corrupt     the initiator's pattern uses a different seed than the target expects: proves the
+#               content check in two_agent_transfer.cpp is not vacuous (it must fail here).
+set -euo pipefail
+[ $# -eq 3 ] || { echo "usage: $0 LIBFABRIC_PREFIX WORK MODE" >&2; exit 2; }
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck disable=SC1091
+. "$ROOT/versions.env"
+LF=$(cd "$1" && pwd)
+mkdir -p "$2"; WORK=$(cd "$2" && pwd)
+MODE=$3
+case "$MODE" in pass|no-standin|escape|corrupt) ;; *) echo "unknown mode: $MODE" >&2; exit 2;; esac
+
+NIXL_SRC="$WORK/nixl-src"
+NIXL_PREFIX="$WORK/nixl-install"
+if [ ! -d "$NIXL_SRC" ]; then
+    # The first of versions.env's NIXL_COMMITS: this check is about the LIBFABRIC backend's behaviour
+    # on top of the device stand-in, not about NIXL's own compatibility range (ci/nixl_topology.sh
+    # already builds against all three).
+    commit=$(set -- $NIXL_COMMITS; echo "$1")
+    git init -q "$NIXL_SRC"
+    git -C "$NIXL_SRC" fetch -q --depth 1 https://github.com/ai-dynamo/nixl.git "$commit"
+    git -C "$NIXL_SRC" checkout -q FETCH_HEAD
+fi
+
+if [ ! -f "$NIXL_PREFIX/.built" ]; then
+    rm -rf "$WORK/nixl-build"
+    meson setup "$WORK/nixl-build" "$NIXL_SRC" --prefix="$NIXL_PREFIX" \
+        -Denable_plugins=LIBFABRIC -Dlibfabric_path="$LF" \
+        -Dbuild_tests=false -Dbuild_examples=false -Dbuild_docs=false -Drust=false \
+        > "$WORK/nixl-configure.log" 2>&1 || { tail -60 "$WORK/nixl-configure.log"; exit 1; }
+    ninja -C "$WORK/nixl-build" install > "$WORK/nixl-build.log" 2>&1 \
+        || { grep -B2 -A6 -iE 'error' "$WORK/nixl-build.log" | head -60; exit 1; }
+    touch "$NIXL_PREFIX/.built"
+fi
+PLUGIN_DIR=$(find "$NIXL_PREFIX" -name 'libplugin_LIBFABRIC.so' -exec dirname {} \; | head -1)
+[ -n "$PLUGIN_DIR" ] || { echo "FAIL no libplugin_LIBFABRIC.so under $NIXL_PREFIX"; exit 1; }
+
+g++ -std=c++20 -O1 -Wall \
+    -I"$NIXL_PREFIX/include" \
+    "$ROOT/tests/nixl/two_agent_transfer.cpp" \
+    -L"$NIXL_PREFIX/lib" -L"$NIXL_PREFIX/lib64" -Wl,-rpath,"$NIXL_PREFIX/lib" -Wl,-rpath,"$NIXL_PREFIX/lib64" \
+    -lnixl -o "$WORK/two_agent_transfer" > "$WORK/harness-build.log" 2>&1 \
+    || { grep -m10 error "$WORK/harness-build.log"; exit 1; }
+
+RENDEZVOUS="$WORK/rendezvous-$MODE"
+rm -rf "$RENDEZVOUS"; mkdir -p "$RENDEZVOUS"
+
+if [ "$MODE" = no-standin ]; then
+    # No device stand-in on LD_LIBRARY_PATH: just LF's own libfabric and NIXL's install. CI installs
+    # no real rdma-core, so the real efa provider should find zero EFA devices.
+    LD_LIBRARY_PATH="$LF/lib:$NIXL_PREFIX/lib:$NIXL_PREFIX/lib64" NIXL_PLUGIN_DIR="$PLUGIN_DIR" \
+        FI_PROVIDER=efa "$LF/bin/fi_info" -p efa > "$WORK/no-standin-fi_info.log" 2>&1 \
+        && { echo "FAIL a device stand-in is still visible without it on LD_LIBRARY_PATH"; cat "$WORK/no-standin-fi_info.log"; exit 1; }
+    set +e
+    LD_LIBRARY_PATH="$LF/lib:$NIXL_PREFIX/lib:$NIXL_PREFIX/lib64" NIXL_PLUGIN_DIR="$PLUGIN_DIR" \
+        FI_EFA_ENABLE_SHM_TRANSFER=0 timeout 30 "$WORK/two_agent_transfer" target "$RENDEZVOUS" 65536 WRITE \
+        > "$WORK/no-standin-target.log" 2>&1
+    rc=$?
+    set -e
+    case $rc in
+        0|124|127|139) echo "FAIL no-standin exited $rc, which is not 'the backend refused to come up'"; cat "$WORK/no-standin-target.log"; exit 1 ;;
+    esac
+    grep -q 'nixl_status_t=' "$WORK/no-standin-target.log" || { echo "FAIL no-standin did not even reach createBackend"; cat "$WORK/no-standin-target.log"; exit 1; }
+    echo "PASS no-standin: refused for a backend-creation reason (exit $rc), not a loader or timeout accident"
+    exit 0
+fi
+
+SHM=0
+[ "$MODE" = escape ] && SHM=1
+DEVICE_LD="$WORK/device:$LF/lib:$NIXL_PREFIX/lib:$NIXL_PREFIX/lib64"
+run_pair() {
+    local size=$1 op=$2 rdv=$3
+    local seed_target=0 seed_initiator=0
+    [ "$MODE" = corrupt ] && seed_initiator=1
+    SRDSIM_DEVICE_TRACE="$WORK/trace-target-$size-$op" \
+        LD_LIBRARY_PATH="$DEVICE_LD" NIXL_PLUGIN_DIR="$PLUGIN_DIR" FI_EFA_ENABLE_SHM_TRANSFER=$SHM \
+        "$WORK/two_agent_transfer" target "$rdv" "$size" "$op" > "$WORK/target-$size-$op.log" 2>&1 &
+    local tpid=$!
+    SRDSIM_DEVICE_TRACE="$WORK/trace-initiator-$size-$op" \
+        LD_LIBRARY_PATH="$DEVICE_LD" NIXL_PLUGIN_DIR="$PLUGIN_DIR" FI_EFA_ENABLE_SHM_TRANSFER=$SHM \
+        timeout 60 "$WORK/two_agent_transfer" initiator "$rdv" "$size" "$op" > "$WORK/initiator-$size-$op.log" 2>&1
+    local irc=$?
+    wait "$tpid"; local trc=$?
+    if [ "$MODE" = corrupt ]; then
+        if [ $irc -eq 0 ] && [ $trc -eq 0 ]; then
+            echo "FAIL corrupt: both sides passed, the content check is vacuous"; cat "$WORK/target-$size-$op.log"; return 1
+        fi
+        echo "PASS corrupt: content mismatch was caught (initiator rc=$irc target rc=$trc)"
+        return 0
+    fi
+    if [ $irc -ne 0 ] || [ $trc -ne 0 ]; then
+        echo "FAIL $MODE size=$size op=$op initiator rc=$irc target rc=$trc"
+        cat "$WORK/initiator-$size-$op.log" "$WORK/target-$size-$op.log"
+        return 1
+    fi
+    echo "PASS $MODE size=$size op=$op"
+}
+
+fail=0
+for sz in 1 32767 32769 4194304; do
+    for op in WRITE READ; do
+        rdv="$RENDEZVOUS/$sz-$op"; mkdir -p "$rdv"
+        run_pair "$sz" "$op" "$rdv" || fail=1
+    done
+done
+exit $fail

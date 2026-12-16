@@ -1,0 +1,254 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Two real NIXL agents, two real processes (separate address spaces -- a transfer that only checks
+ * its own process's view of memory would pass even if the layer underneath ignored the remote key
+ * entirely and just memcpy'd locally), moving host memory through NIXL's LIBFABRIC backend.
+ *
+ *   two_agent_transfer ROLE RENDEZVOUS_DIR SIZE OP
+ *
+ * ROLE is "initiator" or "target". RENDEZVOUS_DIR holds each side's metadata blob (getLocalMD),
+ * exchanged by writing to a temp file and renaming into place -- no listener thread, no port, no
+ * ordering race between the two sides starting (Fable 5.2's design review, round 2: sendLocalMD/
+ * fetchRemoteMD's listen thread needs a port, which two agents on one CI runner can collide on, and
+ * races if the initiator reaches the target before its listener is up). SIZE is the transfer size in
+ * bytes. OP is "WRITE" or "READ".
+ *
+ * The initiator's buffer is filled with a position-dependent pattern bracketed by canary words before
+ * and after it, and the target's buffer is pre-filled with the complement of that pattern (never the
+ * same bytes the transfer is supposed to produce), so a transfer that silently did nothing, or that
+ * only moved part of the range, is caught by the exact content check -- not just an exit code.
+ */
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <memory>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <fcntl.h>
+#include <unistd.h>
+
+#include "nixl.h"
+#include "nixl_descriptors.h"
+#include "nixl_params.h"
+
+namespace {
+
+constexpr uint32_t kCanary = 0xC0FFEE42u;
+constexpr int kCanaryWords = 4; // words before and after the payload, each side's own allocation
+
+[[noreturn]] void
+die(const std::string &where, nixl_status_t st) {
+    std::cerr << "FAIL " << where << " nixl_status_t=" << st << "\n";
+    std::exit(1);
+}
+
+void
+check(bool ok, const std::string &what) {
+    if (!ok) {
+        std::cerr << "FAIL " << what << "\n";
+        std::exit(1);
+    }
+}
+
+// Position-dependent so a transfer that landed shifted, truncated, or byte-swapped is caught, not
+// just one that did nothing.
+uint8_t
+patternByte(size_t i) {
+    return static_cast<uint8_t>((i * 2654435761u) >> 3);
+}
+
+// Writes str to path atomically from this process's point of view: a reader that opens `path` either
+// does not find it yet, or finds the whole content (rename is atomic on the same filesystem).
+void
+atomicWrite(const std::string &path, const std::string &content) {
+    std::string tmp = path + ".tmp";
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        check(static_cast<bool>(f), "open " + tmp + " for write");
+        f.write(content.data(), static_cast<std::streamsize>(content.size()));
+        check(static_cast<bool>(f), "write " + tmp);
+    }
+    check(::rename(tmp.c_str(), path.c_str()) == 0, "rename " + tmp + " -> " + path);
+}
+
+std::string
+waitAndRead(const std::string &path, int timeoutS) {
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeoutS);
+    for (;;) {
+        std::ifstream f(path, std::ios::binary);
+        if (f) {
+            std::ostringstream ss;
+            ss << f.rdbuf();
+            return ss.str();
+        }
+        check(std::chrono::steady_clock::now() < deadline, "timed out waiting for " + path);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+}
+
+struct Buffer {
+    std::unique_ptr<uint8_t[]> mem;
+    uint8_t *payload; // kCanaryWords*4 bytes in from mem.get()
+    size_t size;
+
+    explicit Buffer(size_t n) : size(n) {
+        size_t total = n + 2 * kCanaryWords * sizeof(uint32_t);
+        mem = std::make_unique<uint8_t[]>(total);
+        payload = mem.get() + kCanaryWords * sizeof(uint32_t);
+    }
+
+    size_t
+    total() const {
+        return size + 2 * kCanaryWords * sizeof(uint32_t);
+    }
+
+    void
+    markCanaries() {
+        auto *front = reinterpret_cast<uint32_t *>(mem.get());
+        auto *back = reinterpret_cast<uint32_t *>(payload + size);
+        for (int i = 0; i < kCanaryWords; i++) {
+            front[i] = kCanary;
+            back[i] = kCanary;
+        }
+    }
+
+    void
+    checkCanaries(const std::string &who) const {
+        auto *front = reinterpret_cast<const uint32_t *>(mem.get());
+        auto *back = reinterpret_cast<const uint32_t *>(payload + size);
+        for (int i = 0; i < kCanaryWords; i++) {
+            check(front[i] == kCanary, who + " front canary " + std::to_string(i) + " was overwritten");
+            check(back[i] == kCanary, who + " back canary " + std::to_string(i) + " was overwritten");
+        }
+    }
+};
+
+} // namespace
+
+int
+main(int argc, char **argv) {
+    if (argc != 5) {
+        std::cerr << "usage: " << argv[0] << " initiator|target RENDEZVOUS_DIR SIZE WRITE|READ\n";
+        return 2;
+    }
+    const std::string role = argv[1];
+    const std::string dir = argv[2];
+    const size_t size = std::stoul(argv[3]);
+    const std::string op_name = argv[4];
+    const bool initiator = (role == "initiator");
+    const std::string self_name = initiator ? "initiator" : "target";
+    const std::string peer_name = initiator ? "target" : "initiator";
+
+    nixlAgentConfig cfg(/*useProgThread=*/true);
+    nixlAgent agent(self_name, cfg);
+
+    nixl_b_params_t params;
+    nixl_mem_list_t mems;
+    nixl_status_t st = agent.getPluginParams("LIBFABRIC", mems, params);
+    if (st != NIXL_SUCCESS) {
+        // The no-standin control's expected failure: with the device stand-in's libibverbs/libefa
+        // removed, the real efa provider sees no EFA devices, and the plugin that depends on finding
+        // one refuses to come up. Printed for the orchestrator to grep on a stable, numeric signal
+        // rather than a log string that may read differently release to release.
+        die("getPluginParams", st);
+    }
+    nixlBackendH *backend = nullptr;
+    st = agent.createBackend("LIBFABRIC", params, backend);
+    if (st != NIXL_SUCCESS) {
+        die("createBackend", st);
+    }
+    std::cout << self_name << ": createBackend LIBFABRIC nixl_status_t=" << st << " (NIXL_SUCCESS)\n";
+
+    nixl_opt_args_t extra;
+    extra.backends.push_back(backend);
+
+    Buffer buf(size);
+    if (initiator) {
+        for (size_t i = 0; i < size; i++) buf.payload[i] = patternByte(i);
+    } else {
+        for (size_t i = 0; i < size; i++) buf.payload[i] = static_cast<uint8_t>(~patternByte(i));
+    }
+    buf.markCanaries();
+
+    nixl_reg_dlist_t reg(DRAM_SEG);
+    reg.addDesc(nixlBlobDesc(reinterpret_cast<uintptr_t>(buf.mem.get()), buf.total(), 0, ""));
+    check(agent.registerMem(reg, &extra) == NIXL_SUCCESS, self_name + " registerMem");
+
+    // Metadata exchange: both sides write their own, then wait for and load the peer's. No ordering
+    // requirement between the two processes starting.
+    nixl_blob_t local_md;
+    check(agent.getLocalMD(local_md) == NIXL_SUCCESS, self_name + " getLocalMD");
+    atomicWrite(dir + "/" + self_name + ".md", local_md);
+    nixl_blob_t remote_md = waitAndRead(dir + "/" + peer_name + ".md", 120);
+    std::string remote_agent;
+    check(agent.loadRemoteMD(remote_md, remote_agent) == NIXL_SUCCESS, self_name + " loadRemoteMD");
+
+    // loadRemoteMD only loads the peer's backend connection info, not its buffer's address: that is a
+    // separate, ordinary fact (the peer's own virtual address, meaningless to resolve without the MD
+    // above, but still just a number) that each side also exchanges through the rendezvous directory,
+    // the same way nixl_test.cpp's two-thread test gets it from the notification it has the target send.
+    atomicWrite(dir + "/" + self_name + ".addr", std::to_string(reinterpret_cast<uintptr_t>(buf.mem.get())));
+    uintptr_t remote_addr = std::stoull(waitAndRead(dir + "/" + peer_name + ".addr", 120));
+
+    nixl_xfer_op_t op = (op_name == "READ") ? NIXL_READ : NIXL_WRITE;
+    // One side drives the transfer: WRITE is driven by the initiator (it pushes its pattern into the
+    // target), READ is also driven by the initiator (it pulls the target's buffer into its own), so
+    // the initiator always calls createXferReq/postXferReq and the target only waits.
+    nixl_xfer_dlist_t local_side = reg.trim();
+
+    // The remote side's descriptor list names the peer's actual buffer address (from remote_addr, not
+    // this process's own pointer); NIXL resolves it against remote_agent's loaded metadata to find the
+    // matching registration and its rkey.
+    nixl_reg_dlist_t remote_view(DRAM_SEG);
+    remote_view.addDesc(nixlBlobDesc(remote_addr, buf.total(), 0, ""));
+    nixl_xfer_dlist_t remote_side = remote_view.trim();
+
+    if (initiator) {
+        nixlXferReqH *req = nullptr;
+        nixl_status_t rc;
+        do {
+            rc = agent.createXferReq(op, local_side, remote_side, remote_agent, req, &extra);
+        } while (rc == NIXL_ERR_NOT_FOUND);
+        if (rc != NIXL_SUCCESS) die("createXferReq", rc);
+        rc = agent.postXferReq(req);
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        while (rc != NIXL_SUCCESS) {
+            rc = agent.getXferStatus(req);
+            if (rc < 0) die("getXferStatus", rc);
+            check(std::chrono::steady_clock::now() < deadline, "transfer timed out");
+        }
+        agent.releaseXferReq(req);
+        if (op == NIXL_READ) {
+            // The initiator's own buffer now holds what it pulled; check it immediately, before telling
+            // the target to look (avoids a race on who checks first).
+            for (size_t i = 0; i < size; i++)
+                check(buf.payload[i] == static_cast<uint8_t>(~patternByte(i)), "initiator READ payload mismatch");
+        }
+        buf.checkCanaries(self_name);
+        atomicWrite(dir + "/done." + self_name, "1");
+        waitAndRead(dir + "/done." + peer_name, 120);
+    } else {
+        // The target only waits: for WRITE, the payload lands here; for READ, nothing changes here.
+        waitAndRead(dir + "/done." + peer_name, 120); // wait for initiator to post+complete first
+        if (op == NIXL_WRITE) {
+            for (size_t i = 0; i < size; i++)
+                check(buf.payload[i] == patternByte(i), "target WRITE payload mismatch");
+        }
+        buf.checkCanaries(self_name);
+        atomicWrite(dir + "/done." + self_name, "1");
+    }
+
+    agent.deregisterMem(reg, &extra);
+    std::cout << self_name << ": PASS size=" << size << " op=" << op_name << "\n";
+    return 0;
+}
