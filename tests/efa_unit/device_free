@@ -22,3 +22,14 @@ test_efa_mr_ofi_to_ibv_access_remote_read_write_read_only_supported
 test_efa_mr_ofi_to_ibv_access_all_flags_supported
 test_efa_mr_ofi_to_ibv_access_all_flags_not_supported
 test_efa_mr_ofi_to_ibv_access_relaxed_ordering
+# test_efa_device_construct_error_handling only skips when ibv_get_device_list() itself returns NULL
+# (allocation failure, or ibverbs_init() failure); a host with zero RDMA devices and no allocation
+# failure gets a valid, non-NULL, zero-length list instead (rdma-core's ibv_get_device_list:
+# calloc(num_devices + 1, ...) with num_devices=0 still succeeds), so the test does not skip there --
+# it reads ibv_device_list[0], which is that list's NULL terminator, passes it to
+# efa_device_construct_gid(&efa_device, NULL), and the mocked efadv_query_device error path leaves the
+# zero-initialized efa_device's ibv_ctx/rdm_info/dgram_info NULL either way, so the asserts hold and the
+# test passes. Confirmed on real CI (run 49731995592, v2.7.0/9011331): this is the only test beyond the
+# 21 above that the stand-in-free negative control finds passing, for this reason rather than a device
+# having been found.
+test_efa_device_construct_error_handling

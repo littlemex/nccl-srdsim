@@ -175,3 +175,40 @@ if(SRDSIM_BUILD_FI_TEST)
   set_tests_properties(fi_transfer_writedata_early PROPERTIES TIMEOUT 180 ENVIRONMENT SRDSIM_FI_CQ_DATA_EARLY=1
                        WILL_FAIL TRUE)
 endif()
+
+# NIXL's own LIBFABRIC backend, two real agents, on top of the device stand-in (not the libfabric
+# provider above: this keeps the real efa provider and replaces only src/device, per
+# docs/device-stand-in.md). ci/nixl_two_agent.sh does the (cached, one-time) NIXL build and drives the
+# two processes itself -- it needs libfabric built with --enable-efa=yes against the device stand-in
+# (what ci/efa_build.sh produces), which this project does not build -- so these tests just wrap that
+# script, the same way SRDSIM_BUILD_FI_EFA_TEST's real-hardware test is opt-in and not part of the
+# plain ctest run.
+option(SRDSIM_BUILD_NIXL_DEVICE_TEST "wrap ci/nixl_two_agent.sh's modes as ctest tests" OFF)
+if(SRDSIM_BUILD_NIXL_DEVICE_TEST)
+  if(NOT SRDSIM_NIXL_LIBFABRIC)
+    message(FATAL_ERROR "set SRDSIM_NIXL_LIBFABRIC to the libfabric prefix ci/efa_build.sh built (its lib/ holds libfabric.so, its bin/ holds fi_info)")
+  endif()
+  if(NOT SRDSIM_NIXL_WORK)
+    set(SRDSIM_NIXL_WORK "${CMAKE_BINARY_DIR}/nixl-work")
+  endif()
+  enable_testing()
+  # Four literal add_test calls, not a foreach over a derived name: tools/spec.py's ctest_names()
+  # scans this file's text for add_test(NAME <literal>, and only expands a foreach whose test name
+  # contains the loop variable itself (${mode}, not a renamed ${mode_name}) -- see its docstring.
+  add_test(NAME two_agent_transfer_pass
+           COMMAND ${CMAKE_SOURCE_DIR}/ci/nixl_two_agent.sh ${SRDSIM_NIXL_LIBFABRIC} ${SRDSIM_NIXL_WORK} pass)
+  add_test(NAME two_agent_transfer_no_standin
+           COMMAND ${CMAKE_SOURCE_DIR}/ci/nixl_two_agent.sh ${SRDSIM_NIXL_LIBFABRIC} ${SRDSIM_NIXL_WORK} no-standin)
+  add_test(NAME two_agent_transfer_escape
+           COMMAND ${CMAKE_SOURCE_DIR}/ci/nixl_two_agent.sh ${SRDSIM_NIXL_LIBFABRIC} ${SRDSIM_NIXL_WORK} escape)
+  add_test(NAME two_agent_transfer_corrupt
+           COMMAND ${CMAKE_SOURCE_DIR}/ci/nixl_two_agent.sh ${SRDSIM_NIXL_LIBFABRIC} ${SRDSIM_NIXL_WORK} corrupt)
+  set_tests_properties(two_agent_transfer_pass two_agent_transfer_no_standin
+                        two_agent_transfer_escape two_agent_transfer_corrupt
+                        PROPERTIES TIMEOUT 1200)
+  # The build is shared and cached (ci/nixl_two_agent.sh's own .built sentinel); still, ctest may run
+  # tests in parallel, and two processes racing the same meson build directory would corrupt it.
+  set_tests_properties(two_agent_transfer_pass two_agent_transfer_no_standin
+                        two_agent_transfer_escape two_agent_transfer_corrupt
+                        PROPERTIES RESOURCE_LOCK nixl_two_agent_build)
+endif()

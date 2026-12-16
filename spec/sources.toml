@@ -36,6 +36,12 @@ version = "NCCL v2.32.6-1"
 url = "https://raw.githubusercontent.com/NVIDIA/nccl/ad2d192c1f279aefcaf340f67e07880b65a1116b/plugins/rma/README.md"
 view = "https://github.com/NVIDIA/nccl/blob/ad2d192c1f279aefcaf340f67e07880b65a1116b/plugins/rma/README.md"
 
+[sources.nixl_libfabric]
+title = "NIXL's LIBFABRIC plugin README"
+version = "ai-dynamo/nixl 05e4243f5ed305a245912361ace20ba354ec0808"
+url = "https://raw.githubusercontent.com/ai-dynamo/nixl/05e4243f5ed305a245912361ace20ba354ec0808/src/plugins/libfabric/README.md"
+view = "https://github.com/ai-dynamo/nixl/blob/05e4243f5ed305a245912361ace20ba354ec0808/src/plugins/libfabric/README.md"
+
 [sources.fi_domain]
 title = "fi_domain(3)"
 version = "libfabric v2.7.0"
