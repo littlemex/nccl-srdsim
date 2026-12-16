@@ -68,10 +68,14 @@ check(bool ok, const std::string &what) {
 }
 
 // Position-dependent so a transfer that landed shifted, truncated, or byte-swapped is caught, not
-// just one that did nothing. seed==0 reproduces the original, unseeded stream exactly.
+// just one that did nothing. seed==0 reproduces the original, unseeded stream exactly. The seed is
+// folded in AFTER the shift, not before: XOR-then-shift would throw seed's low bits away (>>3 discards
+// exactly the bits a small seed like 1 would set), making two different small seeds produce identical
+// bytes at every position -- ci/nixl_two_agent.sh's "corrupt" mode found this on real CI (run
+// 49722620902: both sides still passed with seed_initiator=1 vs seed_target=0, the check never failing).
 uint8_t
 patternByte(size_t i, uint32_t seed) {
-    return static_cast<uint8_t>(((i * 2654435761u) ^ seed) >> 3);
+    return static_cast<uint8_t>(((i * 2654435761u) >> 3) ^ seed);
 }
 
 // Writes str to path atomically from this process's point of view: a reader that opens `path` either
