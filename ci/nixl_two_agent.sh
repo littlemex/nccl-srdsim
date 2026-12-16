@@ -60,10 +60,20 @@ fi
 PLUGIN_DIR=$(find "$NIXL_PREFIX" -name 'libplugin_LIBFABRIC.so' -exec dirname {} \; | head -1)
 [ -n "$PLUGIN_DIR" ] || { echo "FAIL no libplugin_LIBFABRIC.so under $NIXL_PREFIX"; exit 1; }
 
+# Where meson actually put the installed .so files: Debian/Ubuntu's multiarch layout puts most of them
+# under lib/<triplet>/ rather than plain lib/ or lib64/ (confirmed on ubuntu-24.04's x86_64-linux-gnu), and
+# a couple (libcore.so, libpull.so) stay directly under lib/ -- so every directory holding a .so, not a
+# guessed pair of names, is what both the link line and the run-time rpath need.
+LIBDIRS=$(find "$NIXL_PREFIX" -name '*.so*' -exec dirname {} \; | sort -u)
+[ -n "$LIBDIRS" ] || { echo "FAIL no .so files installed under $NIXL_PREFIX"; exit 1; }
+LFLAGS=""
+for d in $LIBDIRS; do LFLAGS="$LFLAGS -L$d -Wl,-rpath,$d"; done
+
+# shellcheck disable=SC2086
 g++ -std=c++20 -O1 -Wall \
     -I"$NIXL_PREFIX/include" \
     "$ROOT/tests/nixl/two_agent_transfer.cpp" \
-    -L"$NIXL_PREFIX/lib" -L"$NIXL_PREFIX/lib64" -Wl,-rpath,"$NIXL_PREFIX/lib" -Wl,-rpath,"$NIXL_PREFIX/lib64" \
+    $LFLAGS \
     -lnixl -o "$WORK/two_agent_transfer" > "$WORK/harness-build.log" 2>&1 \
     || { echo "FAIL building the harness; installed libs under $NIXL_PREFIX:"; \
          find "$NIXL_PREFIX" -name '*.so*' -o -name '*.a'; tail -60 "$WORK/harness-build.log"; exit 1; }
