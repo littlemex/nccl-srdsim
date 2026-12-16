@@ -38,6 +38,19 @@ mkdir -p "$2"; WORK=$(cd "$2" && pwd)
 MODE=$3
 case "$MODE" in pass|no-standin|escape|corrupt) ;; *) echo "unknown mode: $MODE" >&2; exit 2;; esac
 
+# The device stand-in ci/efa_build.sh already built, as this file's header says -- not a fresh one of
+# this script's own: ci/efa_build.sh builds libfabric and the stand-in as siblings (WORK/libfabric,
+# WORK/device), and LIBFABRIC_PREFIX ($1) is that WORK/libfabric, so the stand-in is its parent's
+# device/. Every mode but no-standin needs this; getting it wrong was never visible as "file not found"
+# because DEVICE_LD below just silently fell through to whatever real libibverbs/libefa the apt
+# packages installed, zero devices and all -- which happens to fail with exactly the same "No network
+# devices found" that a missing profile would, so two unrelated fixes (b732ad2's hwloc layout, this
+# file's numa_preload.so) chased that symptom for two CI rounds (runs 49731995592, 49733654226) before
+# a diagnostic round (49735559428, now removed) caught `ldd` answering libibverbs.so.1/libefa.so.1 from
+# /lib/x86_64-linux-gnu instead of $DEVICE/device, and `find "$WORK/device"` saying no such directory.
+DEVICE="$(dirname "$LF")/device"
+[ -d "$DEVICE" ] || { echo "FAIL no device stand-in at $DEVICE (expected a sibling of LIBFABRIC_PREFIX, built by ci/efa_build.sh)"; exit 1; }
+
 NIXL_SRC="$WORK/nixl-src"
 NIXL_PREFIX="$WORK/nixl-install"
 if [ ! -d "$NIXL_SRC" ]; then
@@ -160,7 +173,7 @@ SRDSIM_DEVICE_NAMES=$(hx --device-names "$PROFILE")
 
 SHM=0
 [ "$MODE" = escape ] && SHM=1
-DEVICE_LD="$WORK/device:$LF/lib:$NIXL_PREFIX/lib:$NIXL_PREFIX/lib64"
+DEVICE_LD="$DEVICE:$LF/lib:$NIXL_PREFIX/lib:$NIXL_PREFIX/lib64"
 run_pair() {
     local size=$1 op=$2 rdv=$3
     local seed_target=0 seed_initiator=0
@@ -192,32 +205,6 @@ run_pair() {
     fi
     echo "PASS $MODE size=$size op=$op"
 }
-
-# DIAGNOSTIC (temporary, nccl-srdsim#90): b732ad2's hwloc layout and the numa_preload.so above did not
-# change this harness's createBackend failure at all (real CI, run 49733654226, identical "No network
-# devices found" from the same generic, pre-hwloc fi_getinfo probe in discoverProviderWithDevices()) --
-# so whatever is different between this harness and the ones that do find the device stand-in's EFA
-# devices (ci/efa_fabtests.sh's fabtests, ci/nixl_topology.sh's standalone harnesses, both of which get
-# the identical "$WORK/device:$LF/lib" at the front of LD_LIBRARY_PATH) must be in how the LIBFABRIC
-# plugin dlopen's its own dependencies, not in the profile or the NUMA layout. Printed unconditionally
-# so real CI (not reading the source further) says which shared object actually answers for
-# libibverbs.so.1/libefa.so in this process, and whether NIXL_PLUGIN_DIR's own libs carry an RPATH that
-# bypasses LD_LIBRARY_PATH -- to be removed once that is known and the real fix lands.
-echo "DIAGNOSTIC ldd of the plugin:"
-LD_LIBRARY_PATH="$DEVICE_LD" ldd "$PLUGIN_DIR/libplugin_LIBFABRIC.so" || true
-echo "DIAGNOSTIC readelf -d of the plugin (RPATH/RUNPATH):"
-readelf -d "$PLUGIN_DIR/libplugin_LIBFABRIC.so" | grep -iE 'rpath|runpath' || echo "(none)"
-echo "DIAGNOSTIC readelf -d of libfabric.so (RPATH/RUNPATH):"
-readelf -d "$LF/lib/libfabric.so" | grep -iE 'rpath|runpath' || echo "(none)"
-echo "DIAGNOSTIC which libibverbs/libefa the stand-in provides, and LD_LIBRARY_PATH's resolution of them:"
-find "$WORK/device" -name '*.so*'
-mkdir -p "$WORK/diag-rdv"
-LD_LIBRARY_PATH="$DEVICE_LD" LD_DEBUG=libs LD_DEBUG_OUTPUT="$WORK/lddebug" \
-    SRDSIM_DEVICE_PCI="$SRDSIM_DEVICE_PCI" SRDSIM_DEVICE_NAMES="$SRDSIM_DEVICE_NAMES" \
-    NIXL_PLUGIN_DIR="$PLUGIN_DIR" FI_PROVIDER=efa timeout 5 "$WORK/two_agent_transfer" target "$WORK/diag-rdv" 1 WRITE 0 \
-    > "$WORK/diag-target.log" 2>&1 || true
-cat "$WORK/diag-target.log"
-grep -iE 'ibverbs|libefa|calling init|trying file=' "$WORK"/lddebug.* | grep -iE 'ibverbs|libefa' | head -40
 
 fail=0
 for sz in 1 32767 32769 4194304; do
