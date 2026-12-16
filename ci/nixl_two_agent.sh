@@ -176,9 +176,19 @@ if [ "$MODE" = no-standin ]; then
     # rdma-core, so fi_info confirms zero EFA devices are visible this way (cheap sanity check, kept as a
     # hard precondition below).
     NOSTANDIN_LD="$LF/lib:$NIXL_LD"
+    # fi_info is expected to exit non-zero here (ENODATA, no EFA devices without the stand-in): under
+    # this script's set -e, a standalone command left to fail would abort the whole script right here,
+    # silently, before fi_rc=$? is ever reached or anything is echoed -- exactly what happened on real
+    # CI (run 49774071548: two_agent_transfer_no_standin failed in 1.62s with no output at all). The
+    # original form avoided this by making fi_info the left side of an && list, which set -e does not
+    # trigger on; set +e/set -e around the single command keeps that same immunity while still capturing
+    # $? for the two checks below (fable-5.2 review of this PR, round 2 -- introduced by this round's own
+    # B1 fix, caught by actually running it rather than only reading it).
+    set +e
     LD_LIBRARY_PATH="$NOSTANDIN_LD" NIXL_PLUGIN_DIR="$PLUGIN_DIR" \
         FI_PROVIDER=efa "$LF/bin/fi_info" -p efa > "$WORK/no-standin-fi_info.log" 2>&1
     fi_rc=$?
+    set -e
     # "fi_info exited non-zero" alone does not distinguish "no EFA devices found" (ENODATA, the expected
     # signal -- this investigation's own real-EFA runs reproduced exactly this shape, fi_getinfo() ret=-61
     # "No data available", for a genuinely missing/mismatched provider) from a loader error (a decoy or
