@@ -99,13 +99,20 @@ if [ "$MODE" = no-standin ]; then
     # The control that actually distinguishes "the stand-in is doing something" from "nothing checked
     # here" is whether a full two-agent transfer completes without it, not whether construction fails;
     # a timeout (rc=124) is as valid a "did not come up" signal as an explicit error, just slower.
+    # FI_PROVIDER=efa on the harness itself, not only on the fi_info sanity check above: without it,
+    # NIXL's own fi_getinfo call is free to return (and actually did return, on real CI: run
+    # 49722620902, both roles PASS with no device and no real EFA hardware) libfabric's unrelated
+    # built-in "shm" provider for same-host communication, which has nothing to do with efa and makes
+    # this control pass for the wrong reason. The sanity check above already proved the efa provider
+    # itself finds nothing without the stand-in; this forces NIXL to be restricted to that same efa
+    # provider instead of silently falling through to a different one.
     rdv="$RENDEZVOUS/probe"; mkdir -p "$rdv"
     set +e
-    LD_LIBRARY_PATH="$NOSTANDIN_LD" NIXL_PLUGIN_DIR="$PLUGIN_DIR" \
+    LD_LIBRARY_PATH="$NOSTANDIN_LD" NIXL_PLUGIN_DIR="$PLUGIN_DIR" FI_PROVIDER=efa \
         FI_EFA_ENABLE_SHM_TRANSFER=0 timeout 20 "$WORK/two_agent_transfer" target "$rdv" 65536 WRITE 0 \
         > "$WORK/no-standin-target.log" 2>&1 &
     tpid=$!
-    LD_LIBRARY_PATH="$NOSTANDIN_LD" NIXL_PLUGIN_DIR="$PLUGIN_DIR" \
+    LD_LIBRARY_PATH="$NOSTANDIN_LD" NIXL_PLUGIN_DIR="$PLUGIN_DIR" FI_PROVIDER=efa \
         FI_EFA_ENABLE_SHM_TRANSFER=0 timeout 20 "$WORK/two_agent_transfer" initiator "$rdv" 65536 WRITE 0 \
         > "$WORK/no-standin-initiator.log" 2>&1
     irc=$?
@@ -127,12 +134,16 @@ run_pair() {
     local size=$1 op=$2 rdv=$3
     local seed_target=0 seed_initiator=0
     [ "$MODE" = corrupt ] && seed_initiator=1
+    # FI_PROVIDER=efa: without it, NIXL's fi_getinfo is free to return libfabric's unrelated, always-
+    # available "shm" provider for this same-host pair instead of efa (confirmed happening in
+    # two_agent_transfer_no_standin on real CI, run 49722620902, before this was added there too) --
+    # which would make this whole suite pass without ever exercising the device stand-in at all.
     SRDSIM_DEVICE_TRACE="$WORK/trace-target-$size-$op" \
-        LD_LIBRARY_PATH="$DEVICE_LD" NIXL_PLUGIN_DIR="$PLUGIN_DIR" FI_EFA_ENABLE_SHM_TRANSFER=$SHM \
+        LD_LIBRARY_PATH="$DEVICE_LD" NIXL_PLUGIN_DIR="$PLUGIN_DIR" FI_PROVIDER=efa FI_EFA_ENABLE_SHM_TRANSFER=$SHM \
         "$WORK/two_agent_transfer" target "$rdv" "$size" "$op" "$seed_target" > "$WORK/target-$size-$op.log" 2>&1 &
     local tpid=$!
     SRDSIM_DEVICE_TRACE="$WORK/trace-initiator-$size-$op" \
-        LD_LIBRARY_PATH="$DEVICE_LD" NIXL_PLUGIN_DIR="$PLUGIN_DIR" FI_EFA_ENABLE_SHM_TRANSFER=$SHM \
+        LD_LIBRARY_PATH="$DEVICE_LD" NIXL_PLUGIN_DIR="$PLUGIN_DIR" FI_PROVIDER=efa FI_EFA_ENABLE_SHM_TRANSFER=$SHM \
         timeout 60 "$WORK/two_agent_transfer" initiator "$rdv" "$size" "$op" "$seed_initiator" > "$WORK/initiator-$size-$op.log" 2>&1
     local irc=$?
     wait "$tpid"; local trc=$?
