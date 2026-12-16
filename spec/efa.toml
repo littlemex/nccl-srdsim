@@ -406,7 +406,7 @@ layer = "efa-provider"
 basis = "documented"
 basis_note = "NIXL's own README and source (ai-dynamo/nixl, utils/libfabric) document the LIBFABRIC backend as a libfabric client of the efa provider; this record does not claim anything about the device stand-in's own fidelity beyond what the device stand-in's checked_by entries below establish."
 sources = [
-  { source = "nixl", quote = "LibfabricBackend: LIBFABRIC provider-based backend using efa provider for RDMA operations" },
+  { source = "nixl_libfabric", quote = "This plugin provides a high-performance RDMA backend for NIXL using the OpenFabrics Interfaces (OFI) Libfabric library." },
 ]
 checked_by = [
   "test:two_agent_transfer_pass",

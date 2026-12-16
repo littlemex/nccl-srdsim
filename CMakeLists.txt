@@ -192,12 +192,20 @@ if(SRDSIM_BUILD_NIXL_DEVICE_TEST)
     set(SRDSIM_NIXL_WORK "${CMAKE_BINARY_DIR}/nixl-work")
   endif()
   enable_testing()
-  foreach(mode IN ITEMS pass no-standin escape corrupt)
-    string(REPLACE "-" "_" mode_name "${mode}")
-    add_test(NAME two_agent_transfer_${mode_name}
-             COMMAND ${CMAKE_SOURCE_DIR}/ci/nixl_two_agent.sh ${SRDSIM_NIXL_LIBFABRIC} ${SRDSIM_NIXL_WORK} ${mode})
-    set_tests_properties(two_agent_transfer_${mode_name} PROPERTIES TIMEOUT 1200)
-  endforeach()
+  # Four literal add_test calls, not a foreach over a derived name: tools/spec.py's ctest_names()
+  # scans this file's text for add_test(NAME <literal>, and only expands a foreach whose test name
+  # contains the loop variable itself (${mode}, not a renamed ${mode_name}) -- see its docstring.
+  add_test(NAME two_agent_transfer_pass
+           COMMAND ${CMAKE_SOURCE_DIR}/ci/nixl_two_agent.sh ${SRDSIM_NIXL_LIBFABRIC} ${SRDSIM_NIXL_WORK} pass)
+  add_test(NAME two_agent_transfer_no_standin
+           COMMAND ${CMAKE_SOURCE_DIR}/ci/nixl_two_agent.sh ${SRDSIM_NIXL_LIBFABRIC} ${SRDSIM_NIXL_WORK} no-standin)
+  add_test(NAME two_agent_transfer_escape
+           COMMAND ${CMAKE_SOURCE_DIR}/ci/nixl_two_agent.sh ${SRDSIM_NIXL_LIBFABRIC} ${SRDSIM_NIXL_WORK} escape)
+  add_test(NAME two_agent_transfer_corrupt
+           COMMAND ${CMAKE_SOURCE_DIR}/ci/nixl_two_agent.sh ${SRDSIM_NIXL_LIBFABRIC} ${SRDSIM_NIXL_WORK} corrupt)
+  set_tests_properties(two_agent_transfer_pass two_agent_transfer_no_standin
+                        two_agent_transfer_escape two_agent_transfer_corrupt
+                        PROPERTIES TIMEOUT 1200)
   # The build is shared and cached (ci/nixl_two_agent.sh's own .built sentinel); still, ctest may run
   # tests in parallel, and two processes racing the same meson build directory would corrupt it.
   set_tests_properties(two_agent_transfer_pass two_agent_transfer_no_standin
