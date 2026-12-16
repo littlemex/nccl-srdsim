@@ -17,15 +17,15 @@
 #               visible, so backend construction is not the negative control; the full two-agent
 #               transfer not completing is. Exits 0 when the pair does not both succeed (an explicit
 #               failure or a timeout), 1 when they do.
-#   escape      SHM transfer is left enabled (the default -- the real misconfiguration this guards
-#               against is forgetting to disable it, not someone explicitly turning it on): the
-#               transfer is still expected to succeed, but only because the data never crossed the
+#   escape      SHM transfer is explicitly enabled, matching its default (the real misconfiguration
+#               this guards against is forgetting to disable it, not someone explicitly turning it on):
+#               the transfer is still expected to succeed, but only because the data never crossed the
 #               device stand-in's QPs. See docs/device-stand-in.md: two processes of one host that
 #               share a real local GID would reach the device stand-in's QPs anyway (it has no concept
 #               of distinguishing "my host" from another), so this mode cannot catch *that*; what it
 #               catches is NIXL's own two-process control path taking the SHM shortcut in the libfabric
-#               layer instead, which the route check then flags as suspiciously low device-stand-in
-#               traffic for the bytes actually moved.
+#               layer instead, which the route check then flags as zero device-stand-in traffic for a
+#               write that moved real bytes.
 #   corrupt     the initiator's pattern uses a different seed than the target expects: proves the
 #               content check in two_agent_transfer.cpp is not vacuous (it must fail here).
 set -euo pipefail
@@ -105,6 +105,24 @@ cc -O1 -fPIC -shared -o "$WORK/numa_preload.so" "$ROOT/tests/nixl/numa_preload.c
     > "$WORK/numa-preload-build.log" 2>&1 \
     || { echo "FAIL building numa_preload.so"; cat "$WORK/numa-preload-build.log"; exit 1; }
 
+DEVICE_LD="$DEVICE:$LF/lib:$NIXL_PREFIX/lib:$NIXL_PREFIX/lib64"
+
+# $DEVICE existing (checked above) is necessary but not sufficient for the harness to actually load the
+# stand-in's libibverbs.so.1/libefa.so.1 (ci/efa_build.sh builds them at exactly those sonames, see
+# src/device/Makefile) instead of whatever apt installed system-wide: an empty $DEVICE, or one with a
+# wrong soname, would pass that check and still silently fall through, exactly how this file's header
+# comment says the real bug hid for two CI rounds before a temporary ldd diagnostic caught it. Promote
+# that diagnostic into a standing assertion instead of leaving it as a directory-existence check alone.
+# Every mode but no-standin wants these two libraries to resolve under $DEVICE; no-standin's whole point
+# is that they resolve somewhere else (checked separately, in that branch, below).
+if [ "$MODE" != no-standin ]; then
+    resolved=$(LD_LIBRARY_PATH="$DEVICE_LD" ldd "$WORK/two_agent_transfer")
+    for lib in libibverbs.so.1 libefa.so.1; do
+        echo "$resolved" | grep -qE "^[[:space:]]*$lib => $DEVICE/" \
+            || { echo "FAIL $lib did not resolve under $DEVICE with LD_LIBRARY_PATH=$DEVICE_LD:"; echo "$resolved"; exit 1; }
+    done
+fi
+
 RENDEZVOUS="$WORK/rendezvous-$MODE"
 rm -rf "$RENDEZVOUS"; mkdir -p "$RENDEZVOUS"
 
@@ -173,7 +191,6 @@ SRDSIM_DEVICE_NAMES=$(hx --device-names "$PROFILE")
 
 SHM=0
 [ "$MODE" = escape ] && SHM=1
-DEVICE_LD="$DEVICE:$LF/lib:$NIXL_PREFIX/lib:$NIXL_PREFIX/lib64"
 
 # The route check (nccl-srdsim#90): each pair below already writes SRDSIM_DEVICE_TRACE, but nothing ever
 # read it back. tools/trace_check.py replays a trace through models/device/SrdDevice.tla and needs both
@@ -237,16 +254,21 @@ route_check() {
 run_pair() {
     local size=$1 op=$2 rdv=$3
     local seed_target=0 seed_initiator=0
-    local trace="$WORK/trace-$size-$op"
+    local trace="$WORK/trace-$MODE-$size-$op"
     rm -f "$trace"
     [ "$MODE" = corrupt ] && seed_initiator=1
     # FI_PROVIDER=efa: without it, NIXL's fi_getinfo is free to return libfabric's unrelated, always-
     # available "shm" provider for this same-host pair instead of efa (confirmed happening in
     # two_agent_transfer_no_standin on real CI, run 49722620902, before this was added there too) --
     # which would make this whole suite pass without ever exercising the device stand-in at all.
+    # Both sides get the same 60s outer timeout: the done-file reorder in two_agent_transfer.cpp (the
+    # corrupt-mode WRITE hang this PR also fixed) only bounds how long a peer waits for a done signal
+    # that a check() failure used to withhold; a process that dies or hangs before it ever reaches that
+    # signal (registerMem, the metadata exchange, createXferReq) is a different failure with no done
+    # file at all, and only the target side had no outer bound against that until now.
     SRDSIM_DEVICE_TRACE="$trace" LD_PRELOAD="$WORK/numa_preload.so" \
         LD_LIBRARY_PATH="$DEVICE_LD" NIXL_PLUGIN_DIR="$PLUGIN_DIR" FI_PROVIDER=efa FI_EFA_ENABLE_SHM_TRANSFER=$SHM \
-        "$WORK/two_agent_transfer" target "$rdv" "$size" "$op" "$seed_target" > "$WORK/target-$size-$op.log" 2>&1 &
+        timeout 60 "$WORK/two_agent_transfer" target "$rdv" "$size" "$op" "$seed_target" > "$WORK/target-$size-$op.log" 2>&1 &
     local tpid=$!
     SRDSIM_DEVICE_TRACE="$trace" LD_PRELOAD="$WORK/numa_preload.so" \
         LD_LIBRARY_PATH="$DEVICE_LD" NIXL_PLUGIN_DIR="$PLUGIN_DIR" FI_PROVIDER=efa FI_EFA_ENABLE_SHM_TRANSFER=$SHM \
@@ -254,12 +276,33 @@ run_pair() {
     local irc=$?
     wait "$tpid"; local trc=$?
     if [ "$MODE" = corrupt ]; then
-        if [ $irc -eq 0 ] && [ $trc -eq 0 ]; then
-            echo "FAIL corrupt: both sides passed, the content check is vacuous"; cat "$WORK/target-$size-$op.log"; return 1
+        # "not both zero" let a createBackend failure on every pair (this PR's actual bug) read as
+        # "content mismatch was caught" for two CI rounds -- the exact failure this negative control
+        # exists to catch, hiding behind an assertion loose enough to accept any other failure too.
+        # The side that performs the content check differs by op (WRITE checks on the target, which
+        # receives the write; READ checks on the initiator, which pulled the bytes), so the expected
+        # outcome is the OTHER side succeeding (rc=0) and the checking side exiting 1 with exactly the
+        # message two_agent_transfer.cpp's check() prints for a real mismatch -- not a crash, a timeout,
+        # or a load failure, any of which also ends with a non-zero code.
+        local checker_log other_rc checker_rc want
+        if [ "$op" = WRITE ]; then
+            checker_log="$WORK/target-$size-$op.log"; checker_rc=$trc; other_rc=$irc
+            want="target WRITE payload mismatch"
+        else
+            checker_log="$WORK/initiator-$size-$op.log"; checker_rc=$irc; other_rc=$trc
+            want="initiator READ payload mismatch"
         fi
-        echo "PASS corrupt: content mismatch was caught (initiator rc=$irc target rc=$trc)"
-        route_check "$trace" "$op" || return 1
-        return 0
+        if [ "$other_rc" -eq 0 ] && [ "$checker_rc" -ne 0 ] && grep -qF "FAIL $want" "$checker_log"; then
+            echo "PASS corrupt: $want (initiator rc=$irc target rc=$trc)"
+            route_check "$trace" "$op" || return 1
+            return 0
+        fi
+        if [ "$irc" -eq 0 ] && [ "$trc" -eq 0 ]; then
+            echo "FAIL corrupt: both sides passed, the content check is vacuous"; cat "$checker_log"; return 1
+        fi
+        echo "FAIL corrupt: failed, but not with '$want' on the checking side (initiator rc=$irc target rc=$trc)"
+        cat "$WORK/initiator-$size-$op.log" "$WORK/target-$size-$op.log"
+        return 1
     fi
     if [ $irc -ne 0 ] || [ $trc -ne 0 ]; then
         echo "FAIL $MODE size=$size op=$op initiator rc=$irc target rc=$trc"

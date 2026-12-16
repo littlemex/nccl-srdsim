@@ -123,23 +123,28 @@ struct Buffer {
         return size + 2 * kCanaryWords * sizeof(uint32_t);
     }
 
+    // front sits at mem.get(), always 4-byte aligned (kCanaryWords*4 bytes in from an allocation
+    // operator new[] already aligns for any fundamental type). back sits at payload+size, which is
+    // NOT guaranteed 4-byte aligned for an odd size (every size this file's own test matrix uses but
+    // 4194304 is odd mod 4), so both canaries go through memcpy rather than a uint32_t* cast: casting
+    // a misaligned pointer to uint32_t* and dereferencing it is undefined behaviour in C++ even though
+    // x86 tolerates it at runtime (fable-5.2 review of this PR, 2026-12-16).
     void
     markCanaries() {
-        auto *front = reinterpret_cast<uint32_t *>(mem.get());
-        auto *back = reinterpret_cast<uint32_t *>(payload + size);
         for (int i = 0; i < kCanaryWords; i++) {
-            front[i] = kCanary;
-            back[i] = kCanary;
+            std::memcpy(mem.get() + i * sizeof(uint32_t), &kCanary, sizeof(uint32_t));
+            std::memcpy(payload + size + i * sizeof(uint32_t), &kCanary, sizeof(uint32_t));
         }
     }
 
     void
     checkCanaries(const std::string &who) const {
-        auto *front = reinterpret_cast<const uint32_t *>(mem.get());
-        auto *back = reinterpret_cast<const uint32_t *>(payload + size);
         for (int i = 0; i < kCanaryWords; i++) {
-            check(front[i] == kCanary, who + " front canary " + std::to_string(i) + " was overwritten");
-            check(back[i] == kCanary, who + " back canary " + std::to_string(i) + " was overwritten");
+            uint32_t front, back;
+            std::memcpy(&front, mem.get() + i * sizeof(uint32_t), sizeof(uint32_t));
+            std::memcpy(&back, payload + size + i * sizeof(uint32_t), sizeof(uint32_t));
+            check(front == kCanary, who + " front canary " + std::to_string(i) + " was overwritten");
+            check(back == kCanary, who + " back canary " + std::to_string(i) + " was overwritten");
         }
     }
 };
@@ -211,21 +216,33 @@ main(int argc, char **argv) {
     // separate, ordinary fact (the peer's own virtual address, meaningless to resolve without the MD
     // above, but still just a number) that each side also exchanges through the rendezvous directory,
     // the same way nixl_test.cpp's two-thread test gets it from the notification it has the target send.
-    atomicWrite(dir + "/" + self_name + ".addr", std::to_string(reinterpret_cast<uintptr_t>(buf.mem.get())));
-    uintptr_t remote_addr = std::stoull(waitAndRead(dir + "/" + peer_name + ".addr", 120));
+    // This is the payload address, not mem.get(): the registration above covers the whole allocation
+    // (canaries included, so the one MR also protects them), but the transfer descriptors below name
+    // only the payload range. nixlDescList::trim() just strips a dlist's metadata to plain nixlBasicDesc
+    // -- it does not narrow addr/len -- so building local_side/remote_side from reg.trim() the way an
+    // earlier version of this file did would hand NIXL buf.total() (payload + 2*kCanaryWords*4 bytes on
+    // each end) as the transfer length on both sides. Every transfer then moved the canaries too, and
+    // since both sides mark theirs with the same kCanary value, that just overwrote the destination's
+    // canaries with the bytes already there: checkCanaries() could never have caught a real overrun, and
+    // the sizes actually exercised were SIZE+32, not the literal 1/32767/32769/4194304 the size matrix
+    // names (fable-5.2 review of this PR, 2026-12-16; confirmed by reading nixlDescList::trim()'s own
+    // doc comment in the pinned NIXL commit before changing this).
+    atomicWrite(dir + "/" + self_name + ".addr", std::to_string(reinterpret_cast<uintptr_t>(buf.payload)));
+    uintptr_t remote_payload = std::stoull(waitAndRead(dir + "/" + peer_name + ".addr", 120));
 
     nixl_xfer_op_t op = (op_name == "READ") ? NIXL_READ : NIXL_WRITE;
     // One side drives the transfer: WRITE is driven by the initiator (it pushes its pattern into the
     // target), READ is also driven by the initiator (it pulls the target's buffer into its own), so
     // the initiator always calls createXferReq/postXferReq and the target only waits.
-    nixl_xfer_dlist_t local_side = reg.trim();
+    nixl_xfer_dlist_t local_side(DRAM_SEG);
+    local_side.addDesc(nixlBasicDesc(reinterpret_cast<uintptr_t>(buf.payload), size, 0));
 
-    // The remote side's descriptor list names the peer's actual buffer address (from remote_addr, not
+    // The remote side's descriptor names the peer's actual payload address (from remote_payload, not
     // this process's own pointer); NIXL resolves it against remote_agent's loaded metadata to find the
-    // matching registration and its rkey.
-    nixl_reg_dlist_t remote_view(DRAM_SEG);
-    remote_view.addDesc(nixlBlobDesc(remote_addr, buf.total(), 0, ""));
-    nixl_xfer_dlist_t remote_side = remote_view.trim();
+    // registration (the peer's whole buffer, canaries included) that covers this narrower range, and
+    // that registration's rkey.
+    nixl_xfer_dlist_t remote_side(DRAM_SEG);
+    remote_side.addDesc(nixlBasicDesc(remote_payload, size, 0));
 
     if (initiator) {
         nixlXferReqH *req = nullptr;
