@@ -193,6 +193,32 @@ run_pair() {
     echo "PASS $MODE size=$size op=$op"
 }
 
+# DIAGNOSTIC (temporary, nccl-srdsim#90): b732ad2's hwloc layout and the numa_preload.so above did not
+# change this harness's createBackend failure at all (real CI, run 49733654226, identical "No network
+# devices found" from the same generic, pre-hwloc fi_getinfo probe in discoverProviderWithDevices()) --
+# so whatever is different between this harness and the ones that do find the device stand-in's EFA
+# devices (ci/efa_fabtests.sh's fabtests, ci/nixl_topology.sh's standalone harnesses, both of which get
+# the identical "$WORK/device:$LF/lib" at the front of LD_LIBRARY_PATH) must be in how the LIBFABRIC
+# plugin dlopen's its own dependencies, not in the profile or the NUMA layout. Printed unconditionally
+# so real CI (not reading the source further) says which shared object actually answers for
+# libibverbs.so.1/libefa.so in this process, and whether NIXL_PLUGIN_DIR's own libs carry an RPATH that
+# bypasses LD_LIBRARY_PATH -- to be removed once that is known and the real fix lands.
+echo "DIAGNOSTIC ldd of the plugin:"
+LD_LIBRARY_PATH="$DEVICE_LD" ldd "$PLUGIN_DIR/libplugin_LIBFABRIC.so" || true
+echo "DIAGNOSTIC readelf -d of the plugin (RPATH/RUNPATH):"
+readelf -d "$PLUGIN_DIR/libplugin_LIBFABRIC.so" | grep -iE 'rpath|runpath' || echo "(none)"
+echo "DIAGNOSTIC readelf -d of libfabric.so (RPATH/RUNPATH):"
+readelf -d "$LF/lib/libfabric.so" | grep -iE 'rpath|runpath' || echo "(none)"
+echo "DIAGNOSTIC which libibverbs/libefa the stand-in provides, and LD_LIBRARY_PATH's resolution of them:"
+find "$WORK/device" -name '*.so*'
+mkdir -p "$WORK/diag-rdv"
+LD_LIBRARY_PATH="$DEVICE_LD" LD_DEBUG=libs LD_DEBUG_OUTPUT="$WORK/lddebug" \
+    SRDSIM_DEVICE_PCI="$SRDSIM_DEVICE_PCI" SRDSIM_DEVICE_NAMES="$SRDSIM_DEVICE_NAMES" \
+    NIXL_PLUGIN_DIR="$PLUGIN_DIR" FI_PROVIDER=efa timeout 5 "$WORK/two_agent_transfer" target "$WORK/diag-rdv" 1 WRITE 0 \
+    > "$WORK/diag-target.log" 2>&1 || true
+cat "$WORK/diag-target.log"
+grep -iE 'ibverbs|libefa|calling init|trying file=' "$WORK"/lddebug.* | grep -iE 'ibverbs|libefa' | head -40
+
 fail=0
 for sz in 1 32767 32769 4194304; do
     for op in WRITE READ; do
