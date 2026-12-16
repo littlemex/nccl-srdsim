@@ -174,19 +174,81 @@ SRDSIM_DEVICE_NAMES=$(hx --device-names "$PROFILE")
 SHM=0
 [ "$MODE" = escape ] && SHM=1
 DEVICE_LD="$DEVICE:$LF/lib:$NIXL_PREFIX/lib:$NIXL_PREFIX/lib64"
+
+# The route check (nccl-srdsim#90): each pair below already writes SRDSIM_DEVICE_TRACE, but nothing ever
+# read it back. tools/trace_check.py replays a trace through models/device/SrdDevice.tla and needs both
+# sides of a transfer in the *same* file (src/device/trace.c opens it O_APPEND specifically so several
+# processes can share one path without interleaving lines) -- target and initiator below are given the
+# same path for that reason, where ci/device_trace.sh's "traced()" already does the same for its pair of
+# fabtests processes. The model does not represent RDMA READ (tools/trace_check.py sets reads aside, same
+# as ci/device_trace.sh only ever traces write/send), so the route check only applies to op=WRITE.
+JAR=$("$ROOT/ci/tla2tools.sh" "$WORK/tla")
+route_check() {
+    local trace=$1 op=$2
+    if [ "$op" = READ ]; then
+        echo "SKIP route check for READ (models/device/SrdDevice.tla does not represent RDMA READ)"
+        return 0
+    fi
+    # src/device/trace.c only opens/writes the file from inside trace(), itself only called from the
+    # data-path actions the docstring lists (post/place/match/ack/rx/tx): when escape's SHM shortcut means
+    # none of those ever happen for this write, the file is not merely empty, it was never created at all,
+    # and tools/trace_check.py's parse() would raise on open() rather than print anything to grep for. A
+    # trace that does not exist is exactly escape's expected signal, so it is handled here directly instead
+    # of asking trace_check.py to explain the absence of its own input.
+    if [ "$MODE" = escape ] && [ ! -s "$trace" ]; then
+        echo "PASS route check: escape's device stand-in saw no traffic at all for this write (the SHM shortcut was taken, not the device)"
+        return 0
+    fi
+    if [ ! -s "$trace" ]; then
+        echo "FAIL route check: $MODE's device trace is empty or missing -- this write never reached a simulated QP at all"
+        return 1
+    fi
+    python3 "$ROOT/tools/trace_check.py" "$trace" "$JAR" --require write > "$trace.check" 2>&1
+    local st=$?
+    if [ "$MODE" = escape ]; then
+        # escape's whole point is that FI_EFA_ENABLE_SHM_TRANSFER=1 lets libfabric's efa provider take a
+        # same-host shortcut around the device stand-in entirely: the write still completes, but none of
+        # its packets reach a simulated QP, so a non-empty trace here already means something unexpected
+        # touched the device; neither an outright PASS (full, valid device traffic despite SHM being
+        # enabled -- escape did not take the shortcut it exists to catch) nor any other kind of FAIL is the
+        # signal this mode is for.
+        if [ "$st" -eq 0 ]; then
+            echo "FAIL route check: escape's write went through the device stand-in after all (SHM_TRANSFER=1 did not take the shortcut this mode exists to catch)"
+            cat "$trace.check"
+            return 1
+        fi
+        echo "FAIL route check: escape's device trace is non-empty but not a clean device bypass either"
+        cat "$trace.check"
+        return 1
+    fi
+    # pass and corrupt: the wire behaviour must be a complete, valid behaviour of the model regardless of
+    # whether the bytes it carried were the ones the target expected -- the device stand-in moves bits,
+    # it does not read them.
+    if [ "$st" -eq 0 ]; then
+        tail -1 "$trace.check"
+        echo "PASS route check: $MODE's write is a behaviour of the device model"
+        return 0
+    fi
+    cat "$trace.check"
+    echo "FAIL route check: $MODE's device trace is not a behaviour of the model, or proves nothing"
+    return 1
+}
+
 run_pair() {
     local size=$1 op=$2 rdv=$3
     local seed_target=0 seed_initiator=0
+    local trace="$WORK/trace-$size-$op"
+    rm -f "$trace"
     [ "$MODE" = corrupt ] && seed_initiator=1
     # FI_PROVIDER=efa: without it, NIXL's fi_getinfo is free to return libfabric's unrelated, always-
     # available "shm" provider for this same-host pair instead of efa (confirmed happening in
     # two_agent_transfer_no_standin on real CI, run 49722620902, before this was added there too) --
     # which would make this whole suite pass without ever exercising the device stand-in at all.
-    SRDSIM_DEVICE_TRACE="$WORK/trace-target-$size-$op" LD_PRELOAD="$WORK/numa_preload.so" \
+    SRDSIM_DEVICE_TRACE="$trace" LD_PRELOAD="$WORK/numa_preload.so" \
         LD_LIBRARY_PATH="$DEVICE_LD" NIXL_PLUGIN_DIR="$PLUGIN_DIR" FI_PROVIDER=efa FI_EFA_ENABLE_SHM_TRANSFER=$SHM \
         "$WORK/two_agent_transfer" target "$rdv" "$size" "$op" "$seed_target" > "$WORK/target-$size-$op.log" 2>&1 &
     local tpid=$!
-    SRDSIM_DEVICE_TRACE="$WORK/trace-initiator-$size-$op" LD_PRELOAD="$WORK/numa_preload.so" \
+    SRDSIM_DEVICE_TRACE="$trace" LD_PRELOAD="$WORK/numa_preload.so" \
         LD_LIBRARY_PATH="$DEVICE_LD" NIXL_PLUGIN_DIR="$PLUGIN_DIR" FI_PROVIDER=efa FI_EFA_ENABLE_SHM_TRANSFER=$SHM \
         timeout 60 "$WORK/two_agent_transfer" initiator "$rdv" "$size" "$op" "$seed_initiator" > "$WORK/initiator-$size-$op.log" 2>&1
     local irc=$?
@@ -196,6 +258,7 @@ run_pair() {
             echo "FAIL corrupt: both sides passed, the content check is vacuous"; cat "$WORK/target-$size-$op.log"; return 1
         fi
         echo "PASS corrupt: content mismatch was caught (initiator rc=$irc target rc=$trc)"
+        route_check "$trace" "$op" || return 1
         return 0
     fi
     if [ $irc -ne 0 ] || [ $trc -ne 0 ]; then
@@ -204,6 +267,7 @@ run_pair() {
         return 1
     fi
     echo "PASS $MODE size=$size op=$op"
+    route_check "$trace" "$op" || return 1
 }
 
 fail=0
