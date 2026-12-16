@@ -115,8 +115,16 @@ DEVICE_LD="$DEVICE:$LF/lib:$NIXL_PREFIX/lib:$NIXL_PREFIX/lib64"
 # that diagnostic into a standing assertion instead of leaving it as a directory-existence check alone.
 # Every mode but no-standin wants these two libraries to resolve under $DEVICE; no-standin's whole point
 # is that they resolve somewhere else (checked separately, in that branch, below).
+#
+# ldd on $WORK/two_agent_transfer itself cannot see this: NIXL's LIBFABRIC plugin dlopen()s libfabric.so
+# at runtime (that is what NIXL_PLUGIN_DIR is for), so libfabric.so -- the thing that actually links
+# libibverbs.so.1/libefa.so.1 -- never appears in the harness binary's own ELF NEEDED entries, only in
+# whatever it dlopen()s after the process has already started. ldd has to run on $LF/lib/libfabric.so
+# itself (confirmed first by running this against the harness binary and getting a false FAIL that
+# listed libnixl.so and friends but no libfabric.so at all, then against libfabric.so and seeing the
+# real resolution; ci/device_symbols.sh already uses this same $LF/lib/libfabric.so path).
 if [ "$MODE" != no-standin ]; then
-    resolved=$(LD_LIBRARY_PATH="$DEVICE_LD" ldd "$WORK/two_agent_transfer")
+    resolved=$(LD_LIBRARY_PATH="$DEVICE_LD" ldd "$LF/lib/libfabric.so")
     for lib in libibverbs.so.1 libefa.so.1; do
         echo "$resolved" | grep -qE "^[[:space:]]*$lib => $DEVICE/" \
             || { echo "FAIL $lib did not resolve under $DEVICE with LD_LIBRARY_PATH=$DEVICE_LD:"; echo "$resolved"; exit 1; }
