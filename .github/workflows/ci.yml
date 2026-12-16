@@ -672,7 +672,11 @@ jobs:
       - name: NIXL two-agent transfer on the device stand-in
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
-          sudo apt-get install -y -q meson ninja-build
+          # src/bindings/python/meson.build calls dependency('pybind11') unconditionally (no option
+          # disables NIXL's own Python bindings subdir), so a plain meson build needs pybind11 and the
+          # Python headers it builds its extension modules against, even though this test never imports
+          # the result.
+          sudo apt-get install -y -q meson ninja-build pybind11-dev python3-dev
           cmake -S . -B "$WORK/nixl-ctest-build" -DSRDSIM_BUILD_NIXL_DEVICE_TEST=ON \
             -DSRDSIM_NIXL_LIBFABRIC="$WORK/libfabric" -DSRDSIM_NIXL_WORK="$WORK/nixl-two-agent" \
             -DCMAKE_CXX_FLAGS=-Werror
