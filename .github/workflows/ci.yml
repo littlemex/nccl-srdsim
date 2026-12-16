@@ -681,7 +681,11 @@ jobs:
             -DSRDSIM_NIXL_LIBFABRIC="$WORK/libfabric" -DSRDSIM_NIXL_WORK="$WORK/nixl-two-agent" \
             -DCMAKE_CXX_FLAGS=-Werror
           cmake --build "$WORK/nixl-ctest-build" -j
-          ctest --test-dir "$WORK/nixl-ctest-build" -R '^two_agent_transfer_' --output-on-failure --verbose
+          # --no-tests=error: ctest's own default for "the -R regex matched zero tests" is exit 0, so a
+          # CMakeLists.txt typo or a SRDSIM_BUILD_NIXL_DEVICE_TEST=OFF build that silently registered
+          # none of the four add_test() calls above would make this whole step report green having run
+          # nothing (fable-5.2 review of PR #90, round 2).
+          ctest --test-dir "$WORK/nixl-ctest-build" -R '^two_agent_transfer_' --output-on-failure --verbose --no-tests=error
 
   # The device stand-in's copies of libefa's completion statuses and their mapping, against rdma-core.
   libefa-contract:

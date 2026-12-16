@@ -69,13 +69,22 @@ check(bool ok, const std::string &what) {
 
 // Position-dependent so a transfer that landed shifted, truncated, or byte-swapped is caught, not
 // just one that did nothing. seed==0 reproduces the original, unseeded stream exactly. The seed is
-// folded in AFTER the shift, not before: XOR-then-shift would throw seed's low bits away (>>3 discards
-// exactly the bits a small seed like 1 would set), making two different small seeds produce identical
-// bytes at every position -- ci/nixl_two_agent.sh's "corrupt" mode found this on real CI (run
-// 49722620902: both sides still passed with seed_initiator=1 vs seed_target=0, the check never failing).
+// folded in AFTER the hash, not before: XOR-then-hash would throw seed's low bits away, making two
+// different small seeds produce identical bytes at every position -- ci/nixl_two_agent.sh's "corrupt"
+// mode found this on real CI (run 49722620902: both sides still passed with seed_initiator=1 vs
+// seed_target=0, the check never failing).
+//
+// Depends on all of i's bits, not just the low ones: taking the TOP byte of a 64-bit multiplicative
+// hash (not a right-shift-by-3 of a 32-bit one) means a segment displaced by any multiple of a power of
+// two up to 2^56 still changes the byte at every position (fable-5.2 review of this PR, round 2: the
+// previous (i*2654435761u)>>3 construction's output bits [3..10] of the product depend only on i's bits
+// [0..10] -- carries only ever propagate upward through a multiply -- so i and i+2048 produced
+// identical bytes at every position; a segment landing displaced by any multiple of 2 KiB, or two such
+// segments swapped, passed the content check undetected).
 uint8_t
 patternByte(size_t i, uint32_t seed) {
-    return static_cast<uint8_t>(((i * 2654435761u) >> 3) ^ seed);
+    uint64_t h = static_cast<uint64_t>(i) * 0x9E3779B97F4A7C15ULL;
+    return static_cast<uint8_t>((h >> 56) ^ seed);
 }
 
 // Writes str to path atomically from this process's point of view: a reader that opens `path` either
@@ -164,6 +173,19 @@ main(int argc, char **argv) {
     const size_t size = std::stoul(argv[3]);
     const std::string op_name = argv[4];
     const uint32_t seed = static_cast<uint32_t>(std::stoul(argv[5]));
+    // An unrecognized role silently became "target" (anything that isn't literally "initiator"), and
+    // an unrecognized op_name silently became WRITE below -- a typo in either argument would run a
+    // real transfer under the wrong label instead of failing loudly (fable-5.2 review of this PR,
+    // round 2). Every caller (ci/nixl_two_agent.sh) already only ever passes exactly these four
+    // strings; this only catches a future caller's typo, not anything currently happening.
+    if (role != "initiator" && role != "target") {
+        std::cerr << "usage: " << argv[0] << " initiator|target RENDEZVOUS_DIR SIZE WRITE|READ SEED\n";
+        return 2;
+    }
+    if (op_name != "WRITE" && op_name != "READ") {
+        std::cerr << "usage: " << argv[0] << " initiator|target RENDEZVOUS_DIR SIZE WRITE|READ SEED\n";
+        return 2;
+    }
     const bool initiator = (role == "initiator");
     const std::string self_name = initiator ? "initiator" : "target";
     const std::string peer_name = initiator ? "target" : "initiator";

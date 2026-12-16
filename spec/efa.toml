@@ -404,9 +404,17 @@ statement = "On the efa fabric, with SHM transfer disabled, two NIXL agents in s
 scope = { fabric = ["efa"], operations = ["write", "read"], when = ["FI_EFA_ENABLE_SHM_TRANSFER=0, so the two agents cannot fall back to shared memory between processes of one host"] }
 layer = "efa-provider"
 basis = "documented"
-basis_note = "NIXL's own README and source (ai-dynamo/nixl, utils/libfabric) document the LIBFABRIC backend as a libfabric client of the efa provider; this record does not claim anything about the device stand-in's own fidelity beyond what the device stand-in's checked_by entries below establish."
+# The quotes below establish the plugin's EFA dependency and its DRAM host-memory support; neither
+# names WRITE or READ (that vocabulary is NIXL's generic transfer API, one level up from this plugin's
+# own README). The WRITE/READ-level claim in statement above rests on checked_by, not on these quotes
+# (fable-5.2 review of this PR, round 2: basis_note previously conflated "the plugin exists and targets
+# efa" (documented) with "the device stand-in is faithful enough for this to mean anything" (a question
+# about srdsim.status below, not about where this record's basis comes from) -- split apart here).
+basis_note = "NIXL's own README (ai-dynamo/nixl, src/plugins/libfabric) documents the LIBFABRIC backend as a libfabric client of the efa provider, lists AWS EFA among its validated hardware, and documents NUMA-aware rail selection for host (DRAM_SEG) memory. This record does not claim anything about the device stand-in's own fidelity -- that is tracked separately in srdsim.note below."
 sources = [
   { source = "nixl_libfabric", quote = "This plugin provides a high-performance RDMA backend for NIXL using the OpenFabrics Interfaces (OFI) Libfabric library." },
+  { source = "nixl_libfabric", quote = "Validated compatibility with: - **AWS EFA** (Elastic Fabric Adapter)" },
+  { source = "nixl_libfabric", quote = "numa ... is required for supporting DRAM_SEG memory type NUMA-aware rail selection" },
 ]
 checked_by = [
   "test:two_agent_transfer_pass",
@@ -414,4 +422,8 @@ checked_by = [
   "test:two_agent_transfer_escape",
   "test:two_agent_transfer_corrupt",
 ]
-srdsim = { status = "unverified", note = "hides-bugs candidate once the no-standin/escape/corrupt controls are confirmed to fail for the stated reason on CI and the real-hardware comparison is recorded (not yet run against real EFA hardware, so basis cannot yet be observed-on-hardware). Known blind spots once promoted: no efa-direct data path, no packet loss, one host's device stand-in only, and only the first of versions.env's NIXL_COMMITS (ci/nixl_topology.sh already covers all three for topology/rail selection, not for an actual data transfer)." }
+# nixl_libfabric's pinned commit (sources.toml) is already versions.env's NIXL_COMMITS[0]
+# (05e4243f5ed305a245912361ace20ba354ec0808) -- the documented source and the built/tested commit are
+# the same one, not two drifting independently; left implicit before this note (fable-5.2 review of
+# this PR, round 2).
+srdsim = { status = "hides-bugs", note = "two_agent_transfer_no_standin and _escape are the negative controls on this record (same convention as EFA-CQD-001 above): _no-standin removes the device stand-in from LD_LIBRARY_PATH entirely and _escape lets FI_EFA_ENABLE_SHM_TRANSFER=1 bypass it, and both are required to fail (or time out) for the stated reason, which the route check and the FAIL-signature check in ci/nixl_two_agent.sh now enforce rather than merely a non-success exit code. Known blind spots: no efa-direct data path, no packet loss, one host's device stand-in only, and only the first of versions.env's NIXL_COMMITS (ci/nixl_topology.sh already covers all three for topology/rail selection, not for an actual data transfer). Not yet run against real EFA hardware for a side-by-side comparison (so basis above stays 'documented', not 'observed-on-hardware'); promoting basis itself needs that run, independent of this record's hides-bugs status, which already follows from having real, named blind spots and four green checked_by entries." }

@@ -84,6 +84,11 @@ LIBDIRS=$(find "$NIXL_PREFIX" -name '*.so*' -exec dirname {} \; | sort -u)
 [ -n "$LIBDIRS" ] || { echo "FAIL no .so files installed under $NIXL_PREFIX"; exit 1; }
 LFLAGS=""
 for d in $LIBDIRS; do LFLAGS="$LFLAGS -L$d -Wl,-rpath,$d"; done
+# The same directories the link line above found, colon-joined for LD_LIBRARY_PATH: DEVICE_LD and
+# NOSTANDIN_LD below used to guess "$NIXL_PREFIX/lib:$NIXL_PREFIX/lib64" instead of using this, the exact
+# guessed pair of names the comment just above LIBDIRS already rejects for the link line itself
+# (fable-5.2 review of this PR, round 2).
+NIXL_LD=$(echo "$LIBDIRS" | tr '\n' ':' | sed 's/:$//')
 
 # shellcheck disable=SC2086
 g++ -std=c++20 -O1 -Wall \
@@ -105,7 +110,7 @@ cc -O1 -fPIC -shared -o "$WORK/numa_preload.so" "$ROOT/tests/nixl/numa_preload.c
     > "$WORK/numa-preload-build.log" 2>&1 \
     || { echo "FAIL building numa_preload.so"; cat "$WORK/numa-preload-build.log"; exit 1; }
 
-DEVICE_LD="$DEVICE:$LF/lib:$NIXL_PREFIX/lib:$NIXL_PREFIX/lib64"
+DEVICE_LD="$DEVICE:$LF/lib:$NIXL_LD"
 
 # $DEVICE existing (checked above) is necessary but not sufficient for the harness to actually load the
 # stand-in's libibverbs.so.1/libefa.so.1 (ci/efa_build.sh builds them at exactly those sonames, see
@@ -134,14 +139,56 @@ fi
 RENDEZVOUS="$WORK/rendezvous-$MODE"
 rm -rf "$RENDEZVOUS"; mkdir -p "$RENDEZVOUS"
 
+# NIXL's createBackend needs more than a device to be visible: it discovers the machine's layout through
+# hwloc, and on a GitHub Actions runner (no GPUs, no real EFA) that discovery fails outright ("Failed to
+# discover system topology") even with the device stand-in up, which was mistaken for a provider problem
+# before this was added (real CI, run 49730637053: two_agent_transfer_pass itself failed at createBackend
+# with FI_PROVIDER=efa forced, for this reason). ci/nixl_topology.sh already solves this the same way: a
+# synthetic hwloc XML built from a profile (tools/hwloc_xml.py) under HWLOC_XMLFILE, and the device
+# stand-in told to answer at that profile's PCI addresses and names via SRDSIM_DEVICE_PCI/_NAMES, so hwloc
+# and the stand-in agree on a layout that has EFA devices in it at all. That alone is not enough for this
+# script's harness specifically (unlike ci/nixl_topology.sh's standalone one): it also needs numa_preload.so
+# on LD_PRELOAD below, or the NUMA node each EFA device sits under comes from the real host (1 node on a
+# GitHub Actions runner) instead of the profile (2), which disagrees with hwloc/the device stand-in and
+# fails createBackend the same "Failed to discover system topology" way -- see tests/nixl/numa_preload.c.
+# This block used to run only for modes other than no-standin, with no-standin building its own, smaller
+# NOSTANDIN_LD and skipping HWLOC_XMLFILE/SRDSIM_*/LD_PRELOAD entirely: that left no-standin running in a
+# different environment from every other mode in five ways at once, not the one difference (the device
+# stand-in on LD_LIBRARY_PATH) it is supposed to isolate, and matched this file's own prior comment that
+# createBackend fails with "Failed to discover system topology" in exactly that under-configured shape
+# even with the stand-in present -- meaning this half of the control could never have gone red on CI for
+# the stated reason. Moved up here, unconditional on MODE, so no-standin reuses the same hwloc/NUMA setup
+# as pass/escape/corrupt and differs from them only in what DEVICE_LD vs NOSTANDIN_LD below resolve
+# libibverbs.so.1/libefa.so.1 against (fable-5.2 review of this PR, round 2).
+PROFILE="$ROOT/profiles/g7.48xlarge.toml"
+hx() { python3 "$ROOT/tools/hwloc_xml.py" "$@"; }
+hx "$PROFILE" > "$WORK/topology.xml"
+export HWLOC_XMLFILE="$WORK/topology.xml"
+export SRDSIM_NUMA_NODES SRDSIM_DEVICE_PCI SRDSIM_DEVICE_NAMES
+SRDSIM_NUMA_NODES=$(hx --numa-nodes "$PROFILE")
+SRDSIM_DEVICE_PCI=$(hx --device-pci "$PROFILE")
+SRDSIM_DEVICE_NAMES=$(hx --device-names "$PROFILE")
+
 if [ "$MODE" = no-standin ]; then
-    # No device stand-in on LD_LIBRARY_PATH: just LF's own libfabric and NIXL's install. CI installs no
-    # real rdma-core, so fi_info confirms zero EFA devices are visible this way (cheap sanity check, kept
-    # as a hard precondition below).
-    NOSTANDIN_LD="$LF/lib:$NIXL_PREFIX/lib:$NIXL_PREFIX/lib64"
+    # No device stand-in on LD_LIBRARY_PATH: just LF's own libfabric and NIXL's install (same NIXL_LD
+    # every other mode's DEVICE_LD also uses) -- everything else (HWLOC_XMLFILE, SRDSIM_*, numa_preload.so
+    # on LD_PRELOAD) is identical to pass/escape/corrupt, set unconditionally above. CI installs no real
+    # rdma-core, so fi_info confirms zero EFA devices are visible this way (cheap sanity check, kept as a
+    # hard precondition below).
+    NOSTANDIN_LD="$LF/lib:$NIXL_LD"
     LD_LIBRARY_PATH="$NOSTANDIN_LD" NIXL_PLUGIN_DIR="$PLUGIN_DIR" \
-        FI_PROVIDER=efa "$LF/bin/fi_info" -p efa > "$WORK/no-standin-fi_info.log" 2>&1 \
-        && { echo "FAIL a device stand-in is still visible without it on LD_LIBRARY_PATH"; cat "$WORK/no-standin-fi_info.log"; exit 1; }
+        FI_PROVIDER=efa "$LF/bin/fi_info" -p efa > "$WORK/no-standin-fi_info.log" 2>&1
+    fi_rc=$?
+    # "fi_info exited non-zero" alone does not distinguish "no EFA devices found" (ENODATA, the expected
+    # signal -- this investigation's own real-EFA runs reproduced exactly this shape, fi_getinfo() ret=-61
+    # "No data available", for a genuinely missing/mismatched provider) from a loader error (a decoy or
+    # missing libfabric.so on this LD_LIBRARY_PATH), which would also exit non-zero but prove nothing about
+    # devices at all (fable-5.2 review of this PR, round 2).
+    if [ "$fi_rc" -eq 0 ] || grep -qiE 'error while loading shared librar|cannot open shared object' "$WORK/no-standin-fi_info.log"; then
+        echo "FAIL fi_info -p efa precondition did not fail the expected way (rc=$fi_rc, no EFA devices expected, not a loader error):"
+        cat "$WORK/no-standin-fi_info.log"
+        exit 1
+    fi
     # NIXL's own createBackend was found, on real CI (ap-south-2/runs/49717670239), to return NIXL_SUCCESS
     # even with zero EFA devices visible to fi_info -p efa: the backend handle itself does not require a
     # device up front, so a single target process just hangs waiting for a peer instead of failing fast.
@@ -157,11 +204,11 @@ if [ "$MODE" = no-standin ]; then
     # provider instead of silently falling through to a different one.
     rdv="$RENDEZVOUS/probe"; mkdir -p "$rdv"
     set +e
-    LD_LIBRARY_PATH="$NOSTANDIN_LD" NIXL_PLUGIN_DIR="$PLUGIN_DIR" FI_PROVIDER=efa \
+    LD_LIBRARY_PATH="$NOSTANDIN_LD" LD_PRELOAD="$WORK/numa_preload.so" NIXL_PLUGIN_DIR="$PLUGIN_DIR" FI_PROVIDER=efa \
         FI_EFA_ENABLE_SHM_TRANSFER=0 timeout 20 "$WORK/two_agent_transfer" target "$rdv" 65536 WRITE 0 \
         > "$WORK/no-standin-target.log" 2>&1 &
     tpid=$!
-    LD_LIBRARY_PATH="$NOSTANDIN_LD" NIXL_PLUGIN_DIR="$PLUGIN_DIR" FI_PROVIDER=efa \
+    LD_LIBRARY_PATH="$NOSTANDIN_LD" LD_PRELOAD="$WORK/numa_preload.so" NIXL_PLUGIN_DIR="$PLUGIN_DIR" FI_PROVIDER=efa \
         FI_EFA_ENABLE_SHM_TRANSFER=0 timeout 20 "$WORK/two_agent_transfer" initiator "$rdv" 65536 WRITE 0 \
         > "$WORK/no-standin-initiator.log" 2>&1
     irc=$?
@@ -172,30 +219,21 @@ if [ "$MODE" = no-standin ]; then
         cat "$WORK/no-standin-initiator.log" "$WORK/no-standin-target.log"
         exit 1
     fi
-    echo "PASS no-standin: the transfer did not complete without a device (initiator rc=$irc target rc=$trc)"
+    # "not both zero" used to be the whole check -- exactly the looseness that let this PR's real
+    # corrupt-mode bug (every pair failing at createBackend) read as "the control worked" for two CI
+    # rounds, just for a different mode. Each side that did not time out must show the specific failure
+    # two_agent_transfer.cpp's die() prints for getPluginParams or createBackend (the two calls that can
+    # fail before any device is touched); a timeout (rc=124) is accepted on its own, per the comment
+    # above, as the slower form of the same "did not come up" signal (fable-5.2 review of this PR, round 2).
+    for pair in "initiator:$irc:$WORK/no-standin-initiator.log" "target:$trc:$WORK/no-standin-target.log"; do
+        role="${pair%%:*}"; rest="${pair#*:}"; rc="${rest%%:*}"; log="${rest#*:}"
+        [ "$rc" -eq 124 ] && continue
+        grep -qE 'FAIL (getPluginParams|createBackend)' "$log" \
+            || { echo "FAIL no-standin: $role exited $rc without either the expected die() signature or a timeout -- some other failure, not proof the device is the reason:"; cat "$log"; exit 1; }
+    done
+    echo "PASS no-standin: the transfer did not complete without a device, for the expected reason (initiator rc=$irc target rc=$trc)"
     exit 0
 fi
-
-# NIXL's createBackend needs more than a device to be visible: it discovers the machine's layout through
-# hwloc, and on a GitHub Actions runner (no GPUs, no real EFA) that discovery fails outright ("Failed to
-# discover system topology") even with the device stand-in up, which was mistaken for a provider problem
-# before this was added (real CI, run 49730637053: two_agent_transfer_pass itself failed at createBackend
-# with FI_PROVIDER=efa forced, for this reason). ci/nixl_topology.sh already solves this the same way: a
-# synthetic hwloc XML built from a profile (tools/hwloc_xml.py) under HWLOC_XMLFILE, and the device
-# stand-in told to answer at that profile's PCI addresses and names via SRDSIM_DEVICE_PCI/_NAMES, so hwloc
-# and the stand-in agree on a layout that has EFA devices in it at all. That alone is not enough for this
-# script's harness specifically (unlike ci/nixl_topology.sh's standalone one): it also needs numa_preload.so
-# on LD_PRELOAD below, or the NUMA node each EFA device sits under comes from the real host (1 node on a
-# GitHub Actions runner) instead of the profile (2), which disagrees with hwloc/the device stand-in and
-# fails createBackend the same "Failed to discover system topology" way -- see tests/nixl/numa_preload.c.
-PROFILE="$ROOT/profiles/g7.48xlarge.toml"
-hx() { python3 "$ROOT/tools/hwloc_xml.py" "$@"; }
-hx "$PROFILE" > "$WORK/topology.xml"
-export HWLOC_XMLFILE="$WORK/topology.xml"
-export SRDSIM_NUMA_NODES SRDSIM_DEVICE_PCI SRDSIM_DEVICE_NAMES
-SRDSIM_NUMA_NODES=$(hx --numa-nodes "$PROFILE")
-SRDSIM_DEVICE_PCI=$(hx --device-pci "$PROFILE")
-SRDSIM_DEVICE_NAMES=$(hx --device-names "$PROFILE")
 
 SHM=0
 [ "$MODE" = escape ] && SHM=1
@@ -206,27 +244,37 @@ SHM=0
 # processes can share one path without interleaving lines) -- target and initiator below are given the
 # same path for that reason, where ci/device_trace.sh's "traced()" already does the same for its pair of
 # fabtests processes. The model does not represent RDMA READ (tools/trace_check.py sets reads aside, same
-# as ci/device_trace.sh only ever traces write/send), so the route check only applies to op=WRITE.
+# as ci/device_trace.sh only ever traces write/send): that model replay below is skipped for op=READ, but
+# the cheaper, model-independent half of this check -- did a trace file reach a simulated QP at all, or
+# (for escape) correctly not -- is not read-specific and applies to both ops. Skipping the whole route
+# check for READ, as this used to, meant op=READ's 12 ctest cases (2 modes x 2 sizes x ... see run_pair)
+# never looked at SRDSIM_DEVICE_TRACE at all: a READ that silently bypassed the device stand-in entirely,
+# on any mode, would still read PASS (fable-5.2 review of this PR, round 2).
 JAR=$("$ROOT/ci/tla2tools.sh" "$WORK/tla")
 route_check() {
     local trace=$1 op=$2
-    if [ "$op" = READ ]; then
-        echo "SKIP route check for READ (models/device/SrdDevice.tla does not represent RDMA READ)"
-        return 0
-    fi
     # src/device/trace.c only opens/writes the file from inside trace(), itself only called from the
     # data-path actions the docstring lists (post/place/match/ack/rx/tx): when escape's SHM shortcut means
-    # none of those ever happen for this write, the file is not merely empty, it was never created at all,
-    # and tools/trace_check.py's parse() would raise on open() rather than print anything to grep for. A
-    # trace that does not exist is exactly escape's expected signal, so it is handled here directly instead
-    # of asking trace_check.py to explain the absence of its own input.
+    # none of those ever happen for this transfer, the file is not merely empty, it was never created at
+    # all, and tools/trace_check.py's parse() would raise on open() rather than print anything to grep for.
+    # A trace that does not exist is exactly escape's expected signal, so it is handled here directly
+    # instead of asking trace_check.py to explain the absence of its own input.
     if [ "$MODE" = escape ] && [ ! -s "$trace" ]; then
-        echo "PASS route check: escape's device stand-in saw no traffic at all for this write (the SHM shortcut was taken, not the device)"
+        echo "PASS route check: escape's device stand-in saw no traffic at all for this $op (the SHM shortcut was taken, not the device)"
         return 0
     fi
     if [ ! -s "$trace" ]; then
-        echo "FAIL route check: $MODE's device trace is empty or missing -- this write never reached a simulated QP at all"
+        echo "FAIL route check: $MODE's device trace is empty or missing -- this $op never reached a simulated QP at all"
         return 1
+    fi
+    if [ "$op" = READ ]; then
+        # Presence is as far as this goes for READ: SrdDevice.tla has no READ actions to replay a trace
+        # against (same scope trace_check.py and device_trace.sh already carve out, per the comment
+        # above), and escape's non-empty-trace-is-already-wrong case for READ was just handled above the
+        # same way as WRITE's. A non-empty trace on pass/corrupt is the one fact available for READ: the
+        # device stand-in was on this transfer's path, not bypassed.
+        echo "PASS route check: $MODE's READ reached the device stand-in (model replay does not apply to READ)"
+        return 0
     fi
     python3 "$ROOT/tools/trace_check.py" "$trace" "$JAR" --require write > "$trace.check" 2>&1
     local st=$?
@@ -300,7 +348,12 @@ run_pair() {
             checker_log="$WORK/initiator-$size-$op.log"; checker_rc=$irc; other_rc=$trc
             want="initiator READ payload mismatch"
         fi
-        if [ "$other_rc" -eq 0 ] && [ "$checker_rc" -ne 0 ] && grep -qF "FAIL $want" "$checker_log"; then
+        # checker_rc -eq 1, not -ne 0: two_agent_transfer.cpp's check()/die() both exit(1) exactly, so
+        # a timeout (rc=124) or a crash (rc=139 etc.) is not a form of "the content check caught the
+        # corruption" either, even though grep below could still find a stray "FAIL ..." line left by a
+        # previous run's log reuse -- tightened together with the grep, not instead of it (fable-5.2
+        # review of this PR, round 2).
+        if [ "$other_rc" -eq 0 ] && [ "$checker_rc" -eq 1 ] && grep -qF "FAIL $want" "$checker_log"; then
             echo "PASS corrupt: $want (initiator rc=$irc target rc=$trc)"
             route_check "$trace" "$op" || return 1
             return 0
