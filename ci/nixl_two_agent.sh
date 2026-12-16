@@ -74,7 +74,8 @@ g++ -std=c++20 -O1 -Wall \
     -I"$NIXL_PREFIX/include" \
     "$ROOT/tests/nixl/two_agent_transfer.cpp" \
     $LFLAGS \
-    -lnixl -o "$WORK/two_agent_transfer" > "$WORK/harness-build.log" 2>&1 \
+    -lnixl -lnixl_build -lserdes -lnixl_common -lfile_utils -lstream \
+    -o "$WORK/two_agent_transfer" > "$WORK/harness-build.log" 2>&1 \
     || { echo "FAIL building the harness; installed libs under $NIXL_PREFIX:"; \
          find "$NIXL_PREFIX" -name '*.so*' -o -name '*.a'; tail -60 "$WORK/harness-build.log"; exit 1; }
 
