@@ -82,6 +82,16 @@ g++ -std=c++20 -O1 -Wall \
     || { echo "FAIL building the harness; installed libs under $NIXL_PREFIX:"; \
          find "$NIXL_PREFIX" -name '*.so*' -o -name '*.a'; tail -60 "$WORK/harness-build.log"; exit 1; }
 
+# The harness above is linked the ordinary way (meson-built NIXL, dynamically linked against the real
+# libnuma.so.1), unlike ci/nixl_topology.sh's standalone harnesses which link numa_profile.cpp in with
+# -Wl,--wrap=. There is no link step of ours left to add --wrap to here, so the same answer-from-the-
+# profile behaviour is reached by interposition at load time instead: numa_preload.so exports the same
+# symbol names libnuma.so.1 does and is loaded ahead of it via LD_PRELOAD, below, only for the modes that
+# need topology discovery to actually succeed.
+cc -O1 -fPIC -shared -o "$WORK/numa_preload.so" "$ROOT/tests/nixl/numa_preload.c" \
+    > "$WORK/numa-preload-build.log" 2>&1 \
+    || { echo "FAIL building numa_preload.so"; cat "$WORK/numa-preload-build.log"; exit 1; }
+
 RENDEZVOUS="$WORK/rendezvous-$MODE"
 rm -rf "$RENDEZVOUS"; mkdir -p "$RENDEZVOUS"
 
@@ -134,7 +144,11 @@ fi
 # with FI_PROVIDER=efa forced, for this reason). ci/nixl_topology.sh already solves this the same way: a
 # synthetic hwloc XML built from a profile (tools/hwloc_xml.py) under HWLOC_XMLFILE, and the device
 # stand-in told to answer at that profile's PCI addresses and names via SRDSIM_DEVICE_PCI/_NAMES, so hwloc
-# and the stand-in agree on a layout that has EFA devices in it at all.
+# and the stand-in agree on a layout that has EFA devices in it at all. That alone is not enough for this
+# script's harness specifically (unlike ci/nixl_topology.sh's standalone one): it also needs numa_preload.so
+# on LD_PRELOAD below, or the NUMA node each EFA device sits under comes from the real host (1 node on a
+# GitHub Actions runner) instead of the profile (2), which disagrees with hwloc/the device stand-in and
+# fails createBackend the same "Failed to discover system topology" way -- see tests/nixl/numa_preload.c.
 PROFILE="$ROOT/profiles/g7.48xlarge.toml"
 hx() { python3 "$ROOT/tools/hwloc_xml.py" "$@"; }
 hx "$PROFILE" > "$WORK/topology.xml"
@@ -155,11 +169,11 @@ run_pair() {
     # available "shm" provider for this same-host pair instead of efa (confirmed happening in
     # two_agent_transfer_no_standin on real CI, run 49722620902, before this was added there too) --
     # which would make this whole suite pass without ever exercising the device stand-in at all.
-    SRDSIM_DEVICE_TRACE="$WORK/trace-target-$size-$op" \
+    SRDSIM_DEVICE_TRACE="$WORK/trace-target-$size-$op" LD_PRELOAD="$WORK/numa_preload.so" \
         LD_LIBRARY_PATH="$DEVICE_LD" NIXL_PLUGIN_DIR="$PLUGIN_DIR" FI_PROVIDER=efa FI_EFA_ENABLE_SHM_TRANSFER=$SHM \
         "$WORK/two_agent_transfer" target "$rdv" "$size" "$op" "$seed_target" > "$WORK/target-$size-$op.log" 2>&1 &
     local tpid=$!
-    SRDSIM_DEVICE_TRACE="$WORK/trace-initiator-$size-$op" \
+    SRDSIM_DEVICE_TRACE="$WORK/trace-initiator-$size-$op" LD_PRELOAD="$WORK/numa_preload.so" \
         LD_LIBRARY_PATH="$DEVICE_LD" NIXL_PLUGIN_DIR="$PLUGIN_DIR" FI_PROVIDER=efa FI_EFA_ENABLE_SHM_TRANSFER=$SHM \
         timeout 60 "$WORK/two_agent_transfer" initiator "$rdv" "$size" "$op" "$seed_initiator" > "$WORK/initiator-$size-$op.log" 2>&1
     local irc=$?
