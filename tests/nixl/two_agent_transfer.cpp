@@ -5,7 +5,7 @@
  * its own process's view of memory would pass even if the layer underneath ignored the remote key
  * entirely and just memcpy'd locally), moving host memory through NIXL's LIBFABRIC backend.
  *
- *   two_agent_transfer ROLE RENDEZVOUS_DIR SIZE OP
+ *   two_agent_transfer ROLE RENDEZVOUS_DIR SIZE OP SEED
  *
  * ROLE is "initiator" or "target". RENDEZVOUS_DIR holds each side's metadata blob (getLocalMD),
  * exchanged by writing to a temp file and renaming into place -- no listener thread, no port, no
@@ -18,6 +18,13 @@
  * and after it, and the target's buffer is pre-filled with the complement of that pattern (never the
  * same bytes the transfer is supposed to produce), so a transfer that silently did nothing, or that
  * only moved part of the range, is caught by the exact content check -- not just an exit code.
+ *
+ * SEED folds into the pattern each side both fills its own buffer with and checks the transfer's result
+ * against; it does not need to be shared with the peer. When both sides are given the same SEED (the
+ * ordinary case), each side's check is checking the bytes the peer actually produced, because the peer
+ * used that same SEED. ci/nixl_two_agent.sh's "corrupt" mode gives the two sides different SEEDs on
+ * purpose, as a negative control: each side still checks against its own SEED, so the checked and the
+ * actual bytes now disagree, and the content check must fail -- proving it is not vacuous.
  */
 #include <algorithm>
 #include <cerrno>
@@ -61,10 +68,10 @@ check(bool ok, const std::string &what) {
 }
 
 // Position-dependent so a transfer that landed shifted, truncated, or byte-swapped is caught, not
-// just one that did nothing.
+// just one that did nothing. seed==0 reproduces the original, unseeded stream exactly.
 uint8_t
-patternByte(size_t i) {
-    return static_cast<uint8_t>((i * 2654435761u) >> 3);
+patternByte(size_t i, uint32_t seed) {
+    return static_cast<uint8_t>(((i * 2654435761u) ^ seed) >> 3);
 }
 
 // Writes str to path atomically from this process's point of view: a reader that opens `path` either
@@ -137,14 +144,17 @@ struct Buffer {
 
 int
 main(int argc, char **argv) {
-    if (argc != 5) {
-        std::cerr << "usage: " << argv[0] << " initiator|target RENDEZVOUS_DIR SIZE WRITE|READ\n";
+    if (argc != 6) {
+        std::cerr << "usage: " << argv[0] << " initiator|target RENDEZVOUS_DIR SIZE WRITE|READ SEED\n";
         return 2;
     }
+    std::cout.setf(std::ios::unitbuf); // flushed line by line: a log killed by a timeout still shows
+                                        // whatever ran before it, instead of losing it in a stdio buffer.
     const std::string role = argv[1];
     const std::string dir = argv[2];
     const size_t size = std::stoul(argv[3]);
     const std::string op_name = argv[4];
+    const uint32_t seed = static_cast<uint32_t>(std::stoul(argv[5]));
     const bool initiator = (role == "initiator");
     const std::string self_name = initiator ? "initiator" : "target";
     const std::string peer_name = initiator ? "target" : "initiator";
@@ -174,9 +184,9 @@ main(int argc, char **argv) {
 
     Buffer buf(size);
     if (initiator) {
-        for (size_t i = 0; i < size; i++) buf.payload[i] = patternByte(i);
+        for (size_t i = 0; i < size; i++) buf.payload[i] = patternByte(i, seed);
     } else {
-        for (size_t i = 0; i < size; i++) buf.payload[i] = static_cast<uint8_t>(~patternByte(i));
+        for (size_t i = 0; i < size; i++) buf.payload[i] = static_cast<uint8_t>(~patternByte(i, seed));
     }
     buf.markCanaries();
 
@@ -232,7 +242,7 @@ main(int argc, char **argv) {
             // The initiator's own buffer now holds what it pulled; check it immediately, before telling
             // the target to look (avoids a race on who checks first).
             for (size_t i = 0; i < size; i++)
-                check(buf.payload[i] == static_cast<uint8_t>(~patternByte(i)), "initiator READ payload mismatch");
+                check(buf.payload[i] == static_cast<uint8_t>(~patternByte(i, seed)), "initiator READ payload mismatch");
         }
         buf.checkCanaries(self_name);
         atomicWrite(dir + "/done." + self_name, "1");
@@ -242,7 +252,7 @@ main(int argc, char **argv) {
         waitAndRead(dir + "/done." + peer_name, 120); // wait for initiator to post+complete first
         if (op == NIXL_WRITE) {
             for (size_t i = 0; i < size; i++)
-                check(buf.payload[i] == patternByte(i), "target WRITE payload mismatch");
+                check(buf.payload[i] == patternByte(i, seed), "target WRITE payload mismatch");
         }
         buf.checkCanaries(self_name);
         atomicWrite(dir + "/done." + self_name, "1");
