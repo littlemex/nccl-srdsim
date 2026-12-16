@@ -127,6 +127,23 @@ if [ "$MODE" = no-standin ]; then
     exit 0
 fi
 
+# NIXL's createBackend needs more than a device to be visible: it discovers the machine's layout through
+# hwloc, and on a GitHub Actions runner (no GPUs, no real EFA) that discovery fails outright ("Failed to
+# discover system topology") even with the device stand-in up, which was mistaken for a provider problem
+# before this was added (real CI, run 49730637053: two_agent_transfer_pass itself failed at createBackend
+# with FI_PROVIDER=efa forced, for this reason). ci/nixl_topology.sh already solves this the same way: a
+# synthetic hwloc XML built from a profile (tools/hwloc_xml.py) under HWLOC_XMLFILE, and the device
+# stand-in told to answer at that profile's PCI addresses and names via SRDSIM_DEVICE_PCI/_NAMES, so hwloc
+# and the stand-in agree on a layout that has EFA devices in it at all.
+PROFILE="$ROOT/profiles/g7.48xlarge.toml"
+hx() { python3 "$ROOT/tools/hwloc_xml.py" "$@"; }
+hx "$PROFILE" > "$WORK/topology.xml"
+export HWLOC_XMLFILE="$WORK/topology.xml"
+export SRDSIM_NUMA_NODES SRDSIM_DEVICE_PCI SRDSIM_DEVICE_NAMES
+SRDSIM_NUMA_NODES=$(hx --numa-nodes "$PROFILE")
+SRDSIM_DEVICE_PCI=$(hx --device-pci "$PROFILE")
+SRDSIM_DEVICE_NAMES=$(hx --device-names "$PROFILE")
+
 SHM=0
 [ "$MODE" = escape ] && SHM=1
 DEVICE_LD="$WORK/device:$LF/lib:$NIXL_PREFIX/lib:$NIXL_PREFIX/lib64"
