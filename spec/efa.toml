@@ -414,7 +414,7 @@ basis_note = "NIXL's own README (ai-dynamo/nixl, src/plugins/libfabric) document
 sources = [
   { source = "nixl_libfabric", quote = "This plugin provides a high-performance RDMA backend for NIXL using the OpenFabrics Interfaces (OFI) Libfabric library." },
   { source = "nixl_libfabric", quote = "Validated compatibility with: - **AWS EFA** (Elastic Fabric Adapter)" },
-  { source = "nixl_libfabric", quote = "numa ... is required for supporting DRAM_SEG memory type NUMA-aware rail selection" },
+  { source = "nixl_libfabric", quote = "is required for supporting DRAM_SEG memory type NUMA-aware rail selection" },
 ]
 checked_by = [
   "test:two_agent_transfer_pass",
