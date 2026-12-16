@@ -15,6 +15,18 @@ set -euo pipefail
 # pingpong must not complete. Needs passwordless sudo, as GitHub's runners have.
 if sudo -n true 2> /dev/null; then
     chmod -R a+rX "$WORK/device" "$WORK/libfabric" "$WORK/fabtests"
+    # The chmod above only reaches inside those three directories. exec() checks search (x) permission on
+    # every directory component of the path, so "nobody" also needs to traverse WORK itself and everything
+    # above it up to $HOME ($RUNNER_TEMP and its own parent on GitHub's runners): without that, sudo's
+    # "nobody" never reaches fi_rdm_pingpong at all and fails with a plain EACCES ("Permission denied") from
+    # timeout(1) itself, before srdsim's own directory-isolation check ever runs (nccl-srdsim#90, ci run
+    # 49736929636). This job's WORK lives entirely under $RUNNER_TEMP, a per-job scratch tree with nothing in
+    # it this check is trying to keep secret from another local user, so opening search-only permission on
+    # its ancestors is the same scope of exposure this check already accepts for the three directories above.
+    for d in "$WORK" "$(dirname "$WORK")" "$(dirname "$(dirname "$WORK")")" "$HOME"; do
+        chmod o+x "$d"
+    done
+    ls -ld "$WORK" "$(dirname "$WORK")" "$(dirname "$(dirname "$WORK")")" "$HOME"
     mine="/tmp/srdsim-$(id -u)"
     timeout 30 "$FT/fi_rdm_pingpong" -p efa -f efa -I 5 -S 64 -E > "$WORK/foreign.server" 2>&1 & server=$!
     sleep 1

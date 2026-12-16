@@ -242,24 +242,38 @@ main(int argc, char **argv) {
             check(std::chrono::steady_clock::now() < deadline, "transfer timed out");
         }
         agent.releaseXferReq(req);
+        // Signal done.initiator now, before this side's own content check: the data motion NIXL
+        // promised (postXferReq/getXferStatus) is already complete at this point, and the peer's
+        // own wait for this file is a wait for "the transfer happened", not "the transfer was
+        // content-correct". A content mismatch below calls check() -> exit(1); if that exit happened
+        // first, the peer (which never reads this process's memory, just this file) would block on
+        // waitAndRead for its own full internal deadline with no way to learn the process is gone,
+        // and only the two_agent_transfer's outer `timeout` wrapper would eventually kill it -- this
+        // is exactly what made every corrupt-mode WRITE case take the full 60s instead of failing
+        // immediately once run_pair stopped failing earlier, at createBackend, for every mode
+        // (nccl-srdsim#90, ci run 49736929636: all four corrupt-mode WRITE pairs hit rc=124).
+        atomicWrite(dir + "/done." + self_name, "1");
         if (op == NIXL_READ) {
-            // The initiator's own buffer now holds what it pulled; check it immediately, before telling
-            // the target to look (avoids a race on who checks first).
+            // The initiator's own buffer now holds what it pulled; check it after signaling done, so
+            // a mismatch here can never strand the target waiting on this file.
             for (size_t i = 0; i < size; i++)
                 check(buf.payload[i] == static_cast<uint8_t>(~patternByte(i, seed)), "initiator READ payload mismatch");
         }
         buf.checkCanaries(self_name);
-        atomicWrite(dir + "/done." + self_name, "1");
         waitAndRead(dir + "/done." + peer_name, 120);
     } else {
         // The target only waits: for WRITE, the payload lands here; for READ, nothing changes here.
         waitAndRead(dir + "/done." + peer_name, 120); // wait for initiator to post+complete first
+        // Signal done.target immediately, before this side's own content check, for the same reason
+        // as above: the initiator's last step is a wait on this exact file, and a WRITE content
+        // mismatch below must not be able to make it wait the full 60s for an ack that a failed
+        // check() -> exit(1) would otherwise never send.
+        atomicWrite(dir + "/done." + self_name, "1");
         if (op == NIXL_WRITE) {
             for (size_t i = 0; i < size; i++)
                 check(buf.payload[i] == patternByte(i, seed), "target WRITE payload mismatch");
         }
         buf.checkCanaries(self_name);
-        atomicWrite(dir + "/done." + self_name, "1");
     }
 
     agent.deregisterMem(reg, &extra);
