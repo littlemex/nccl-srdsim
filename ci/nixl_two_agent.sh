@@ -65,7 +65,8 @@ g++ -std=c++20 -O1 -Wall \
     "$ROOT/tests/nixl/two_agent_transfer.cpp" \
     -L"$NIXL_PREFIX/lib" -L"$NIXL_PREFIX/lib64" -Wl,-rpath,"$NIXL_PREFIX/lib" -Wl,-rpath,"$NIXL_PREFIX/lib64" \
     -lnixl -o "$WORK/two_agent_transfer" > "$WORK/harness-build.log" 2>&1 \
-    || { grep -m10 error "$WORK/harness-build.log"; exit 1; }
+    || { echo "FAIL building the harness; installed libs under $NIXL_PREFIX:"; \
+         find "$NIXL_PREFIX" -name '*.so*' -o -name '*.a'; tail -60 "$WORK/harness-build.log"; exit 1; }
 
 RENDEZVOUS="$WORK/rendezvous-$MODE"
 rm -rf "$RENDEZVOUS"; mkdir -p "$RENDEZVOUS"
