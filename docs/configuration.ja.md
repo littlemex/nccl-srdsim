@@ -110,8 +110,8 @@ device stand-in (`libibverbs.so.1` と `libefa.so.1`。[その文書](device-sta
 | 変数 | 種類 | 既定 | 効果 |
 |---|---|---|---|
 | `SRDSIM_DEVICE_COUNT` | 個数 | `1` | `SRDSIM_DEVICE_PCI` が無いときに stand-in が報告する EFA デバイスの数 (最大 32) |
-| `SRDSIM_DEVICE_PCI` | リスト | `0000:00:10.0`, `0000:00:11.0`, ... | デバイスの PCI アドレスをカンマで区切って並べる。数もこれで決まる |
-| `SRDSIM_DEVICE_NAMES` | リスト | `srdsim0`, `srdsim1`, ... | デバイスの名前を、`SRDSIM_DEVICE_PCI` と同じ順にカンマで区切って並べる |
+| `SRDSIM_DEVICE_PCI` | リスト | `0000:00:10.0`, `0000:00:11.0`, ... | デバイスの PCI アドレスをカンマで区切って並べる。数もこれで決まる。L6 の代役が無いときは、そのホストの EFA のアドレスにする |
+| `SRDSIM_DEVICE_NAMES` | リスト | `srdsim0`, `srdsim1`, ... | デバイスの名前を、`SRDSIM_DEVICE_PCI` と同じ順にカンマで区切って並べる。L6 の代役が無いときは、そのホストの EFA デバイスの名前にする |
 | `SRDSIM_RUN_DIR` | パス | `/tmp/srdsim-EUID` | QP の socket を置くディレクトリ (79 バイトまで)。2 つのプロセスは同じディレクトリを使うときだけつながる |
 | `SRDSIM_EFA_DEVICE_CAPS` | ビットマスク | `profile.h` を参照 | stand-in が報告する efadv の capability ビット |
 | `SRDSIM_DEVICE_LOG` | フラグ | 無し | オブジェクトを作る・変える・消す verbs の呼び出しと、すべてのフレームを stderr に記録する |

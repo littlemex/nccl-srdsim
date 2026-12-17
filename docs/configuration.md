@@ -110,8 +110,8 @@ Read by the device stand-in (`libibverbs.so.1` and `libefa.so.1`, see [its docum
 | Variable | Type | Default | Effect |
 |---|---|---|---|
 | `SRDSIM_DEVICE_COUNT` | count | `1` | How many EFA devices the stand-in reports (at most 32), when `SRDSIM_DEVICE_PCI` is not set |
-| `SRDSIM_DEVICE_PCI` | list | `0000:00:10.0`, `0000:00:11.0`, ... | The devices' PCI addresses, comma separated; also sets how many there are |
-| `SRDSIM_DEVICE_NAMES` | list | `srdsim0`, `srdsim1`, ... | The devices' names, comma separated, in the same order as `SRDSIM_DEVICE_PCI` |
+| `SRDSIM_DEVICE_PCI` | list | `0000:00:10.0`, `0000:00:11.0`, ... | The devices' PCI addresses, comma separated; also sets how many there are. Without the L6 stand-in, the host's EFA addresses |
+| `SRDSIM_DEVICE_NAMES` | list | `srdsim0`, `srdsim1`, ... | The devices' names, comma separated, in the same order as `SRDSIM_DEVICE_PCI`. Without the L6 stand-in, the host's EFA device names |
 | `SRDSIM_RUN_DIR` | path | `/tmp/srdsim-EUID` | The directory of the QP sockets, at most 79 bytes. Two processes reach each other only through the same one |
 | `SRDSIM_EFA_DEVICE_CAPS` | bitmask | see `profile.h` | The efadv device capability bits the stand-in reports |
 | `SRDSIM_DEVICE_LOG` | flag | unset | Logs the verbs calls that create, change or destroy objects, and every frame, to stderr |

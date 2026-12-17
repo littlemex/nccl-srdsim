@@ -118,8 +118,9 @@ struct sd_mr *sd_mr_find(struct sd_context *ctx, uint32_t key);
 
 /*
  * gpu_mem.c: the host view of registered memory. sd_gpu_pin_va gives addr itself, with *pinned 0, when no
- * GPU stand-in is loaded or addr is not its device memory; otherwise its host view, *pinned 1. -1 with
- * errno when the GPU stand-in refuses the range. sd_gpu_pin_dmabuf gives the host view of a DMA-BUF, or
+ * GPU stand-in is loaded or addr is not its device memory; otherwise its host view, *pinned 1. NULL with
+ * errno when the GPU stand-in refuses the range, and NULL with EFAULT when addr is device memory of NVIDIA's
+ * driver, which the stand-in cannot reach. sd_gpu_pin_dmabuf gives the host view of a DMA-BUF, or
  * NULL with errno. sd_gpu_unpin ends a pin.
  */
 unsigned char *sd_gpu_pin_va(void *addr, size_t len, int *pinned);

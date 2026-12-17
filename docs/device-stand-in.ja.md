@@ -24,8 +24,8 @@ CI は `versions.env` が固定する libfabric のリリースでだけ動か�
 | 変数 | 既定値 | 働き |
 |---|---|---|
 | `SRDSIM_DEVICE_COUNT` | `1` | `SRDSIM_DEVICE_PCI` が無いときの EFA デバイスの数 (最大 32) |
-| `SRDSIM_DEVICE_PCI` | `0000:00:10.0`, `0000:00:11.0`, ... | デバイスの PCI アドレスをカンマで区切って並べる。数もこれで決まる |
-| `SRDSIM_DEVICE_NAMES` | `srdsim0`, `srdsim1`, ... | デバイスの名前を、同じ順にカンマで区切って並べる |
+| `SRDSIM_DEVICE_PCI` | `0000:00:10.0`, `0000:00:11.0`, ... | デバイスの PCI アドレスをカンマで区切って並べる。数もこれで決まる。`/sys` が L6 の代役ではなくそのホストのものであるホストでは、そのホストの EFA のアドレスにする。aws-ofi-nccl はそこからアドレスでデバイスを探す |
+| `SRDSIM_DEVICE_NAMES` | `srdsim0`, `srdsim1`, ... | デバイスの名前を、同じ順にカンマで区切って並べる。そうしたホストでは、そのホストの EFA デバイスの名前にする。aws-ofi-nccl は `/sys/class/infiniband/名前/` を読む |
 | `SRDSIM_MODE` | `srd` | `srd`: デバイスの context ごとに、待っている仕事と、RDMA の操作ごとの塊を、一定の範囲の中で乱順に送る。`inorder`: 待ち行列に入った順に送る |
 | `SRDSIM_SEED` | プロセス ID から | context ごとの `srd` の選び方の種。選び方は時間の進み方にも依るので、同じ種でも実行をそのままは再現しない |
 | `SRDSIM_RUN_DIR` | `/tmp/srdsim-EUID` | QP の socket を置くディレクトリ (79 バイトまで)。プロセス同士は同じディレクトリを使うときだけつながる。同じユーザーの 2 つの実行を出会わせたくなければ、別のディレクトリを指定する |

@@ -657,6 +657,9 @@ jobs:
       - name: Message and chunk order
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: ./ci/device_order.sh "$LIBFABRIC_SRC" "$WORK"
+      - name: GPU memory the stand-in cannot reach
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: ./ci/device_memory.sh "$WORK"
       - name: Trace validation
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: ./ci/device_trace.sh "$WORK"
