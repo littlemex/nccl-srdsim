@@ -52,8 +52,8 @@ push していないコミットなら、`git archive --format=tar.gz --prefix=n
 export NAMESPACE=srdsim IMAGE=111122223333.dkr.ecr.us-east-1.amazonaws.com/nccl-srdsim:p6-b200
 export INSTANCE_TYPE=p6-b200.48xlarge GPU_TAINT=nvidia.com/gpu
 export NODE_NAMES=node-a.example.internal,node-b.example.internal
-tests/eks/run.sh 0-gpu-visible
 tests/eks/run.sh 4-topology
+tests/eks/run.sh 0-gpu-visible
 tests/eks/run.sh 3-fi-beside-efa
 tests/eks/run.sh 1-gin-backend
 tests/eks/run.sh 2-gpu-recipe
