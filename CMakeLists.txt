@@ -19,6 +19,14 @@ set(NCCL_PLUGIN_INCLUDE_DIRS "" CACHE STRING
     "Directories holding nccl.h and the plugin headers (nccl_rma.h), separated by ;")
 
 set(SRDSIM_WARNINGS -Wall -Wextra)
+# CMake adds no optimisation flag when no build type is given, and every build here -- CI, the test image,
+# a plain `cmake -S . -B build` -- gives none. The plugin then runs its progress loop unoptimised on NCCL's
+# proxy threads, which call it continuously, and the emulator's speed says more about the compiler than about
+# the design. -O2 is added in that case and nothing else: a release build type would also define NDEBUG and
+# turn off the scheduler's assertions, which the tests rely on. An explicit CMAKE_BUILD_TYPE is used as given.
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  add_compile_options(-O2)
+endif()
 if(SRDSIM_ASAN)
   message(FATAL_ERROR "SRDSIM_ASAN was replaced by -DSRDSIM_SANITIZER=address (clear a cached value with -USRDSIM_ASAN)")
 endif()
