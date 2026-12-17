@@ -126,10 +126,13 @@ On the p6-b200.48xlarge profile, with DMA-BUF registration off and on, these of 
 | `rma` (efa-installer row) | yes, and its signals, written through the GDRCopy stand-in (264 to 368 bytes) | 0.65 MB / 0.65 MB |
 | `rma_duplicate_mr` (efa-installer row) | yes | 10 kB / 10 kB |
 | `eager_multirecv` (efa-installer row) | yes, 20 of 20 cases; its buffers are host memory | none, as required: the device carried its messages and moved no GPU memory |
+| `inflight_close` (efa-installer row) | yes; both scenarios close their communicators with requests in flight (199 closes), the warnings allowed as below | 1.26 GB / 0.17 GB |
 
 `ci/gpu_ofi_nccl.sh` runs 2 of the profile's 8 GPU and EFA pairs by default (`GPU_OFI_PAIRS`). Every open EFA device costs every rank the packet pools of libfabric's efa endpoints: one rank's peak resident memory was 2.8 to 3.8 GB with 2 pairs and 11.2 to 14.8 GB with 8, so two ranks of 8 pairs do not fit a 16 GB runner. With all 8 pairs on a larger host, `nccl_connection` and `nccl_message_transfer` pass every check, and the latter moves 4.4 GB out of and 4.1 GB into GPU memory.
 
 On a real GPU and EFA (p6-b200.48xlarge, the EFA installer 1.52.0 with its aws-ofi-nccl 1.23.0 and libfabric, unmodified, two ranks on one host), all nine of these functional tests pass with DMA-BUF off and on, 18 of 18 runs: the seven above, `inflight_close` and `eager_multirecv`. `rma` prints the known warning above at exit in each of 12 runs there, with exit status 0.
+
+`inflight_close` closes communicators while requests are in flight, which is what it tests, and aws-ofi-nccl warns for each such close and for the requests its freelists still hold. `ci/gpu_ofi_nccl.sh` allows those warnings in that test and no others, requires at least one such close, and allows each freelist no more warnings than there were closes. The number of closes is not fixed: a real host with more EFA devices closes more (800 warnings per run on p6-b200 against about 200 here).
 
 | Test | Stand-ins, efa-installer row | Stand-ins, distribution row | Real GPU and EFA |
 |---|---|---|---|
@@ -137,14 +140,14 @@ On a real GPU and EFA (p6-b200.48xlarge, the EFA installer 1.52.0 with its aws-o
 | `rma` | pass, the known warning at most once | left out (no `EFADV_DEVICE_ATTR_CAPS_UNSOLICITED_WRITE_RECV`) | pass, the known warning once in 12 of 12 runs |
 | `rma_duplicate_mr` | pass | left out (same) | pass |
 | `eager_multirecv` | pass | T25 times out | pass |
-| `inflight_close` | hangs | hangs | pass |
+| `inflight_close` | pass, its intended warnings only | hangs | pass, 40 of 40 runs (both fabrics, DMA-BUF off and on) |
 
 Not yet passing, and why:
 
 | Test | What happens | Cause |
 |---|---|---|
 | `eager_multirecv` (distribution row) | case T25 times out (`isend never accepted eager tag 40`; the peer: `timed out polling grouped recv {30,31}`), 19 of 20 cases pass | not attributed. The same with the shipped plugin and a source build of it, and with the device stand-in delivering in order, so not the stand-in's reordering. On the efa-direct fabric (efa-installer row) all 20 pass. A real EFA host does not select the efa fabric for this test, so no real run of this case exists yet |
-| `inflight_close` | the 4-thread scenario hangs (the single-thread one passes, 10 of 10 iterations). The stacks of both ranks at the timeout: in rank 0 three threads keep calling `isend`, which returns no request because the receiver's message that its buffers are ready has not arrived; rank 1 has posted its receives, closed its communicators (`Closing recv_comm ... with inflight requests. Invalidating domain`) and waits in the test's next `MPI_Allreduce` | a stand-in defect: the same test passes on a real GPU and EFA (below). Not yet fixed; which stand-in loses the message is being traced |
+| `inflight_close` (distribution row) | the 4-thread scenario stops after 130 to 190 of its 200 closes: rank 0's threads keep calling `isend` inside `efa_rdm_cq_progress`, although the receiver's writes announcing its buffers were placed and acknowledged; rank 1 waits in the test's next `MPI_Allreduce` | not attributed. The same test passes on the efa fabric of a real GPU and EFA, 20 of 20 runs, so this is a stand-in gap on that fabric |
 
 ## Next
 

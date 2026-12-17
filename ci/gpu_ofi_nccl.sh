@@ -202,13 +202,21 @@ run() {
 #     wrote into GPU memory through it (its signal updates);
 #   neither rank logged a warning (a missing fact, such as a device's PCI path, is a warning, not an error), but
 #     for a known upstream warning: in the tests of KNOWN_WARNING_TESTS, at most one line of a run that contains
-#     KNOWN_WARNING, which aws-ofi-nccl itself prints on a real GPU and EFA.
+#     KNOWN_WARNING, which aws-ofi-nccl itself prints on a real GPU and EFA; and for a test whose purpose is
+#     to make the plugin warn (INTENDED_WARNING_TESTS), only the warnings that purpose produces, bounded by it.
 # A miss is printed with the reason, and fails the run.
 NEFA=$(hx --efa-count "$PROFILE")
 NO_DATA="nccl_connection reuse_listen_comm"	# tests that open and close connections without moving data
 HOST_TESTS="eager_multirecv"		# tests whose buffers are host memory (NCCL_PTR_HOST)
 GIN_TESTS="rma rma_duplicate_mr"	# tests of the plugin's GIN (RMA) path, which opens GDRCopy
 GIN_SIGNAL_TESTS="rma"			# those that put with a signal, which the plugin writes through GDRCopy
+# Tests that close communicators with requests still in flight, which is their purpose. aws-ofi-nccl warns for each
+# such close, and the communicator's freelists then warn of the entries the requests still hold. Those warnings
+# are the test working, and only those: any other warning fails it, a run with no such close did not test what it
+# is for, and a freelist warns at most once per such close, because it is freed with the communicator.
+INTENDED_WARNING_TESTS="inflight_close"
+INTENDED_CLOSE='with inflight requests. Invalidating domain'
+INTENDED_FREELIST='freelist: there are [0-9]+ in-use entries that are not released'
 gdr_sum() { grep -o "\"$1\":[0-9]*" "$2" 2>/dev/null | awk -F: '{s += $NF} END {print s + 0}'; }
 sum() { grep -o "\"$1\":{\"n\":[0-9]*" "$2" 2>/dev/null | awk -F: '{s += $NF} END {print s + 0}'; }
 dev_sum() { awk -v k="$1" '{for (i = 1; i < NF; i++) if ($i == k) s += $(i + 1)} END {print s + 0}' "$2" 2>/dev/null || echo 0; }
@@ -251,14 +259,25 @@ check() {
         known=$(grep '^WARN' "$log" | grep -cF -- "$KNOWN_WARNING" || true)
         [ "${known:-0}" -le 1 ] || why+=("the known upstream warning $known times, at most once is allowed: $KNOWN_WARNING");;
     esac
-    n=$(grep '^WARN' "$log" | grep -vcF -- "${KNOWN_WARNING:-\001}" || true)
-    [ "$known" -gt 0 ] || n=$(grep -c '^WARN' "$log" || true)
-    [ "${n:-0}" -eq 0 ] || why+=("$n warnings, the first: $(grep '^WARN' "$log" | grep -m1 -vF -- "${KNOWN_WARNING:-\001}" | cut -c1-200)")
+    local warns="$base.warns" closes=0 name per
+    grep '^WARN' "$log" | grep -vF -- "${KNOWN_WARNING:-\001}" > "$warns" || true
+    [ "$known" -gt 0 ] || grep '^WARN' "$log" > "$warns" || true
+    case " $INTENDED_WARNING_TESTS " in *" $t "*)
+        closes=$(grep -cF -- "$INTENDED_CLOSE" "$warns" || true)
+        [ "${closes:-0}" -gt 0 ] || why+=("no communicator was closed with requests in flight, which is what $t tests")
+        while read -r per name; do
+            [ "$per" -le "$closes" ] || why+=("the $name freelist warned $per times after $closes closes with requests in flight")
+        done < <(grep -oE -- "NET/OFI .* $INTENDED_FREELIST" "$warns" | sed -E 's/^NET\/OFI (.*) freelist: .*/\1/' | sort | uniq -c)
+        grep -vF -- "$INTENDED_CLOSE" "$warns" | grep -vE -- "$INTENDED_FREELIST" > "$warns.other" || true
+        mv "$warns.other" "$warns";;
+    esac
+    n=$(wc -l < "$warns")
+    [ "${n:-0}" -eq 0 ] || why+=("$n warnings, the first: $(head -1 "$warns" | cut -c1-200)")
     miss=$(grep -o '"missing":"[^"]*"' "$base.sysfs" 2>/dev/null | sort -u | paste -sd, || true)
     [ -z "$miss" ] || why+=("/sys paths missing from the tree: $miss")
     printf '%-24s dmabuf=%s %s pins-by-address=%s pins-by-dmabuf=%s gpu-bytes-out=%s gpu-bytes-in=%s gdr-bytes-to=%s gdr-bytes-from=%s%s\n' \
         "$t" "$dmabuf" "$([ ${#why[@]} -eq 0 ] && echo PASS || echo FAIL)" "$pv" "$pd" "$out" "$in" "$gto" "$gfrom" \
-        "$([ "$known" -eq 0 ] || echo " known-upstream-warning=$known")" | tee -a "$results"
+        "$([ "$known" -eq 0 ] || echo " known-upstream-warning=$known")$([ "$closes" -eq 0 ] || echo " closes-with-requests-in-flight=$closes")" | tee -a "$results"
     local w; for w in "${why[@]}"; do echo "    $w" | tee -a "$results"; done
     [ ${#why[@]} -eq 0 ]
 }
@@ -334,6 +353,27 @@ for x in ${KNOWN_WARNING_TESTS:-}; do
             echo "control known-warning-$mut FAILED: $x passed the check" | tee -a "$results"; fail=1
         else
             echo "control known-warning-$mut ok: $(grep -m1 -E 'known upstream warning [0-9]+ times|[0-9]+ warnings' "$dst.check" | sed 's/^ *//')" | tee -a "$results"
+        fi
+    done
+done
+# The allowance for a test's intended warnings holds only for them, and only as far as its closes go: a passing
+# run's records with another warning, with a freelist warning more often than there were closes, or with no close
+# at all, must fail the check.
+for x in $INTENDED_WARNING_TESTS; do
+    case " $TESTS " in *" $x "*) ;; *) continue ;; esac
+    for mut in other-warning extra-freelist no-close; do
+        src="$WORK/runs/$x.dmabuf0" RUN_TAG="control-intended-warning-$mut"; dst="$WORK/runs/$x.$RUN_TAG"
+        for f in "$src".*; do cp "$f" "$dst.${f##*.}"; done
+        case $mut in
+        other-warning) echo "WARN: injected by the control: NET/OFI something else went wrong" >> "$dst.log" ;;
+        extra-freelist) n=$(grep '^WARN' "$src.log" | grep -cF -- "$INTENDED_CLOSE")
+            for _ in $(seq 0 "$n"); do echo "WARN: injected by the control: NET/OFI Scheduler freelist: there are 1 in-use entries that are not released"; done >> "$dst.log" ;;
+        no-close) grep -vF -- "$INTENDED_CLOSE" "$src.log" > "$dst.log" ;;
+        esac
+        if results=/dev/null check "$x" 0 > "$dst.check" 2>&1; then
+            echo "control intended-warning-$mut FAILED: $x passed the check" | tee -a "$results"; fail=1
+        else
+            echo "control intended-warning-$mut ok: $(grep -m1 -E '[0-9]+ warnings|freelist warned|no communicator was closed' "$dst.check" | sed 's/^ *//')" | tee -a "$results"
         fi
     done
 done

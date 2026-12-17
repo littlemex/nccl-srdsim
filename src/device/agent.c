@@ -46,6 +46,9 @@ enum sd_frame_type {
 };
 
 #define SD_FF_IMM 1u
+#define SD_MORE 1
+/* How long a QP being destroyed waits for full destinations to take what was posted to it. */
+#define SD_ORPHAN_SEND_MS 2000
 
 struct sd_frame {
 	uint32_t magic;
@@ -274,6 +277,10 @@ static void complete_op(struct sd_op *op, enum sd_status st)
 		.slid = 0xffff,
 	};
 
+	if (op->orphaned) {
+		free_op(op);
+		return;
+	}
 	/* traced only once the provider can read it: an overrun CQ loses the completion, and the trace with it */
 	if (cq_push(op->qp->ex.qp_base.send_cq, &e) && op->has_ah)
 		trace("tx %d:%u %d:%u %llu %d", sd_ctx(op->qp->ex.qp_base.context)->device->index,
@@ -283,14 +290,109 @@ static void complete_op(struct sd_op *op, enum sd_status st)
 	free_op(op);
 }
 
-/* Under ctx->lock: drop everything queued for, waiting on, or arriving at qp, which is going away. */
+static int send_frame(struct sd_qp *from, int dev, uint32_t dst_qpn, struct sd_frame *f, size_t size);
+static void frame_init(struct sd_frame *f, struct sd_context *ctx, struct sd_qp *from, uint8_t type,
+		       uint32_t dst_qpn, uint64_t op_id);
+static ssize_t recv_frame(int fd, void *buf, size_t len);
+static void handle(struct sd_context *ctx, struct sd_qp *qp, struct sd_frame *f, size_t size);
+static int pump_reply(struct sd_context *ctx, struct sd_tx *t);
+static int pump_op(struct sd_context *ctx, struct sd_op *op);
+
+/* The operations a QP being destroyed has refused, so that each requester is told once. */
+struct sd_refused {
+	struct { uint32_t dev, qpn; uint64_t op_id; } *ops;
+	size_t n, cap;
+};
+
+/* Under ctx->lock: tells the requester of req that qp is gone, once per operation. */
+static void refuse(struct sd_context *ctx, struct sd_qp *qp, const struct sd_frame *req, struct sd_refused *r)
+{
+	struct sd_frame f;
+
+	for (size_t i = 0; i < r->n; i++)
+		if (r->ops[i].dev == req->src_dev && r->ops[i].qpn == req->src_qpn && r->ops[i].op_id == req->op_id)
+			return;
+	if (r->n == r->cap) {
+		r->cap = r->cap ? 2 * r->cap : 16;
+		r->ops = realloc(r->ops, r->cap * sizeof(*r->ops));
+		if (!r->ops)
+			abort();
+	}
+	r->ops[r->n].dev = req->src_dev;
+	r->ops[r->n].qpn = req->src_qpn;
+	r->ops[r->n].op_id = req->op_id;
+	r->n++;
+	if (req->type != SD_F_READ_REQ)
+		trace("ack %u:%u %d:%u %llu %d", req->src_dev, req->src_qpn, ctx->device->index, qp->ex.qp_base.qp_num,
+		      (unsigned long long)req->op_id, SD_ST_REMOTE_BAD_DEST_QPN);
+	/* a read is answered as a read, with no data; anything else with an acknowledgement */
+	frame_init(&f, ctx, qp, req->type == SD_F_READ_REQ ? SD_F_READ_RESP : SD_F_ACK, req->src_qpn, req->op_id);
+	f.status = SD_ST_REMOTE_BAD_DEST_QPN;
+	/* best effort, as a dropped packet: a requester whose socket is full or gone learns nothing more */
+	(void)send_frame(qp, (int)req->src_dev, req->src_qpn, &f, sizeof(f));
+}
+
+/*
+ * Under ctx->lock: drop everything queued for, waiting on, or arriving at qp, which is going away, and refuse
+ * what is held at it for want of a receive.
+ */
 void tx_forget_qp(struct sd_context *ctx, struct sd_qp *qp)
 {
 	struct sd_agent *ag = ctx->agent;
 	struct sd_tx **t = &ag->tx;
 	struct sd_op **o = &ag->inflight;
 	struct sd_rxw **w = &ag->rxw;
+	ssize_t got;
 
+	/*
+	 * Frames already queued on the socket had reached the device, which takes a packet as it arrives: they
+	 * are handled as the agent would have, and the answers they make are sent now, while the socket is open.
+	 */
+	while ((got = recv_frame(qp->fd, ag->buf, sizeof(ag->buf))) >= 0)
+		if (got > 0)
+			handle(ctx, qp, (struct sd_frame *)ag->buf, (size_t)got);
+	for (struct sd_tx *x = ag->tx; x; x = x->next)
+		if (x->from == qp && x->kind != SD_TX_OP)
+			while (pump_reply(ctx, x) == SD_MORE)
+				;
+	/*
+	 * A WR posted to qp before the destroy has been handed to the device, which puts it on the wire within
+	 * microseconds of the doorbell; what the destroy takes away is its completion, not its packets. The
+	 * stand-in's agent sends later than that, so a QP destroyed right after a post would otherwise lose
+	 * packets a real device had already sent: a peer then waits for a control message that never comes. Each
+	 * queued op is sent on now, and ends without a completion. A destination that is full stops it, as a
+	 * peer that has gone away stops a real device's sender.
+	 */
+	{
+		/* A full destination is waited for, as a real sender retransmits until the peer takes the packet,
+		 * but not for ever: a peer that has stopped reading would otherwise hold this destroy. */
+		struct timespec start, now;
+		bool gave_up = false;
+
+		clock_gettime(CLOCK_MONOTONIC, &start);
+		for (struct sd_tx *x = ag->tx; x; x = x->next)
+			if (x->from == qp && x->kind == SD_TX_OP && x->op) {
+				int r;
+
+				x->op->orphaned = true;
+				while (!gave_up && (r = pump_op(ctx, x->op)) != 0) {
+					if (r != EAGAIN)
+						continue;
+					clock_gettime(CLOCK_MONOTONIC, &now);
+					if ((now.tv_sec - start.tv_sec) * 1000 + (now.tv_nsec - start.tv_nsec) / 1000000 >=
+					    SD_ORPHAN_SEND_MS) {
+						gave_up = true;
+						trace("orphan-stop %d:%u %d:%u %llu", ctx->device->index,
+						      qp->ex.qp_base.qp_num, x->op->dst_dev, x->op->dst_qpn,
+						      (unsigned long long)x->op->id);
+						break;
+					}
+					usleep(50);
+				}
+				if (!gave_up)
+					x->op = NULL;	/* out, and now in inflight (dropped below), or ended */
+			}
+	}
 	while (*t) {
 		if ((*t)->from == qp) {
 			struct sd_tx *x = *t;
@@ -306,6 +408,34 @@ void tx_forget_qp(struct sd_context *ctx, struct sd_qp *qp)
 	ag->tx_tail = &ag->tx;
 	while (*ag->tx_tail)
 		ag->tx_tail = &(*ag->tx_tail)->next;
+	/*
+	 * What the requesters of qp are still owed an answer for. A real device's sender retransmits a packet until
+	 * the target acknowledges it, or retries one the target turned away for want of a receive (an RNR retry
+	 * without limit); once the QP is gone, its next attempt finds no QP of that number, and the operation ends
+	 * with that error. The stand-in's frames are not retransmitted, so each requester is told now, through
+	 * this QP's socket while it is still open: for a frame held for want of a receive, and for a write whose
+	 * first chunks have arrived. The caller has already removed the QP's name, so nothing more can arrive.
+	 */
+	{
+		struct sd_refused refused = { 0 };
+
+		while (qp->held) {
+			struct sd_held *h = qp->held;
+
+			qp->held = h->next;
+			refuse(ctx, qp, (const struct sd_frame *)h->frame, &refused);
+			free(h);
+		}
+		qp->held_tail = &qp->held;
+		for (struct sd_rxw *x = ag->rxw; x; x = x->next)
+			if (x->dst_qpn == qp->ex.qp_base.qp_num) {
+				struct sd_frame req = { .type = SD_F_WRITE, .src_dev = x->src_dev, .src_qpn = x->src_qpn,
+							.op_id = x->op_id };
+
+				refuse(ctx, qp, &req, &refused);
+			}
+		free(refused.ops);
+	}
 	while (*o) {
 		if ((*o)->qp == qp) {
 			struct sd_op *x = *o;
@@ -454,7 +584,6 @@ static void frame_init(struct sd_frame *f, struct sd_context *ctx, struct sd_qp 
 	f->op_id = op_id;
 }
 
-#define SD_MORE 1
 
 /*
  * Under ctx->lock: sends the next frame of an op. SD_MORE when frames remain, 0 when its frames are all

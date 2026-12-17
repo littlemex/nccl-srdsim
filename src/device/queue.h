@@ -134,6 +134,7 @@ struct sd_op {
 	struct sd_chunks *in;		/* a read's chunks still to arrive */
 	bool sent;			/* every frame is out; it waits in inflight for its answer */
 	bool checked;			/* local keys checked, done once when sending starts */
+	bool orphaned;			/* its QP is being destroyed: sent on, but completed without a CQE */
 };
 
 struct sd_recv {
