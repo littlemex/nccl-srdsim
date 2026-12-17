@@ -599,6 +599,14 @@ EXPORT int ibv_destroy_qp(struct ibv_qp *ibqp)
 	struct sd_qp **p;
 
 	dlog("destroy_qp qpn %u", ibqp->qp_num);
+	/* The name goes first, so that a frame sent from here on fails at its sender (no QP of that number),
+	 * and tx_forget_qp answers every one that arrived before. */
+	{
+		struct sockaddr_un a;
+
+		qp_name(ctx->device->index, ibqp->qp_num, &a);
+		unlink(a.sun_path);
+	}
 	pthread_mutex_lock(&ctx->lock);
 	for (p = &ctx->qps; *p; p = &(*p)->next)
 		if (*p == qp) {
@@ -611,12 +619,6 @@ EXPORT int ibv_destroy_qp(struct ibv_qp *ibqp)
 	if (ibqp->recv_cq != ibqp->send_cq)
 		orphan_cqes(ibqp->recv_cq, ibqp->qp_num);
 	pthread_mutex_unlock(&ctx->lock);
-	{
-		struct sockaddr_un a;
-
-		qp_name(ctx->device->index, ibqp->qp_num, &a);
-		unlink(a.sun_path);
-	}
 	close(qp->fd);
 	while (qp->rq) {
 		struct sd_recv *r = qp->rq;

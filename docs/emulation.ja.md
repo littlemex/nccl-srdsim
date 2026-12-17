@@ -126,10 +126,13 @@ p6-b200.48xlarge の記録の上で、DMA-BUF での登録を切ったときと�
 | `rma` (efa-installer の行) | はい。GDRCopy の代役を通して書かれた合図 (264〜368 バイト) も | 0.65 MB / 0.65 MB |
 | `rma_duplicate_mr` (efa-installer の行) | はい | 10 kB / 10 kB |
 | `eager_multirecv` (efa-installer の行) | はい、20 ケースすべて。バッファはホストのメモリ | 無し (そうでなければならない)。デバイスはメッセージを運び、GPU メモリは動かさなかった |
+| `inflight_close` (efa-installer の行) | はい。2 つの場面とも、要求が残ったまま通信路を閉じる (199 回)。警告は下のとおりに許す | 1.26 GB / 0.17 GB |
 
 `ci/gpu_ofi_nccl.sh` は既定で、記録の 8 組の GPU と EFA のうち 2 組を使う (`GPU_OFI_PAIRS`)。EFA デバイスを 1 つ開くたびに、どのランクも libfabric の efa エンドポイントのパケットの置き場の分のメモリを使う。1 つのランクの使用メモリの最大は、2 組で 2.8〜3.8 GB、8 組で 11.2〜14.8 GB だったので、8 組の 2 ランクは 16 GB の実行マシンに収まらない。もっと大きいホストで 8 組すべてを使うと、`nccl_connection` と `nccl_message_transfer` がすべての確認を通り、後者は GPU メモリから 4.4 GB を出し、4.1 GB を入れる。
 
 本物の GPU と EFA (p6-b200.48xlarge、EFA インストーラ 1.52.0 とその aws-ofi-nccl 1.23.0 と libfabric を手を加えずに、1 台で 2 ランク) では、これらの機能のテスト 9 本がすべて DMA-BUF を切っても入れても通る (18 回中 18 回)。上の 7 本と、`inflight_close` と `eager_multirecv` である。そこでも `rma` は 12 回中 12 回、終了時に上の既知の警告を出し、終了コードは 0 である。
+
+`inflight_close` は、要求が残ったまま通信路を閉じるテストである。aws-ofi-nccl はその閉じのたびに警告を出し、freelist に残った要求についても警告を出す。`ci/gpu_ofi_nccl.sh` は、このテストに限ってこれらの警告だけを許し、ほかの警告は許さない。そのような閉じが少なくとも 1 回あることを求め、freelist ごとの警告は閉じの回数までしか許さない。閉じの回数は決め打ちしない。EFA デバイスの多い本物のホストではもっと多く閉じる (p6-b200 で 1 回に 800 本、ここでは約 200 本)。
 
 | テスト | 代役、efa-installer の行 | 代役、distribution の行 | 本物の GPU と EFA |
 |---|---|---|---|
@@ -137,14 +140,14 @@ p6-b200.48xlarge の記録の上で、DMA-BUF での登録を切ったときと�
 | `rma` | 通る。既知の警告は 1 回まで | 外す (`EFADV_DEVICE_ATTR_CAPS_UNSOLICITED_WRITE_RECV` が無い) | 通る。既知の警告が 12 回中 12 回で 1 回 |
 | `rma_duplicate_mr` | 通る | 外す (同上) | 通る |
 | `eager_multirecv` | 通る | T25 が時間切れ | 通る |
-| `inflight_close` | 止まる | 止まる | 通る |
+| `inflight_close` | 通る。意図した警告だけ | 止まる | 通る。40 回中 40 回 (両方のファブリック、DMA-BUF を切っても入れても) |
 
 まだ通らないものと、その理由:
 
 | テスト | 何が起きるか | 原因 |
 |---|---|---|
 | `eager_multirecv` (distribution の行) | ケース T25 が時間切れになる (`isend never accepted eager tag 40`、相手は `timed out polling grouped recv {30,31}`)。20 ケース中 19 が通る | 原因は未特定。配布されたプラグインでも、ソースからビルドしたプラグインでも、デバイスの代役が順番どおりに届けても同じなので、代役の並べ替えのせいではない。efa-direct ファブリック (efa-installer の行) では 20 ケースすべて通る。本物の EFA のホストはこのテストで efa ファブリックを選ばないので、本物でのこのケースの結果はまだ無い |
-| `inflight_close` | 4 スレッドの場面で止まる (1 スレッドの場面は 10 回中 10 回通る)。時間切れのときの両方のランクのスタック: ランク 0 では 3 つのスレッドが `isend` を呼び続けているが、受け手の「バッファの用意ができた」という知らせが届いていないので、要求が返らない。ランク 1 は受信を出し、通信路を閉じ (`Closing recv_comm ... with inflight requests. Invalidating domain`)、テストの次の `MPI_Allreduce` で待っている | 代役の不具合。同じテストは本物の GPU と EFA で通る (下)。まだ直していない。どの代役が知らせを失うかを追っている |
+| `inflight_close` (distribution の行) | 4 スレッドの場面が、200 回の閉じのうち 130〜190 回のところで止まる。ランク 0 のスレッドは `efa_rdm_cq_progress` の中で `isend` を呼び続ける。受け手がバッファの用意を知らせる書き込みは、届いて確認も返っている。ランク 1 はテストの次の `MPI_Allreduce` で待っている | 原因は未特定。同じテストは本物の GPU と EFA の efa ファブリックで 20 回中 20 回通るので、このファブリックでの代役の足りない点である |
 
 ## 次
 

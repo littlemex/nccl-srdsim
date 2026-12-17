@@ -751,9 +751,9 @@ jobs:
       matrix:
         include:
           - rdma-core: efa-installer
-            # eager_multirecv passes on the efa-direct fabric this rdma-core gives; on the efa fabric its case T25
-            # times out (docs/emulation.md, "Not yet passing").
-            extra-tests: eager_multirecv
+            # eager_multirecv and inflight_close pass on the efa-direct fabric this rdma-core gives; on the efa fabric
+            # they do not yet (docs/emulation.md, "Not yet passing").
+            extra-tests: eager_multirecv inflight_close
             # At exit, aws-ofi-nccl warns that one GIN request was not released. It does so on a real GPU and EFA
             # too, so the warning is upstream behaviour, allowed in rma at most once per run (docs/emulation.md).
             # Review when EFA_INSTALLER_OFI_NCCL changes: the job stops until known-warning-upstream names the
