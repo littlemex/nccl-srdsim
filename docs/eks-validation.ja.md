@@ -53,6 +53,7 @@ export NAMESPACE=srdsim IMAGE=111122223333.dkr.ecr.us-east-1.amazonaws.com/nccl-
 export INSTANCE_TYPE=p6-b200.48xlarge GPU_TAINT=nvidia.com/gpu
 export NODE_NAMES=node-a.example.internal,node-b.example.internal
 tests/eks/run.sh 4-topology
+tests/eks/run.sh 0-gpu-visible
 tests/eks/run.sh 3-fi-beside-efa
 tests/eks/run.sh 1-gin-backend
 tests/eks/run.sh 2-gpu-recipe
@@ -80,10 +81,11 @@ tests/eks/run2.sh 12-c5-loaded-identity
 
 `tests/eks/run.sh` は Job を適用して終わりを待ち、ログと Pod の説明とイベントを `eks-results/<時刻>-<名前>/` に残し、Job を消して、判定どおりの終了コードで終わる。`tests/eks/run.sh render 名前` は適用せずにマニフェストを表示する。`tests/eks/run2.sh` は primary と secondary の両方について同じことをし、`primary-*`・`secondary-*` のファイルを並べて残す。判定に使うのは、Kubernetes 上のリソース名 (`srdsim-` が付く) ではなく、各 Pod 自身が出す `VERDICT <名前>-primary|secondary` の行である。
 
-`GPU_TAINT` は GPU ノードに付いた `NoSchedule` の taint のキーで、どの Job もこれと `workload`・`capacity-reservation` (全部 `operator: Exists`。共有プールの capacity reservation と workload の taint は、このテストが知らなくてよい値を持つため) を許容する。distai-platform の capacity pool が付けるのは `nvidia.com/gpu` (`accelerator.taint`) だけなので、そのプラットフォームでは残り 2 つの toleration は単に使われない。`distai.dev/startup-not-ready` のようなノードの準備待ちの taint は許容しない。ノードの準備ができるまで待つ。`NODE_NAMES` は、各 Job の `nodeAffinity` が縛る `kubernetes.io/hostname` のカンマ区切りの必須リストである。同じインスタンスタイプのノードがほかのテナントにもある共有プールでは、instance-type だけでは安全なノード選択にならない。テスト 4 は何も要求しないので、新しいノードで最初に動かすと、ノードがほかの仕事で埋まっていてもイメージをそこへ取ってこられる。テスト 5・6・7・9 の 2 つの `hostPath` sysfs マウント (下のテスト 5 を参照) には `recursiveReadOnly: Enabled` を付けている。これには Kubernetes 1.31 以上、カーネル 5.12 以上、対応を広告するコンテナランタイム (containerd 2.x。1.7 では不可) がノード側に要る。`kubectl get node -o jsonpath='{.status.runtimeHandlers}'` で確認できる。対応していないノードでは、書き込み可能なまま黙ってフォールバックするのではなく Pod のマウント自体が失敗するので、そこで `FailedMount` が出たらテストでなくクラスタ側を上げる必要があるということである。
+`GPU_TAINT` は GPU ノードに付いた `NoSchedule` の taint のキーで、どの Job もこれと `workload`・`capacity-reservation` (全部 `operator: Exists`。共有プールの capacity reservation と workload の taint は、このテストが知らなくてよい値を持つため) を許容する。distai-platform の capacity pool が付けるのは `nvidia.com/gpu` (`accelerator.taint`) だけなので、そのプラットフォームでは残り 2 つの toleration は単に使われない。`distai.dev/startup-not-ready` のようなノードの準備待ちの taint は許容しない。ノードの準備ができるまで待つ。`NODE_NAMES` は、各 Job の `nodeAffinity` が縛る `kubernetes.io/hostname` のカンマ区切りの必須リストである。同じインスタンスタイプのノードがほかのテナントにもある共有プールでは、instance-type だけでは安全なノード選択にならない。ノードはクラスタ全体のものなので、一覧 (`kubectl get nodes -l node.kubernetes.io/instance-type=$INSTANCE_TYPE -o jsonpath='{range .items[*]}{.metadata.labels.kubernetes\.io/hostname}{"\n"}{end}' | paste -sd, -` で `NODE_NAMES` の形のまま出る) にはクラスタ全体の読み取り権限が要る。権限が 1 つの namespace の中だけの利用者は、ノード名をクラスタの管理者から受け取る。テスト 4 は何も要求しないので、新しいノードで最初に動かすと、ノードがほかの仕事で埋まっていてもイメージをそこへ取ってこられる。テスト 5・6・7・9 の 2 つの `hostPath` sysfs マウント (下のテスト 5 を参照) には `recursiveReadOnly: Enabled` を付けている。これには Kubernetes 1.31 以上、カーネル 5.12 以上、対応を広告するコンテナランタイム (containerd 2.x。1.7 では不可) がノード側に要る。`kubectl get node -o jsonpath='{.status.runtimeHandlers}'` で確認できる。対応していないノードでは、書き込み可能なまま黙ってフォールバックするのではなく Pod のマウント自体が失敗するので、そこで `FailedMount` が出たらテストでなくクラスタ側を上げる必要があるということである。
 
 | # | Job | GPU | EFA | 時間 | PASS の条件 |
 |---|---|---|---|---|---|
+| 0 | `0-gpu-visible` | 1 | 0 | 1 分 (とイメージの取得) | Pod の中の `nvidia-smi` が要求した 1 枚の GPU だけを、名前・compute capability・ドライバーのバージョンつきで表示する |
 | 4 | `4-topology` | 0 | 0 | 2 分 (とイメージの取得) | GPU と EFA デバイスが NUMA ノードつきで見つかり、`tools/hwloc_xml.py` が結果を同じ EFA の数で読み戻せる |
 | 3 | `3-fi-beside-efa` | 0 | 1 | 2 分 | `test_fi_beside_efa` が通る: 名指ししないと `efa` に答えるのはデバイスだけでメッセージを運び、名指しするとプロバイダだけが答える。終わったあともデバイスが同じドメインを返す |
 | 1 | `1-gin-backend` | 2 | 1 | 10 分 | `NCCL_GIN_TYPE` を設定せずに、インストーラの部品の上で `gin_signal_order` が誤った要素 0 で終わり、NCCL のログに使ったバックエンドが出る (`DEFAULT_BACKEND` として表示)。`NCCL_GIN_TYPE=2` (proxy) と `5` (EFA-GDA)、および nccl-srdsim 自身のプラグインを通す 1 回の結果は記録するだけで判定しない |
