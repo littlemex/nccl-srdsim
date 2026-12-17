@@ -149,6 +149,8 @@ GPU で危ないのはデッドロックである。アプリケーションの�
 | green (`SRDSIM_DELIVERY_CONTEXT=green`) | green context (デバイスが許す最も小さい SM、つまりストリーミングマルチプロセッサの組に限った CUDA コンテキスト) からコピーする | VMM のウィンドウと CUDA 12.4 以降 | GPU のタイムスライスは待たないが、モジュールの読み込みが持つ primary context のロックは待つ。カーネルが待っている間に何も読み込まず何も解放しないアプリケーション向け |
 | GDRCopy (ビルドの選択) | ウィンドウを GPU の BAR (PCIe のメモリの窓) でプロセスにマップし、CPU が書く | `/dev/gdrdrv`、そして primary でなければ VMM のウィンドウ。GPU のページに揃っていないウィンドウは、終わるのを待つ CUDA のコピーに切り替わる | GPU の何も待たない |
 
+EKS のイメージ (`tests/eks/Dockerfile`) は、プラグインを `SRDSIM_WITH_GDRCOPY=ON` でビルドする。デバイスのウィンドウを CUDA のコピーで書くときは、プラグインが最初のデバイスのウィンドウの登録時に、NCCL の WARN と標準エラーの両方でそのことと理由 (GDRCopy 無しのビルド、`SRDSIM_NO_GDRCOPY`、`/dev/gdrdrv` が無くて `gdr_open` が失敗した) を言う。待つあいだカーネルが居座るアプリケーション (DeepEP など) は、そのときカーネル自身の時間切れで `unspecified launch failure` で終わる。これは上のデッドロックで、遅さではない。
+
 ## シグナル
 
 シグナルのユニットは、宛先ランクのシグナルのウィンドウにある 64 ビットの値 (シグナルワード) に足す。足すのは、`NCCL_GIN_SIGNAL_OP_ADD` ならシグナルの値、それ以外なら 1 である。
