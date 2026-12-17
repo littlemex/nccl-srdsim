@@ -74,6 +74,13 @@ struct sd_mr {
 	int mr_type;			/* enum ibv_mr_type; 0 is IBV_MR_TYPE_MR */
 	int access;
 	uint64_t iova;
+	/*
+	 * Where the agent reaches the MR's bytes: ibv_mr.addr, unless that is GPU stand-in device memory,
+	 * which host code cannot address; then the host view srdsim_gpu_contract_v1 gave (gpu_mem.c), held
+	 * pinned until the MR is deregistered (gpu_pinned).
+	 */
+	unsigned char *host;
+	int gpu_pinned;
 	struct sd_mr *next;
 };
 
@@ -108,6 +115,16 @@ void sd_gid_of(int device, union ibv_gid *gid);
 
 /* Under ctx->lock: the MR whose key is key, or NULL. */
 struct sd_mr *sd_mr_find(struct sd_context *ctx, uint32_t key);
+
+/*
+ * gpu_mem.c: the host view of registered memory. sd_gpu_pin_va gives addr itself, with *pinned 0, when no
+ * GPU stand-in is loaded or addr is not its device memory; otherwise its host view, *pinned 1. -1 with
+ * errno when the GPU stand-in refuses the range. sd_gpu_pin_dmabuf gives the host view of a DMA-BUF, or
+ * NULL with errno. sd_gpu_unpin ends a pin.
+ */
+unsigned char *sd_gpu_pin_va(void *addr, size_t len, int *pinned);
+unsigned char *sd_gpu_pin_dmabuf(int fd, uint64_t offset, size_t len);
+void sd_gpu_unpin(unsigned char *host);
 
 /*
  * Under ctx->lock: the AH number gid has in pd, or 0xffff when pd has no AH for it. assumed: a receive

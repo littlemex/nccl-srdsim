@@ -595,6 +595,12 @@ EXPORT struct ibv_mr *ibv_reg_mr_iova2(struct ibv_pd *pd, void *addr, size_t len
 	m->ibv_mr.pd = pd;
 	m->ibv_mr.addr = addr;
 	m->ibv_mr.length = length;
+	m->host = sd_gpu_pin_va(addr, length, &m->gpu_pinned);
+	if (!m->host) {
+		dlog("reg_mr %p+%zu -> %s (the GPU stand-in refused the range)", addr, length, strerror(errno));
+		free(m);
+		return NULL;
+	}
 	use(&((struct sd_pd *)pd)->users, 1);
 	pthread_mutex_lock(&sc->lock);
 	m->ibv_mr.lkey = m->ibv_mr.rkey = m->ibv_mr.handle = sc->next_key++;
@@ -604,6 +610,16 @@ EXPORT struct ibv_mr *ibv_reg_mr_iova2(struct ibv_pd *pd, void *addr, size_t len
 	dlog("reg_mr %p+%zu iova 0x%llx access 0x%x -> key 0x%x", addr, length,
 	     (unsigned long long)iova, access, m->ibv_mr.lkey);
 	return &m->ibv_mr;
+}
+
+/*
+ * The CUDA-enabled efa provider also links the IBVERBS_1.1 form, which verbs.h's ibv_reg_mr macro calls when
+ * the access flags are a constant without IBV_ACCESS_OPTIONAL_RANGE: the same registration, IOVA = address.
+ */
+#undef ibv_reg_mr
+EXPORT struct ibv_mr *ibv_reg_mr(struct ibv_pd *pd, void *addr, size_t length, int access)
+{
+	return ibv_reg_mr_iova2(pd, addr, length, (uintptr_t)addr, (unsigned int)access);
 }
 
 struct sd_mr *sd_mr_find(struct sd_context *ctx, uint32_t key)
@@ -616,13 +632,56 @@ struct sd_mr *sd_mr_find(struct sd_context *ctx, uint32_t key)
 	return NULL;
 }
 
+/*
+ * Only with SRDSIM_DEVICE_DMABUF=1, and only for a DMA-BUF of the GPU stand-in (src/gpu): without it the
+ * call fails with EOPNOTSUPP, as it always did, and the provider registers by address instead.
+ */
 EXPORT struct ibv_mr *ibv_reg_dmabuf_mr(struct ibv_pd *pd, uint64_t offset, size_t length,
 					uint64_t iova, int fd, int access)
 {
-	(void)pd; (void)offset; (void)length; (void)iova; (void)fd; (void)access;
-	dlog("reg_dmabuf_mr -> EOPNOTSUPP");
-	errno = EOPNOTSUPP;
-	return NULL;
+	struct sd_context *sc = ctx_of(pd->context);
+	const char *on = getenv("SRDSIM_DEVICE_DMABUF");
+	unsigned char *host;
+	struct sd_mr *m;
+
+	if (!on || strcmp(on, "1")) {
+		dlog("reg_dmabuf_mr -> EOPNOTSUPP");
+		errno = EOPNOTSUPP;
+		return NULL;
+	}
+	if (!length || length > SD_MAX_MR_SIZE) {
+		errno = EINVAL;
+		return NULL;
+	}
+	host = sd_gpu_pin_dmabuf(fd, offset, length);
+	if (!host) {
+		dlog("reg_dmabuf_mr fd %d+%llu -> %s", fd, (unsigned long long)offset, strerror(errno));
+		return NULL;
+	}
+	m = calloc(1, sizeof(*m));
+	if (!m) {
+		sd_gpu_unpin(host);
+		errno = ENOMEM;
+		return NULL;
+	}
+	m->mr_type = 1;			/* IBV_MR_TYPE_DMABUF_MR */
+	m->access = access;
+	m->iova = iova;
+	m->host = host;
+	m->gpu_pinned = 1;
+	m->ibv_mr.context = pd->context;
+	m->ibv_mr.pd = pd;
+	m->ibv_mr.addr = (void *)(uintptr_t)iova;
+	m->ibv_mr.length = length;
+	use(&((struct sd_pd *)pd)->users, 1);
+	pthread_mutex_lock(&sc->lock);
+	m->ibv_mr.lkey = m->ibv_mr.rkey = m->ibv_mr.handle = sc->next_key++;
+	m->next = sc->mrs;
+	sc->mrs = m;
+	pthread_mutex_unlock(&sc->lock);
+	dlog("reg_dmabuf_mr fd %d+%llu len %zu iova 0x%llx access 0x%x -> key 0x%x", fd, (unsigned long long)offset,
+	     length, (unsigned long long)iova, access, m->ibv_mr.lkey);
+	return &m->ibv_mr;
 }
 
 EXPORT int ibv_dereg_mr(struct ibv_mr *mr)
@@ -639,6 +698,8 @@ EXPORT int ibv_dereg_mr(struct ibv_mr *mr)
 		}
 	pthread_mutex_unlock(&sc->lock);
 	use(&((struct sd_pd *)mr->pd)->users, -1);
+	if (((struct sd_mr *)mr)->gpu_pinned)
+		sd_gpu_unpin(((struct sd_mr *)mr)->host);
 	free((struct sd_mr *)mr);
 	return 0;
 }

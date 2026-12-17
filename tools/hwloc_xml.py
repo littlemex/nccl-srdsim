@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Writes the hwloc XML topology of a machine described in profiles/*.toml.
 
-    tools/hwloc_xml.py [--swap-efa-numa] PROFILE > topology.xml
-    tools/hwloc_xml.py [--swap-efa-numa] --device-pci|--device-names|--numa-nodes|--gpus|--efa-count PROFILE
+    tools/hwloc_xml.py [--swap-efa-numa] [--pairs=N] PROFILE > topology.xml
+    tools/hwloc_xml.py [--swap-efa-numa] [--pairs=N] --device-pci|--device-names|--numa-nodes|--gpus|--efa-count PROFILE
 
 The first form writes what HWLOC_XMLFILE loads: one package and NUMA node per NUMA node of the profile,
 and under each, the PCI roots and bridges the profile lists for that node's devices, each once, so that
@@ -16,6 +16,10 @@ The other forms print what the device stand-in and a harness need to match the p
 SRDSIM_DEVICE_PCI and of SRDSIM_DEVICE_NAMES that put its EFA devices at the profile's addresses under the
 profile's names, in the order the profile lists them, the number of NUMA nodes, the GPUs' PCI addresses
 (space separated) and the number of EFA devices.
+
+--pairs=N keeps the first N GPUs and the first N EFA devices of the profile, in its order, and drops the rest:
+part of the machine, for a host too small to run every device of it (each open EFA device costs every rank
+its endpoints' packet pools). Every form takes it, so all of a run's views keep the same devices.
 
 --swap-efa-numa gives the EFA devices the NUMA nodes in the reverse order, for a control that the answer moves
 with the layout; it fails when that leaves the layout as it was.
@@ -96,8 +100,18 @@ def emit(w, depth, node, level):
             w.close(depth)
 
 
-def load(profile, swap):
+def load(profile, swap, pairs=None):
     p = tomllib.load(open(profile, "rb"))
+    if pairs is not None:
+        kept = {"gpu": 0, "efa": 0}
+        devices = []
+        for d in p["device"]:
+            if kept[d["kind"]] < pairs:
+                kept[d["kind"]] += 1
+                devices.append(d)
+        if min(kept.values()) < pairs:
+            sys.exit(f"{profile}: --pairs={pairs}, but it has {kept['gpu']} GPUs and {kept['efa']} EFA devices to keep")
+        p["device"] = devices
     if swap:
         efa = [d for d in p["device"] if d["kind"] == "efa"]
         numas = [d["numa"] for d in efa]
@@ -142,12 +156,13 @@ def write(p):
 def main(argv):
     args = argv[1:]
     swap = "--swap-efa-numa" in args
-    args = [a for a in args if a != "--swap-efa-numa"]
+    pairs = next((int(a.split("=", 1)[1]) for a in args if a.startswith("--pairs=")), None)
+    args = [a for a in args if a != "--swap-efa-numa" and not a.startswith("--pairs=")]
     if len(args) == 1:
-        sys.stdout.write(write(load(args[0], swap)))
+        sys.stdout.write(write(load(args[0], swap, pairs)))
         return 0
     if len(args) == 2:
-        p = load(args[1], swap)
+        p = load(args[1], swap, pairs)
         efa = [d for d in p["device"] if d["kind"] == "efa"]
         out = {"--device-pci": lambda: ",".join(d["bus"] for d in efa),
                "--device-names": lambda: ",".join(d["name"] for d in efa),

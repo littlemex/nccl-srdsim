@@ -115,5 +115,33 @@ Read by the device stand-in (`libibverbs.so.1` and `libefa.so.1`, see [its docum
 | `SRDSIM_RUN_DIR` | path | `/tmp/srdsim-EUID` | The directory of the QP sockets, at most 79 bytes. Two processes reach each other only through the same one |
 | `SRDSIM_EFA_DEVICE_CAPS` | bitmask | see `profile.h` | The efadv device capability bits the stand-in reports |
 | `SRDSIM_DEVICE_LOG` | flag | unset | Logs the verbs calls that create, change or destroy objects, and every frame, to stderr |
-| `SRDSIM_DEVICE_STATS` | flag | unset | Appends one line per device context at close: frames handled, frames that overtook an earlier operation of the same QP to the same destination, and chunks drawn out of order |
+| `SRDSIM_DEVICE_STATS` | path | unset | Appends one line per device context at close to this file: frames handled, frames that overtook an earlier operation of the same QP to the same destination, chunks drawn out of order, and payload bytes read from (`gpu_out`) and placed into (`gpu_in`) GPU memory of the GPU stand-in |
+| `SRDSIM_DEVICE_DMABUF` | flag | unset | Lets `ibv_reg_dmabuf_mr` register DMA-BUFs of the GPU stand-in; without it, the call fails with `EOPNOTSUPP` |
 | `SRDSIM_DEVICE_TRACE` | flag | unset | Writes the trace `tools/trace_check.py` checks against the device model |
+
+## GPU stand-in
+
+Read by the GPU stand-in (`libcuda.so.1`, `libcudart.so.13` and `libnvidia-ml.so.1` from `src/gpu`, see [docs/emulation.md](emulation.md)), which takes the place of NVIDIA's driver and runtime on a host with no GPU.
+
+| Variable | Type | Default | Effect |
+|---|---|---|---|
+| `SRDSIM_GPU` | name | unset | `1` turns the stand-in on; with any other value it reports no device |
+| `SRDSIM_GPU_FORCE` | name | unset | `1` lets the stand-in report devices on a host that has an NVIDIA driver, which it otherwise refuses |
+| `SRDSIM_GPU_COUNT` | count | `1` | How many GPUs the stand-in reports (at most 32), when `SRDSIM_GPU_PCI` is not set |
+| `SRDSIM_GPU_PCI` | list | `0000:80:00.0`, `0000:81:00.0`, ... | The GPUs' PCI addresses, comma separated; also sets how many there are |
+| `SRDSIM_GPU_STRICT` | name | unset | `1` aborts on the first call of an entry point the stand-in declares but does not implement |
+| `SRDSIM_GPU_DMABUF` | flag | `1` | Whether `cuMemGetHandleForAddressRange` hands out DMA-BUF file descriptors, and the devices report DMA-BUF support |
+| `SRDSIM_GPU_DEVICE_MEMORY` | name | unset | `host` makes device memory readable and writable by the host at its device address, as no GPU allows; otherwise only the stand-in's own copies reach it |
+| `SRDSIM_GPU_DRIVER_VERSION` | count | `CUDA_VERSION` of the headers it was built with | The version `cuDriverGetVersion` reports |
+| `SRDSIM_GPU_LOG` | flag | unset | Logs calls to stderr; set at all, any value turns it on |
+| `SRDSIM_GPU_STATS` | path | unset | Appends one JSON line per process at exit to this file: the calls made, by the library that made them, and the calls of entry points it does not implement |
+
+## Host topology stand-in
+
+Read by `libsrdsim-sysfs.so` (`src/topo`), which shows a process `/sys` entries written from a profile by `tools/sysfs_tree.py`, in place of the host's.
+
+| Variable | Type | Default | Effect |
+|---|---|---|---|
+| `SRDSIM_SYSFS_ROOT` | path | none: required | The tree to show. Without an absolute path to a tree from `tools/sysfs_tree.py`, the library exits at load |
+| `SRDSIM_SYSFS_STATS` | path | unset | Appends JSON lines to this file: each path under a shown prefix that the tree does not have, when it is asked for, and at exit how many paths were shown and which libraries the process had loaded |
+| `SRDSIM_SYSFS_LOG` | name | unset | `1` logs each shown path to stderr |
