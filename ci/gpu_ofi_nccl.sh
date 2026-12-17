@@ -7,7 +7,7 @@
 #
 #   ci/gpu_ofi_nccl.sh LIBFABRIC_SRC OFI_NCCL_SRC INSTALLER_DIR GDRCOPY_SRC WORK
 #   [RDMA_CORE=efa-installer|distribution] [EXCLUDE_TESTS="T ..." EXCLUDE_FEATURE=EFADV_...] [EXTRA_TESTS="T ..."]
-#   [PENDING_TESTS="T ..." PENDING_REASON="..."]
+#   [KNOWN_WARNING_TESTS="T ..." KNOWN_WARNING="text" KNOWN_WARNING_UPSTREAM=aws-ofi-nccl-release KNOWN_WARNING_EVIDENCE="..."]
 #
 # LIBFABRIC_SRC is libfabric at LIBFABRIC_COMMIT, not configured; OFI_NCCL_SRC aws-ofi-nccl at
 # AWS_OFI_NCCL_TESTS_COMMIT; INSTALLER_DIR the unpacked EFA installer of EFA_INSTALLER_VERSION; GDRCOPY_SRC
@@ -200,7 +200,9 @@ run() {
 #   /sys was answered from the profile's tree and nothing under the shown prefixes was missing;
 #   for the tests that use the plugin's GIN (RMA) path, both ranks opened the GDRCopy stand-in and the plugin
 #     wrote into GPU memory through it (its signal updates);
-#   neither rank logged a warning (a missing fact, such as a device's PCI path, is a warning, not an error).
+#   neither rank logged a warning (a missing fact, such as a device's PCI path, is a warning, not an error), but
+#     for a known upstream warning: in the tests of KNOWN_WARNING_TESTS, at most one line of a run that contains
+#     KNOWN_WARNING, which aws-ofi-nccl itself prints on a real GPU and EFA.
 # A miss is printed with the reason, and fails the run.
 NEFA=$(hx --efa-count "$PROFILE")
 NO_DATA="nccl_connection reuse_listen_comm"	# tests that open and close connections without moving data
@@ -244,12 +246,19 @@ check() {
     case " $GIN_SIGNAL_TESTS " in *" $t "*)
         [ "$gto" -gt 0 ] || why+=("nothing written into GPU memory through the GDRCopy stand-in");;
     esac
-    n=$(grep -c '^WARN' "$log" || true)
-    [ "${n:-0}" -eq 0 ] || why+=("$n warnings, the first: $(grep -m1 '^WARN' "$log" | cut -c1-200)")
+    known=0
+    case " ${KNOWN_WARNING_TESTS:-} " in *" $t "*)
+        known=$(grep '^WARN' "$log" | grep -cF -- "$KNOWN_WARNING" || true)
+        [ "${known:-0}" -le 1 ] || why+=("the known upstream warning $known times, at most once is allowed: $KNOWN_WARNING");;
+    esac
+    n=$(grep '^WARN' "$log" | grep -vcF -- "${KNOWN_WARNING:-\001}" || true)
+    [ "$known" -gt 0 ] || n=$(grep -c '^WARN' "$log" || true)
+    [ "${n:-0}" -eq 0 ] || why+=("$n warnings, the first: $(grep '^WARN' "$log" | grep -m1 -vF -- "${KNOWN_WARNING:-\001}" | cut -c1-200)")
     miss=$(grep -o '"missing":"[^"]*"' "$base.sysfs" 2>/dev/null | sort -u | paste -sd, || true)
     [ -z "$miss" ] || why+=("/sys paths missing from the tree: $miss")
-    printf '%-24s dmabuf=%s %s pins-by-address=%s pins-by-dmabuf=%s gpu-bytes-out=%s gpu-bytes-in=%s gdr-bytes-to=%s gdr-bytes-from=%s\n' \
-        "$t" "$dmabuf" "$([ ${#why[@]} -eq 0 ] && echo PASS || echo FAIL)" "$pv" "$pd" "$out" "$in" "$gto" "$gfrom" | tee -a "$results"
+    printf '%-24s dmabuf=%s %s pins-by-address=%s pins-by-dmabuf=%s gpu-bytes-out=%s gpu-bytes-in=%s gdr-bytes-to=%s gdr-bytes-from=%s%s\n' \
+        "$t" "$dmabuf" "$([ ${#why[@]} -eq 0 ] && echo PASS || echo FAIL)" "$pv" "$pd" "$out" "$in" "$gto" "$gfrom" \
+        "$([ "$known" -eq 0 ] || echo " known-upstream-warning=$known")" | tee -a "$results"
     local w; for w in "${why[@]}"; do echo "    $w" | tee -a "$results"; done
     [ ${#why[@]} -eq 0 ]
 }
@@ -273,12 +282,18 @@ control() {
 TESTS="${GPU_OFI_TESTS:-nccl_connection nccl_message_transfer ring reuse_listen_comm grouped_recv rma rma_duplicate_mr}"
 # EXTRA_TESTS: tests a row adds, which pass only with its rdma-core (docs/emulation.md says why the others do not).
 TESTS="$TESTS ${EXTRA_TESTS:-}"
-# PENDING_TESTS: tests that run and are reported but not judged, while what decides them is awaited; PENDING_REASON
-# says what that is. Each must be one of the tests run here.
-if [ -n "${PENDING_TESTS:-}" ]; then
-    [ -n "${PENDING_REASON:-}" ] || { echo "PENDING_TESTS needs PENDING_REASON, what the decision waits on" >&2; exit 2; }
-    for x in $PENDING_TESTS; do
-        case " $TESTS " in *" $x "*) ;; *) echo "PENDING_TESTS names $x, which is not run here" >&2; exit 2 ;; esac
+# KNOWN_WARNING_TESTS: tests in which the warning KNOWN_WARNING, which aws-ofi-nccl prints on a real GPU and EFA too,
+# is allowed once per run and not more. KNOWN_WARNING_EVIDENCE says where it was seen, KNOWN_WARNING_UPSTREAM the
+# aws-ofi-nccl release that printed it: when EFA_INSTALLER_OFI_NCCL moves to another release, the job stops until
+# the warning is checked on a real GPU and EFA again and the row names the new release.
+if [ -n "${KNOWN_WARNING_TESTS:-}" ]; then
+    [ -n "${KNOWN_WARNING:-}" ] && [ -n "${KNOWN_WARNING_EVIDENCE:-}" ] \
+        || { echo "KNOWN_WARNING_TESTS needs KNOWN_WARNING and KNOWN_WARNING_EVIDENCE" >&2; exit 2; }
+    [ "${KNOWN_WARNING_UPSTREAM:-}" = "$EFA_INSTALLER_OFI_NCCL" ] || {
+        echo "the known warning was seen with aws-ofi-nccl ${KNOWN_WARNING_UPSTREAM:-(none named)}, and the installer ships" \
+             "$EFA_INSTALLER_OFI_NCCL: check it on a real GPU and EFA with that release, then update the row" >&2; exit 2; }
+    for x in $KNOWN_WARNING_TESTS; do
+        case " $TESTS " in *" $x "*) ;; *) echo "KNOWN_WARNING_TESTS names $x, which is not run here" >&2; exit 2 ;; esac
     done
 fi
 for x in ${EXCLUDE_TESTS:-}; do
@@ -293,24 +308,35 @@ results="$WORK/results.txt"; : > "$results"
 # on the host's kernel.
 echo "kernel $(uname -r)" | tee -a "$results"
 echo "rdma-core ${RDMA_CORE:-efa-installer} $rdma_ver${EXCLUDE_TESTS:+, left out: $EXCLUDE_TESTS (no $EXCLUDE_FEATURE)}" | tee -a "$results"
+[ -z "${KNOWN_WARNING_TESTS:-}" ] || echo "known upstream warning in $KNOWN_WARNING_TESTS, at most once per run: $KNOWN_WARNING ($KNOWN_WARNING_EVIDENCE)" | tee -a "$results"
 for dmabuf in 0 1; do
     for t in $TESTS; do
         RUN_TAG="dmabuf$dmabuf"
         rc=0; run "$t" "$WORK/gpu" "$WORK/device" SRDSIM_GPU=1 SRDSIM_GPU_DMABUF=$dmabuf SRDSIM_DEVICE_DMABUF=$dmabuf || rc=$?
-        case " ${PENDING_TESTS:-} " in *" $t "*) pending=1 ;; *) pending=0 ;; esac
         if [ $rc -ne 0 ]; then
-            echo "$t dmabuf=$dmabuf FAIL: exit $rc" | tee -a "$results"; [ $pending = 1 ] || fail=1; tail -25 "$WORK/runs/$t.$RUN_TAG.log"
+            echo "$t dmabuf=$dmabuf FAIL: exit $rc" | tee -a "$results"; fail=1; tail -25 "$WORK/runs/$t.$RUN_TAG.log"
         fi
-        if [ $pending = 1 ]; then
-            check "$t" "$dmabuf" || true
-            echo "    PENDING, not judged: $PENDING_REASON" | tee -a "$results"
-        else
-            check "$t" "$dmabuf" || fail=1
-        fi
+        check "$t" "$dmabuf" || fail=1
     done
 done
 
 # Controls, each of which must fail, and for its own reason.
+# The allowance for the known warning holds only for it, once: a passing run's records with the warning twice, or
+# with another count in its text, must fail the check.
+for x in ${KNOWN_WARNING_TESTS:-}; do
+    for mut in twice other-count; do
+        src="$WORK/runs/$x.dmabuf0" RUN_TAG="control-known-warning-$mut"; dst="$WORK/runs/$x.$RUN_TAG"
+        for f in "$src".*; do cp "$f" "$dst.${f##*.}"; done
+        line="WARN: injected by the control: $KNOWN_WARNING"
+        if [ $mut = twice ]; then printf '%s\n%s\n' "$line" "$line" >> "$dst.log"
+        else grep -vF -- "$KNOWN_WARNING" "$src.log" > "$dst.log"; echo "${line/there are 1 /there are 2 }" >> "$dst.log"; fi
+        if results=/dev/null check "$x" 0 > "$dst.check" 2>&1; then
+            echo "control known-warning-$mut FAILED: $x passed the check" | tee -a "$results"; fail=1
+        else
+            echo "control known-warning-$mut ok: $(grep -m1 -E 'known upstream warning [0-9]+ times|[0-9]+ warnings' "$dst.check" | sed 's/^ *//')" | tee -a "$results"
+        fi
+    done
+done
 control no-gpu nccl_message_transfer "$WORK/gpu" "$WORK/device" 'cudaErrorNoDevice'
 control no-contract nccl_message_transfer "$WORK/gpu" "$WORK/device-no-contract" 'Segmentation fault|signal 11' SRDSIM_GPU=1 SRDSIM_GPU_DMABUF=0
 control corrupt-gpu-writes ring "$WORK/gpu" "$WORK/device-corrupt-gpu" 'Data validation failed' SRDSIM_GPU=1 SRDSIM_GPU_DMABUF=0
