@@ -24,8 +24,8 @@ CI runs it under the libfabric release `versions.env` pins, and only that one.
 | Variable | Default | Effect |
 |---|---|---|
 | `SRDSIM_DEVICE_COUNT` | `1` | How many EFA devices there are (at most 32), when `SRDSIM_DEVICE_PCI` is not set |
-| `SRDSIM_DEVICE_PCI` | `0000:00:10.0`, `0000:00:11.0`, ... | The devices' PCI addresses, comma separated; also says how many there are |
-| `SRDSIM_DEVICE_NAMES` | `srdsim0`, `srdsim1`, ... | The devices' names, comma separated, in the same order |
+| `SRDSIM_DEVICE_PCI` | `0000:00:10.0`, `0000:00:11.0`, ... | The devices' PCI addresses, comma separated; also says how many there are. On a host whose `/sys` is its own rather than the L6 stand-in's, the host's EFA addresses: aws-ofi-nccl looks the devices up there by address |
+| `SRDSIM_DEVICE_NAMES` | `srdsim0`, `srdsim1`, ... | The devices' names, comma separated, in the same order. On such a host, the host's EFA device names: aws-ofi-nccl reads `/sys/class/infiniband/NAME/` |
 | `SRDSIM_MODE` | `srd` | `srd`: each device context sends its queued work, and the chunks of each RDMA operation, in a random order within a window. `inorder`: in the order they were queued |
 | `SRDSIM_SEED` | from the process id | The seed of each context's `srd` choices. The choices also depend on timing, so a seed does not replay a run exactly |
 | `SRDSIM_RUN_DIR` | `/tmp/srdsim-EUID` | The directory of the QP sockets, at most 79 bytes. Processes reach each other only through the same one, so two runs of one user that must not meet set different ones |
