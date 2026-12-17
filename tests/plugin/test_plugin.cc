@@ -186,7 +186,10 @@ void i1_holds(Rank& R) {
 }
 
 // The negative control for i1_holds: under violate-i1 the sender's one proxy iteration releases the
-// signal and the first chunks, and holds the rest until the target has looked.
+// signal and the first chunks, and holds the rest until the target has looked. That needs the put to span
+// several progress calls, so the case runs with SRDSIM_RELEASE_BYTES_PER_CALL at 64 KiB (at most seven of the
+// put's 128 chunks per call, each charged its header). With the default of 4 MiB one call releases the whole
+// put and its signal, and the control then fires only when the target happens to look before the rest lands.
 void violate_control(Rank& R) {
     constexpr size_t n = (1 << 20) - 256 + 13, src = 4099, dst = (1 << 20) + kGuard;
     if (g_rank == 0) {
@@ -850,7 +853,7 @@ const std::vector<Scenario>& scenarios() {
         {"strong_signal_other_context_01", strong_signal_other_context_01, 2, {"reverse-ops"}, {1}, "SRDSIM_RELEASE_BYTES_PER_CALL=65536"},
         {"strong_signal_other_context_10", strong_signal_other_context_10, 2, {"reverse-ops"}, {1}, "SRDSIM_RELEASE_BYTES_PER_CALL=65536"},
         {"i1_holds", i1_holds, 2, kKeepI1, {1, 2, 3}, nullptr},
-        {"violate_control", violate_control, 2, {"violate-i1"}, {1, 2, 3}, nullptr},
+        {"violate_control", violate_control, 2, {"violate-i1"}, {1, 2, 3}, "SRDSIM_RELEASE_BYTES_PER_CALL=65536"},
         {"get_completes_with_data", get_completes_with_data, 2, {"srd"}, {1}, nullptr},
         {"get_owner_idle", get_owner_idle, 2, {"srd"}, {1}, nullptr},
         {"get_owner_idle_large", get_owner_idle_large, 2, {"srd"}, {1}, nullptr},
