@@ -1049,6 +1049,7 @@ public:
         if (left == 0) return;
         outboxes_[i].bytes.clear();
         outboxes_[i].sent = 0;
+        queued_total_.fetch_sub(left, std::memory_order_relaxed);
         discarded_bytes_ += left;
         ++ discarded_links_;
     }
@@ -1148,6 +1149,14 @@ public:
     }
 
     bool flush_all() {
+        // The progress callback calls this constantly, from every NCCL proxy thread that drives this
+        // context, and almost always with nothing queued. Walking every peer then takes the table lock
+        // and each peer's send lock only to find an empty outbox, and two proxy threads doing so at once
+        // contend on the same locks for nothing. The total is maintained under `mu_` wherever an outbox
+        // grows or shrinks, so reading zero here means every byte appended so far has reached its socket
+        // or been discarded. A frame appended after the read is pushed by its sender, or by the deferred
+        // push that owns it, or by the next call.
+        if (queued_total_.load(std::memory_order_relaxed) == 0) return true;
         size_t n;
         {
             std::lock_guard<std::mutex> g(mu_);
@@ -1388,6 +1397,7 @@ private:
             out.append(hb, sizeof(h));
             if (length > 0)
                 out.append(static_cast<const char*>(payload), static_cast<size_t>(length));
+            queued_total_.fetch_add(incoming, std::memory_order_relaxed);
         }
         if (t_defer_drain) {   // the caller pushes this outbox once it has appended its frames
             if (t_deferred) t_deferred->emplace_back(this, peer);
@@ -1425,6 +1435,7 @@ private:
                 auto& ob = outboxes_[static_cast<size_t>(peer)];
                 ob.pushed += static_cast<uint64_t>(sent);
                 ob.consume(static_cast<size_t>(sent));
+                queued_total_.fetch_sub(static_cast<size_t>(sent), std::memory_order_relaxed);
                 continue;
             }
             if (sent < 0 and (errno == EAGAIN or errno == EWOULDBLOCK)) {
@@ -1492,6 +1503,7 @@ private:
     size_t outbox_budget_ = 64u << 20;              // 64 MB per peer
     std::vector<size_t> reserved_;                  // per peer: room held for frames not yet appended (`reserve`)
     std::atomic<uint64_t> refused_for_budget_{0};
+    std::atomic<size_t> queued_total_{0};           // bytes in all outboxes; changed only under `mu_`
     std::deque<std::mutex> locks_;   // deque: a mutex is not movable, so the vector cannot grow it
 };
 
