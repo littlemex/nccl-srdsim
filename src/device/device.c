@@ -505,6 +505,22 @@ EXPORT int ibv_query_port(struct ibv_context *c, uint8_t port, struct _compat_ib
 	return sd_query_port(c, port, (struct ibv_port_attr *)a, offsetof(struct ibv_port_attr, port_cap_flags2));
 }
 
+#if SD_HAVE_IBV_QUERY_PORT_SPEED
+EXPORT int ibv_query_port_speed(struct ibv_context *c, uint32_t port, uint64_t *speed)
+{
+	(void)c; (void)speed;
+	if (port != 1)
+		return EINVAL;
+	/*
+	 * rdma-core answers this from the kernel (providers/efa/verbs.c, ibv_cmd_query_port_speed) and returns
+	 * EOPNOTSUPP where nothing answers (libibverbs/dummy_ops.c). The stand-in has no link speed to give, so it
+	 * answers as a device without one, and a caller falls back to active_speed and active_width of
+	 * ibv_query_port, as libfabric's EFA provider does (prov/efa/src/efa_prov_info.c).
+	 */
+	return EOPNOTSUPP;
+}
+#endif
+
 EXPORT int ibv_query_gid(struct ibv_context *c, uint8_t port, int index, union ibv_gid *gid)
 {
 	struct sd_context *sc = ctx_of(c);
