@@ -11,7 +11,7 @@
 | # | 層 | 本物 | 代役 | 越える境界 | 替え方 |
 |---|---|---|---|---|---|
 | L1 | CUDA のドライバとランタイム | NVIDIA の `libcuda.so.1`, `libcudart.so` | `src/gpu`: `libcuda.so.1`, `libcudart.so.13`, `libnvidia-ml.so.1` | `cuda.h` と `cudaTypedefs.h` が宣言する CUDA ドライバ API。入口は `cuGetProcAddress` で引く | ランクのライブラリの探索パスに置くディレクトリ |
-| L2 | NCCL のデバイス側 (カーネル、GIN のデバイス API) | GPU の上の NCCL のカーネル | 予定 (「次」を参照) | NCCL の GIN デバイス API と RMA プラグインの口 | 予定 |
+| L2 | NCCL のデバイス側 (カーネル、GIN のデバイス API) | GPU の上の NCCL のカーネル | `src/gpuexec`: NCCL 自身のカーネルの PTX を動かすエンジン ([gpu-execution.ja.md](gpu-execution.ja.md))。最初の区切りの fatbinary の読み取りはできている | L1 の代役との契約 `gpuexec/1` と、`__cudaRegisterFatBinary` が受け取る形の NCCL の fatbinary | L1 の代役が読み込む |
 | L3 | aws-ofi-nccl | EFA インストーラが配るプラグインを手を加えずに | 無し。試す対象そのものである | NCCL の net プラグインの口 (`ncclNet_v*`) | 替えない |
 | L4 | libfabric とその efa プロバイダ | `LIBFABRIC_COMMIT` の libfabric を、ここで CUDA 対応付きでビルドしたもの | `src/fi`: SRD をプロセスの中で模す `efa` という名前のプロバイダ | libfabric API (`fi_*`) | ライブラリの探索パス |
 | L5 | EFA デバイス (GPU から直接触る機能を含む) | EFA デバイスとそのカーネルドライバ | `src/device`: 共有の実行ディレクトリの中でデバイスを模す `libibverbs.so.1` と `libefa.so.1` | verbs と efadv のユーザー API (`ibv_*`, `efadv_*`) | ランクのライブラリの探索パスに置くディレクトリ |
@@ -149,6 +149,6 @@ p6-b200.48xlarge の記録の上で、DMA-BUF での登録を切ったときと�
 ## 次
 
 - **配布された libfabric をデバイスの代役の上で。** `libibverbs` ではなく、カーネルの uverbs の文字デバイスを代役にし、配布された libfabric の中の rdma-core がそれと話すようにする。ABI は、その libfabric に組み込まれた版の rdma-core のカーネルヘッダー (`ib_user_verbs.h`, `ib_user_ioctl_cmds.h`, `efa-abi.h`) のものである。最初の一歩は `open`, `ioctl`, `mmap` を記録する口と、本物の EFA デバイスで同じ呼び出しを記録して見比べることである。
-- **L2、GPU 無しの NCCL のデバイス側。** 共有のランタイムを使う NCCL を L1 の代役の上でビルドし、まずホスト側を動かす。次に、ホスト向けにコンパイルした NCCL のデバイスのコードを、GIN のデバイス API を共有メモリに載せて、RMA プラグインを通して動かす。
+- **L2、GPU 無しの NCCL のデバイス側。** [gpu-execution.ja.md](gpu-execution.ja.md) のエンジンが、共有のランタイムでソースからビルドした NCCL の PTX を、L1 の代役の上で動かす。区切りは、fatbinary の読み取り (済み)、センサスとパーサと起動、ノード内 AllReduce、本物の aws-ofi-nccl を通すネットワークの道の順。
 - **模した GPU からの EFA-GDA。** GPU から EFA を動かす仕組みは、仕事の依頼をデバイスのリングに直接書く。デバイスの代役が `efa_io_defs.h` の並び (`efadv_query_qp_wqs`, `efadv_query_cq`) のリングを出し、まず CPU のスレッドから、次に L2 の模した GPU のスレッドから書く。
 - **動く組み合わせの表**: 上の実行ごとに 1 行で、固定と層を名指しする。各行を制約と固定に照らす検査を付ける。

@@ -11,7 +11,7 @@ The stack is cut into six layers. Each stand-in replaces one layer and leaves th
 | # | Layer | Real | Stand-in | Boundary it crosses | How it is swapped |
 |---|---|---|---|---|---|
 | L1 | CUDA driver and runtime | `libcuda.so.1`, `libcudart.so` from NVIDIA | `src/gpu`: `libcuda.so.1`, `libcudart.so.13`, `libnvidia-ml.so.1` | the CUDA driver API as `cuda.h` and `cudaTypedefs.h` declare it, entry points looked up through `cuGetProcAddress` | a directory on the ranks' library path |
-| L2 | NCCL device side (kernels, GIN device API) | NCCL's kernels on a GPU | planned (see "Next") | NCCL's GIN device API and the RMA plugin interface | planned |
+| L2 | NCCL device side (kernels, GIN device API) | NCCL's kernels on a GPU | `src/gpuexec`: an engine that runs the PTX of NCCL's own kernels ([gpu-execution.md](gpu-execution.md)); its first slice, the fatbinary reader, exists | the `gpuexec/1` contract with the L1 stand-in, and NCCL's fatbinary as `__cudaRegisterFatBinary` receives it | loaded by the L1 stand-in |
 | L3 | aws-ofi-nccl | the plugin the EFA installer ships, unmodified | none; it is the component under test | NCCL's net plugin interface (`ncclNet_v*`) | not swapped |
 | L4 | libfabric and its efa provider | libfabric at `LIBFABRIC_COMMIT`, built here with CUDA support | `src/fi`: a provider named `efa` that models SRD in-process | the libfabric API (`fi_*`) | library path |
 | L5 | EFA device, including GPU-direct access | an EFA device and its kernel driver | `src/device`: `libibverbs.so.1` and `libefa.so.1` with the device modelled in a shared run directory | the verbs and efadv user API (`ibv_*`, `efadv_*`) | a directory on the ranks' library path |
@@ -149,6 +149,6 @@ Not yet passing, and why:
 ## Next
 
 - **Shipped libfabric on the device stand-in.** Stand in for the kernel's uverbs character device instead of `libibverbs`, so that the rdma-core inside the shipped libfabric talks to it. The ABI is that of the kernel headers in rdma-core (`ib_user_verbs.h`, `ib_user_ioctl_cmds.h`, `efa-abi.h`) at the version linked into that libfabric. The first step is a logging front on `open`, `ioctl` and `mmap`, and a recording of the same calls on a real EFA device to compare against.
-- **L2, NCCL's device side without a GPU.** Build NCCL with the shared runtime on the L1 stand-in and run its host side first; then NCCL's device code compiled for the host, with GIN's device API on shared memory, through the RMA plugin.
+- **L2, NCCL's device side without a GPU.** The engine in [gpu-execution.md](gpu-execution.md) runs the PTX of NCCL built from source with the shared runtime, on the L1 stand-in. Its slices: reading the fatbinary (done), the census, parser and launch, intra-node AllReduce, then the network path through the real aws-ofi-nccl.
 - **EFA-GDA from the emulated GPU.** GPU-initiated EFA writes work requests into the device's rings directly. The device stand-in exposes rings in the layout of `efa_io_defs.h` (`efadv_query_qp_wqs`, `efadv_query_cq`); written first from CPU threads, then from L2's emulated GPU threads.
 - **A matrix of supported combinations**, one row per run above, naming its pins and its layers, with a linter that checks the rows against the constraints and the pins.
