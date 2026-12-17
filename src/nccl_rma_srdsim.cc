@@ -4292,23 +4292,33 @@ ncclResult_t srdsim_progress(void* rmaCtx) {
         srdsim::SendLinks* links = nullptr;
         CollComm* cc = nullptr;
         std::set<std::pair<CollComm*, int>>* held = nullptr;   // peers already counted as held in this call
-        std::map<int, size_t> granted;   // reserved and not yet taken
-        std::set<int> full;
-        std::set<int> held_by_freeze;   // the frozen-link impairment, apart from a full outbox
+        // Per peer, indexed by rank. The scheduler asks `fits` once per pending operation on every pick, so with
+        // many operations outstanding this is the innermost loop of the progress callback; ordered containers
+        // keyed by rank made each question a tree search. Ranks are small dense integers, so a vector indexed by
+        // rank answers the same questions with one load.
+        enum : uint8_t { kOpen = 0, kFull = 1, kFrozen = 2 };
+        struct PeerRoom { size_t granted = 0; uint8_t state = kOpen; };   // granted: reserved and not yet taken
+        std::vector<PeerRoom> peers;
+        PeerRoom& at(int peer) {
+            const size_t i = static_cast<size_t>(peer);
+            if (i >= peers.size()) peers.resize(i + 1);
+            return peers[i];
+        }
         bool fits(int peer, size_t bytes) override {
             if (links == nullptr) return true;
-            if (full.count(peer)) return false;
-            if (cc and frozen(peer)) { held_by_freeze.insert(peer); return false; }
-            if (held_by_freeze.count(peer)) return false;
+            if (peer < 0) return true;   // no link to hold room on; `SendLinks::reserve` grants an unknown peer too
+            PeerRoom& r = at(peer);
+            if (r.state == kFull) return false;
+            if (cc and frozen(peer)) { r.state = kFrozen; return false; }
+            if (r.state == kFrozen) return false;
             const size_t need = sizeof(srdsim::WireHeader) + bytes;
-            size_t& have = granted[peer];
-            if (have >= need) return true;
-            if (not links->reserve(peer, need - have)) {
-                full.insert(peer);
+            if (r.granted >= need) return true;
+            if (not links->reserve(peer, need - r.granted)) {
+                r.state = kFull;
                 if (held->insert({cc, peer}).second) cc->held_for_room.fetch_add(1, std::memory_order_relaxed);
                 return false;
             }
-            have = need;
+            r.granted = need;
             return true;
         }
         // The frozen-link impairment: after `freeze_after_units` units to `freeze_peer`, nothing more is released to
@@ -4319,11 +4329,14 @@ ncclResult_t srdsim_progress(void* rmaCtx) {
             return frozen_until_locked(cc, peer) != std::chrono::steady_clock::time_point{};
         }
         void take(int peer, size_t bytes) override {
-            size_t& have = granted[peer];
+            if (peer < 0) return;
+            size_t& have = at(peer).granted;
             have -= std::min(have, sizeof(srdsim::WireHeader) + bytes);
         }
         ~LinkRoom() override {
-            if (links) for (const auto& g : granted) if (g.second) links->unreserve(g.first, g.second);
+            if (links)
+                for (size_t i = 0; i < peers.size(); ++ i)
+                    if (peers[i].granted) links->unreserve(static_cast<int>(i), peers[i].granted);
         }
     };
     std::set<std::pair<CollComm*, int>> held;
