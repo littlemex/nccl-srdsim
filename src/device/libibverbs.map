@@ -6,8 +6,9 @@ IBVERBS_1.8 { global: ibv_reg_mr_iova2; } IBVERBS_1.6;
 IBVERBS_1.12 { global: ibv_reg_dmabuf_mr; } IBVERBS_1.8;
 IBVERBS_1.13 { global: ibv_is_fork_initialized; } IBVERBS_1.12;
 IBVERBS_1.14 { global: ibv_query_qp_data_in_order; } IBVERBS_1.13;
+IBVERBS_1.16 { global: ibv_query_port_speed; } IBVERBS_1.14;
 IBVERBS_1.18 { global: _ibv_query_comp_cntr_caps; ibv_create_comp_cntr; ibv_destroy_comp_cntr; ibv_inc_comp_cntr;
 	ibv_inc_err_comp_cntr; ibv_qp_attach_comp_cntr; ibv_read_comp_cntr; ibv_read_err_comp_cntr; ibv_set_comp_cntr;
-	ibv_set_err_comp_cntr; } IBVERBS_1.14;
+	ibv_set_err_comp_cntr; } IBVERBS_1.16;
 /* The efadv calls for libefa.so.1 (efadv.c), not part of any rdma-core interface. */
 SRDSIM_PRIVATE_1 { global: sd_efadv_*; } IBVERBS_1.18;
