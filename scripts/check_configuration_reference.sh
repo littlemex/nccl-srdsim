@@ -12,7 +12,7 @@ set -euo pipefail
 export LC_ALL=C
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DOCS=("$ROOT/docs/configuration.md" "$ROOT/docs/configuration.ja.md")
-READERS='secure_getenv|getenv|env_str|env_size|impair_env'
+READERS='secure_getenv|getenv|env_str|env_size|env_int|impair_env'
 LITERAL='"SRDSIM_[A-Z0-9_]+"'
 
 fail=0
@@ -24,7 +24,7 @@ read_vars=$(grep -oE "\\b($READERS)[[:space:]]*\\([[:space:]]*$LITERAL" <<<"$cal
 # Calls that do not name a literal variable, other than the helpers' own definitions, the one
 # getenv(name) each of them makes, and reads of variables outside SRDSIM_*.
 opaque=$(grep -vE "\\b($READERS)[[:space:]]*\\([[:space:]]*(\"SRDSIM_[A-Z0-9_]+\"[[:space:]]*[,)]|\"[^S\"][^\"]*\")" <<<"$calls" \
-         | grep -vE "\\b(env_str|env_size|impair_env)\\(const char[[:space:]]*\\*[[:space:]]*name" \
+         | grep -vE "\\b(env_str|env_size|env_int|impair_env)\\(const char[[:space:]]*\\*[[:space:]]*name" \
          | grep -vE '(std::)?getenv\(name\)' || true)
 built=$(grep -rnE --include='*.cc' --include='*.c' --include='*.h' '"SRDSIM_"|"SRDSIM_[A-Z0-9_]*%' "$ROOT/src" \
         | grep -vE '^[^:]+:[0-9]+:[[:space:]]*(//|\*)' || true)

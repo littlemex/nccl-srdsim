@@ -115,5 +115,33 @@ device stand-in (`libibverbs.so.1` と `libefa.so.1`。[その文書](device-sta
 | `SRDSIM_RUN_DIR` | パス | `/tmp/srdsim-EUID` | QP の socket を置くディレクトリ (79 バイトまで)。2 つのプロセスは同じディレクトリを使うときだけつながる |
 | `SRDSIM_EFA_DEVICE_CAPS` | ビットマスク | `profile.h` を参照 | stand-in が報告する efadv の capability ビット |
 | `SRDSIM_DEVICE_LOG` | フラグ | 無し | オブジェクトを作る・変える・消す verbs の呼び出しと、すべてのフレームを stderr に記録する |
-| `SRDSIM_DEVICE_STATS` | フラグ | 無し | デバイスの context を閉じるときに 1 行追記する: 扱ったフレームの数、同じ QP から同じ宛先への先の操作を追い越したフレームの数、順番を入れ替えて選んだ塊の数 |
+| `SRDSIM_DEVICE_STATS` | パス | 無し | デバイスの context を閉じるときに、このファイルへ 1 行追記する: 扱ったフレームの数、同じ QP から同じ宛先への先の操作を追い越したフレームの数、順番を入れ替えて選んだ塊の数、GPU の代役のメモリから読んだバイト数 (`gpu_out`) とそこへ置いたバイト数 (`gpu_in`) |
+| `SRDSIM_DEVICE_DMABUF` | フラグ | 無し | `ibv_reg_dmabuf_mr` で GPU の代役の DMA-BUF を登録できるようにする。無ければこの呼び出しは `EOPNOTSUPP` で失敗する |
 | `SRDSIM_DEVICE_TRACE` | フラグ | 無し | `tools/trace_check.py` がデバイスのモデルと照らし合わせる軌跡を書き出す |
+
+## GPU の代役
+
+GPU の代役 (`src/gpu` の `libcuda.so.1`、`libcudart.so.13`、`libnvidia-ml.so.1`。[docs/emulation.md](emulation.md) を参照) が読む。GPU の無いホストで NVIDIA のドライバとランタイムの代わりをする。
+
+| 変数 | 型 | 既定値 | 効果 |
+|---|---|---|---|
+| `SRDSIM_GPU` | 名前 | 無し | `1` で代役を有効にする。他の値ではデバイスが無いと答える |
+| `SRDSIM_GPU_FORCE` | 名前 | 無し | `1` で NVIDIA のドライバがあるホストでもデバイスを見せる。無ければそういうホストでは断る |
+| `SRDSIM_GPU_COUNT` | 個数 | `1` | `SRDSIM_GPU_PCI` が無いときに見せる GPU の数 (最大 32) |
+| `SRDSIM_GPU_PCI` | リスト | `0000:80:00.0`、`0000:81:00.0`、... | GPU の PCI アドレスをカンマ区切りで。数もこれで決まる |
+| `SRDSIM_GPU_STRICT` | 名前 | 無し | `1` で、宣言はあるが実装の無い入口が呼ばれた最初の時点で abort する |
+| `SRDSIM_GPU_DMABUF` | フラグ | `1` | `cuMemGetHandleForAddressRange` が DMA-BUF のファイル記述子を返すか、またデバイスが DMA-BUF に対応すると答えるか |
+| `SRDSIM_GPU_DEVICE_MEMORY` | 名前 | 無し | `host` でデバイスメモリをそのデバイスアドレスのままホストから読み書きできるようにする (本物の GPU ではできない)。無ければ代役自身のコピーだけがそこに届く |
+| `SRDSIM_GPU_DRIVER_VERSION` | 個数 | ビルドに使ったヘッダの `CUDA_VERSION` | `cuDriverGetVersion` が答える版 |
+| `SRDSIM_GPU_LOG` | フラグ | 無し | 呼び出しを stderr に記録する。値によらず、設定されていれば有効 |
+| `SRDSIM_GPU_STATS` | パス | 無し | プロセスの終了時に、このファイルへ JSON を 1 行追記する: 呼び出しとそれを呼んだライブラリ、実装の無い入口の呼び出し |
+
+## ホストのトポロジーの代役
+
+`src/topo` の `libsrdsim-sysfs.so` が読む。`tools/sysfs_tree.py` がプロファイルから書いた `/sys` の項目を、ホストのものの代わりにプロセスへ見せる。
+
+| 変数 | 型 | 既定値 | 効果 |
+|---|---|---|---|
+| `SRDSIM_SYSFS_ROOT` | パス | 無し (必須) | 見せる木。`tools/sysfs_tree.py` が書いた木への絶対パスでなければ、読み込みの時点で終了する |
+| `SRDSIM_SYSFS_STATS` | パス | 無し | このファイルへ JSON の行を追記する: 見せる接頭辞の下で木に無かったパスを、問われた時点で 1 件ずつ。終了時には見せたパスの数と、プロセスが読み込んでいたライブラリ |
+| `SRDSIM_SYSFS_LOG` | 名前 | 無し | `1` で見せたパスを 1 件ずつ stderr に記録する |

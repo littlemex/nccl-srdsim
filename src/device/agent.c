@@ -105,6 +105,7 @@ struct sd_agent {
 	uint64_t rng, seed;
 	/* reported at close under SRDSIM_DEVICE_STATS */
 	uint64_t frames, reordered, chunks_reordered;
+	uint64_t gpu_out, gpu_in;	/* payload bytes read from and placed into GPU memory (src/gpu contract) */
 	unsigned char buf[SD_FRAME_MAX];
 };
 
@@ -334,15 +335,45 @@ void tx_forget_qp(struct sd_context *ctx, struct sd_qp *qp)
  * IOVA space, which is its host address unless it was registered with a different IOVA. The checks
  * subtract rather than add, so no address or length wraps past them.
  */
-static unsigned char *mr_range(struct sd_context *ctx, struct ibv_pd *pd, uint32_t key, uint64_t addr,
-			       uint64_t len, int access)
+static unsigned char *mr_range_of(struct sd_context *ctx, struct ibv_pd *pd, uint32_t key, uint64_t addr,
+				  uint64_t len, int access, bool *gpu)
 {
 	struct sd_mr *m = sd_mr_find(ctx, key);
 
 	if (!m || m->ibv_mr.pd != pd || (m->access & access) != access || addr < m->iova ||
 	    len > m->ibv_mr.length || addr - m->iova > m->ibv_mr.length - len)
 		return NULL;
-	return (unsigned char *)m->ibv_mr.addr + (addr - m->iova);
+	if (gpu)
+		*gpu = m->gpu_pinned;
+	return m->host + (addr - m->iova);
+}
+
+static unsigned char *mr_range(struct sd_context *ctx, struct ibv_pd *pd, uint32_t key, uint64_t addr,
+			       uint64_t len, int access)
+{
+	return mr_range_of(ctx, pd, key, addr, len, access, NULL);
+}
+
+/*
+ * Under ctx->lock: counts n payload bytes moved out of or into GPU memory, so a run can show that the
+ * device, not a host staging copy, moved them. Under SD_MUTATION_CORRUPT_GPU_WRITES (built wrong on purpose,
+ * for the GPU data control) every placement into GPU memory has its first byte changed, so a test that
+ * checks what it received in GPU memory must fail.
+ */
+static void gpu_moved(struct sd_context *ctx, bool gpu, bool into, unsigned char *at, uint64_t n)
+{
+	if (!gpu || !n)
+		return;
+	if (into)
+		ctx->agent->gpu_in += n;
+	else
+		ctx->agent->gpu_out += n;
+#ifdef SD_MUTATION_CORRUPT_GPU_WRITES
+	if (into)
+		at[0] ^= 0x5a;
+#else
+	(void)at;
+#endif
 }
 
 /* Under ctx->lock: whether every SGE lies inside an MR of pd that allows access. */
@@ -373,17 +404,19 @@ static bool sge_copy(struct sd_context *ctx, struct ibv_pd *pd, const struct ibv
 	for (i = 0; i < n && len; i++) {
 		uint64_t l = sge[i].length, k;
 		unsigned char *host;
+		bool gpu = false;
 
 		if (off >= l) {
 			off -= l;
 			continue;
 		}
 		k = l - off < len ? l - off : len;
-		host = mr_range(ctx, pd, sge[i].lkey, sge[i].addr + off, k, access);
+		host = mr_range_of(ctx, pd, sge[i].lkey, sge[i].addr + off, k, access, &gpu);
 		if (into_sges)
 			memcpy(host, b, k);
 		else
 			memcpy(b, host, k);
+		gpu_moved(ctx, gpu, into_sges, host, k);
 		b += k;
 		len -= k;
 		off = 0;
@@ -518,16 +551,18 @@ static int pump_reply(struct sd_context *ctx, struct sd_tx *t)
 
 	frame_init(f, ctx, t->from, t->kind == SD_TX_ACK ? SD_F_ACK : SD_F_READ_RESP, t->dst_qpn, t->op_id);
 	if (t->kind == SD_TX_RESP && !t->status) {
-		const unsigned char *src;
+		unsigned char *src;
+		bool gpu = false;
 
 		chunk = chunk_pick(ag, t->chunks);
 		off = chunk * SD_CHUNK;
 		n = chunk_len(t->total, chunk);
 		/* The target's memory is read now, through the key, so memory deregistered since the request ends
 		 * the read with an error instead of being read after it was freed. */
-		src = mr_range(ctx, t->from->ex.qp_base.pd, t->rkey, t->raddr + off, n, IBV_ACCESS_REMOTE_READ);
+		src = mr_range_of(ctx, t->from->ex.qp_base.pd, t->rkey, t->raddr + off, n, IBV_ACCESS_REMOTE_READ, &gpu);
 		if (src) {
 			memcpy(f->data, src, n);
+			gpu_moved(ctx, gpu, false, src, n);
 		} else {
 			t->status = SD_ST_REMOTE_BAD_ADDRESS;
 			off = n = 0;
@@ -847,6 +882,7 @@ static void handle(struct sd_context *ctx, struct sd_qp *qp, struct sd_frame *f,
 		if (!w->status) {
 			uint64_t raddr = f->raddr;
 			unsigned char *dst;
+			bool gpu = false;
 
 #ifdef SD_MUTATION_CHUNKS_IN_ORDER
 			/* Wrong on purpose, for the chunk order control: each chunk is placed where the next one in
@@ -855,10 +891,11 @@ static void handle(struct sd_context *ctx, struct sd_qp *qp, struct sd_frame *f,
 #endif
 			/* the whole write must fit, checked on every chunk, so none of one that overruns is placed */
 			dst = mr_range(ctx, pd, f->rkey, f->raddr - f->offset, w->total, IBV_ACCESS_REMOTE_WRITE) ?
-			      mr_range(ctx, pd, f->rkey, raddr, f->len, IBV_ACCESS_REMOTE_WRITE) : NULL;
+			      mr_range_of(ctx, pd, f->rkey, raddr, f->len, IBV_ACCESS_REMOTE_WRITE, &gpu) : NULL;
 
 			if (dst) {
 				memcpy(dst, f->data, f->len);
+				gpu_moved(ctx, gpu, true, dst, f->len);
 				trace("place %u:%u %d:%u %llu %llu", f->src_dev, f->src_qpn, ctx->device->index,
 				      qp->ex.qp_base.qp_num, (unsigned long long)f->op_id,
 				      (unsigned long long)(f->offset / SD_CHUNK + 1));
@@ -1110,10 +1147,12 @@ void sd_agent_stop(struct sd_context *ctx)
 		FILE *f = path && *path ? fopen(path, "a") : NULL;
 
 		if (f) {
-			fprintf(f, "pid %d mode %s seed %llu frames %llu reordered %llu chunks_reordered %llu\n",
+			fprintf(f, "pid %d mode %s seed %llu frames %llu reordered %llu chunks_reordered %llu "
+				"gpu_out %llu gpu_in %llu\n",
 				(int)getpid(), ag->reorder ? "srd" : "inorder", (unsigned long long)ag->seed,
 				(unsigned long long)ag->frames, (unsigned long long)ag->reordered,
-				(unsigned long long)ag->chunks_reordered);
+				(unsigned long long)ag->chunks_reordered, (unsigned long long)ag->gpu_out,
+				(unsigned long long)ag->gpu_in);
 			fclose(f);
 		}
 	}
