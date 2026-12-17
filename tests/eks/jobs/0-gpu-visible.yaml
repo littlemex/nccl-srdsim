@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: Apache-2.0
+# Test 0 (docs/eks-validation.md): before the longer tests, one GPU of one named node is handed to a pod and answers.
+# It takes a minute, needs no EFA and nothing of nccl-srdsim's image beyond what the NVIDIA container toolkit mounts, so
+# it separates "this node, its taints and its GPU device plugin are usable from this namespace" from every failure the
+# later tests can have.
+#
+# PASS: nvidia-smi in the pod lists exactly one GPU (the one requested) and reports its name, compute capability and
+# driver version.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: srdsim-0-gpu-visible
+  namespace: ${NAMESPACE}
+  labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation}
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 600
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation}
+    spec:
+      restartPolicy: Never
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - {key: node.kubernetes.io/instance-type, operator: In, values: [${INSTANCE_TYPE}]}
+                  - {key: kubernetes.io/hostname, operator: In, values: [${NODE_NAMES}]}
+      tolerations:
+        - {key: ${GPU_TAINT}, operator: Exists, effect: NoSchedule}
+        - {key: workload, operator: Exists, effect: NoSchedule}
+        - {key: capacity-reservation, operator: Exists, effect: NoSchedule}
+      containers:
+        - name: test
+          image: ${IMAGE}
+          imagePullPolicy: IfNotPresent
+          resources:
+            limits: {nvidia.com/gpu: 1, cpu: "1", memory: 2Gi}
+            requests: {nvidia.com/gpu: 1, cpu: "1", memory: 2Gi}
+          env:
+            - {name: NVIDIA_DRIVER_CAPABILITIES, value: "compute,utility"}
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              set -uo pipefail
+              echo "== node $(cat /etc/hostname)"
+              q=$(nvidia-smi --query-gpu=index,name,compute_cap,driver_version,pci.bus_id --format=csv,noheader 2>&1); st=$?
+              echo "$q"
+              n=$(printf '%s\n' "$q" | grep -c ',')
+              if [ "$st" -eq 0 ] && [ "$n" -eq 1 ]; then echo "VERDICT 0-gpu-visible PASS gpus=$n"; exit 0; fi
+              echo "VERDICT 0-gpu-visible FAIL (nvidia-smi exit $st, $n GPU lines; one was requested)"; exit 1

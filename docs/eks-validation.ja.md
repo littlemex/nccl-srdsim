@@ -52,6 +52,7 @@ push していないコミットなら、`git archive --format=tar.gz --prefix=n
 export NAMESPACE=srdsim IMAGE=111122223333.dkr.ecr.us-east-1.amazonaws.com/nccl-srdsim:p6-b200
 export INSTANCE_TYPE=p6-b200.48xlarge GPU_TAINT=nvidia.com/gpu
 export NODE_NAMES=node-a.example.internal,node-b.example.internal
+tests/eks/run.sh 0-gpu-visible
 tests/eks/run.sh 4-topology
 tests/eks/run.sh 3-fi-beside-efa
 tests/eks/run.sh 1-gin-backend
@@ -84,6 +85,7 @@ tests/eks/run2.sh 12-c5-loaded-identity
 
 | # | Job | GPU | EFA | 時間 | PASS の条件 |
 |---|---|---|---|---|---|
+| 0 | `0-gpu-visible` | 1 | 0 | 1 分 (とイメージの取得) | Pod の中の `nvidia-smi` が要求した 1 枚の GPU だけを、名前・compute capability・ドライバーのバージョンつきで表示する |
 | 4 | `4-topology` | 0 | 0 | 2 分 (とイメージの取得) | GPU と EFA デバイスが NUMA ノードつきで見つかり、`tools/hwloc_xml.py` が結果を同じ EFA の数で読み戻せる |
 | 3 | `3-fi-beside-efa` | 0 | 1 | 2 分 | `test_fi_beside_efa` が通る: 名指ししないと `efa` に答えるのはデバイスだけでメッセージを運び、名指しするとプロバイダだけが答える。終わったあともデバイスが同じドメインを返す |
 | 1 | `1-gin-backend` | 2 | 1 | 10 分 | `NCCL_GIN_TYPE` を設定せずに、インストーラの部品の上で `gin_signal_order` が誤った要素 0 で終わり、NCCL のログに使ったバックエンドが出る (`DEFAULT_BACKEND` として表示)。`NCCL_GIN_TYPE=2` (proxy) と `5` (EFA-GDA)、および nccl-srdsim 自身のプラグインを通す 1 回の結果は記録するだけで判定しない |

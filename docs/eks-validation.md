@@ -52,6 +52,7 @@ For a commit that is not pushed, `git archive --format=tar.gz --prefix=nccl-srds
 export NAMESPACE=srdsim IMAGE=111122223333.dkr.ecr.us-east-1.amazonaws.com/nccl-srdsim:p6-b200
 export INSTANCE_TYPE=p6-b200.48xlarge GPU_TAINT=nvidia.com/gpu
 export NODE_NAMES=node-a.example.internal,node-b.example.internal
+tests/eks/run.sh 0-gpu-visible
 tests/eks/run.sh 4-topology
 tests/eks/run.sh 3-fi-beside-efa
 tests/eks/run.sh 1-gin-backend
@@ -84,6 +85,7 @@ tests/eks/run2.sh 12-c5-loaded-identity
 
 | # | Job | GPUs | EFA | Time | PASS when |
 |---|---|---|---|---|---|
+| 0 | `0-gpu-visible` | 1 | 0 | 1 min (plus the image pull) | `nvidia-smi` in the pod lists exactly the one GPU requested, with its name, compute capability and driver version |
 | 4 | `4-topology` | 0 | 0 | 2 min (plus the image pull) | GPUs and EFA devices are found with known NUMA nodes, and `tools/hwloc_xml.py` reads the result back with the same EFA count |
 | 3 | `3-fi-beside-efa` | 0 | 1 | 2 min | `test_fi_beside_efa` passes: not named, only the device answers to `efa` and carries messages; named, only the provider does; and the device lists the same domains afterwards |
 | 1 | `1-gin-backend` | 2 | 1 | 10 min | With `NCCL_GIN_TYPE` unset, `gin_signal_order` finishes on the installer's stack with no wrong element and NCCL's log names the backend, printed as `DEFAULT_BACKEND`. The runs with `NCCL_GIN_TYPE=2` (proxy) and `5` (EFA-GDA), and one through nccl-srdsim's own plugin, are recorded, not judged |
