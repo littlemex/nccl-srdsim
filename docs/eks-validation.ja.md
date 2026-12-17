@@ -75,6 +75,7 @@ tests/eks/run2.sh 7-nixl-2node
 tests/eks/run.sh 8-gin-weak-only
 tests/eks/run2.sh 9-srdsim-plugin-2node
 tests/eks/run2.sh 10-nccl-tuning-2node
+tests/eks/run2.sh 12-c5-loaded-identity
 ```
 
 `tests/eks/run.sh` は Job を適用して終わりを待ち、ログと Pod の説明とイベントを `eks-results/<時刻>-<名前>/` に残し、Job を消して、判定どおりの終了コードで終わる。`tests/eks/run.sh render 名前` は適用せずにマニフェストを表示する。`tests/eks/run2.sh` は primary と secondary の両方について同じことをし、`primary-*`・`secondary-*` のファイルを並べて残す。判定に使うのは、Kubernetes 上のリソース名 (`srdsim-` が付く) ではなく、各 Pod 自身が出す `VERDICT <名前>-primary|secondary` の行である。
@@ -93,6 +94,7 @@ tests/eks/run2.sh 10-nccl-tuning-2node
 | 8 | `8-gin-weak-only` | 2 | 1 | 10 分 | `ginStrongSignalsRequired`・`ginVaSignalsRequired` を両方 false にした状態で `gin_signal_order`・`gin_get` が proxy バックエンドで通る。EFA-GDA の行は (別の無関係な理由での失敗を) 記録するだけで判定しない |
 | 9 | `9-srdsim-plugin-2node` | 2+2 | 1+1 | 15 分 (`run2.sh`、実機 2 台) | nccl-srdsim 自身の RMA プラグインを通す `gin_signal_order`・`gin_get` が、両側 8 ペアすべてで 0 で終わり、各ペアのログに `GIN: backend srdsim` (他のバックエンド名は出ない) と `[srdsim] device delivery` が出て、`probe_rail` はちょうど 1 本の EFA デバイスだけがバイトを動かしたことを示す |
 | 10 | `10-nccl-tuning-2node` | 2 | 1 | 10 分 (`run2.sh`、実機 2 台) | 各行の `all_reduce` (ベースライン 2 回+チューニング 6 回) が両ランクとも誤った要素 0 で終わり `NET/OFI` を通る。busbw 自体は記録するだけで判定しない |
+| 12 | `12-c5-loaded-identity` | 8+8 | 8+8 | 5 分 (`run2.sh`、実機 2 台) | 両ホストで、イメージの installer の固定がチェックアウトと一致し、`all_reduce` (16 ランク) が全ランクで `efa` プロバイダを通って 0 で終わり、全ランクが libfabric・ネットプラグイン・`libefa`・`libibverbs` をちょうど 1 つずつマップしていて、そのどれもが固定した installer の出荷するファイルと sha256 まで一致する。primary では 8 つの対照がそれぞれ自分の理由で落ちる |
 
 ## テスト 1: どの GIN バックエンドか
 
@@ -193,3 +195,79 @@ NIXL と `nixlbench` を LIBFABRIC バックエンドだけでビルドし (`tes
 `OFI_NCCL_PROTOCOL` の行だけは、設定が実際に効いたことをログの行が直接裏付ける: `ofi-sendrecv` だけが `Using transport protocol SENDRECV (user set)` を示し (他の行は全部 `RDMA`、`ofi-rdma` も `(user set)`、残りは `(platform set)`)。`NCCL_PROTO` とチャンネル数の行には、`NCCL_DEBUG=INFO` でこれに相当する裏付けの行が無く、busbw の数字そのものしか証拠が無い。`proto-ll128` の busbw が明確に悪いことは、aws-ofi-nccl の `NCCL_PROTO=Simple` 上書きがユーザーの `LL128` の選択を無言で握りつぶしていない (握りつぶされていれば悪化せずベースラインと同じ数字になっていたはずである) という見方と整合するが、これはログで裏付けた確認ではなく数字からの推測である。
 
 **試した 3 種類のノブのうち、はっきり再現性のある改善を示したものは無かった。** `proto-simple` と `ofi-rdma` は baseline-1/baseline-2 自身の実行間のばらつき (0.54%) の範囲に収まった (どちらも既定がすでに選んでいる設定を選び直すだけなので、これは想定通りである)。`channels-8` は両方のベースラインよりわずかに高く測れた (+0.8%/+0.26%) が、その差はベースライン同士のばらつきそのものと同じ程度の大きさで、しかも測定はそれぞれ 1 回ずつしかなく、ノイズでなく本物の改善と呼ぶには足りない。`proto-ll128`・`ofi-sendrecv`・`channels-1` は明確に悪化した (-32.5%、-31.6%、-58.3%)。これはテスト 6 自身の結果が示していた予想と整合する: リンクがすでに公称の片方向上限の約 93% で動いている以上、この種のソフトウェア側のノブに残された余地は乏しい。このテストから採用を勧めるチューニングは無い。`channels-8` を本物の改善と呼べるかどうかは、繰り返し測定しない限り判断できない。
+
+## テスト 12: 動いている NCCL のジョブが読み込んだライブラリが、installer のものとバイト単位で同じか
+
+ここまでのテストはどれも、イメージの EFA installer が `/opt/amazon` に入れた libfabric と aws-ofi-nccl の上で NCCL が動いている、という前提に立っている。この前提を確かめるものは無く、このイメージでは気付かないうちに崩れやすい。
+
+- イメージには、上流のソースから組んだ 2 つ目の libfabric が `/opt/srdsim-libfabric` にある。installer の aws-ofi-nccl には RPATH が無いので、`LD_LIBRARY_PATH` の 1 項目で 2 つが入れ替わる (テスト 5 はわざとそうしている)。
+- NCCL はネットプラグインを dlopen で読むので、テストの実行ファイルに `ldd` をかけてもプラグインは出てこない。
+- ディスク上のファイルの hash が正しくても、プロセスが実際にマップしたものについては何も言えない。
+
+`tests/eks/jobs/12-c5-loaded-identity.yaml` は、読み込まれた側を直接確かめる。これは GPU のリリース時の確認 (C5) の最初の段階である。GPU のホストでプラグインの `init()` より先に動くものは、どのバイナリが読み込まれたかの上に乗っている。
+
+**期待する側は、イメージから取らない。**
+
+- `run2.sh` が、チェックアウトの `versions.env` にある installer の版と sha256 をマニフェストに埋め込む。イメージ自身の `versions.env` が別のものを固定していれば、その側は失敗する。
+- 各側はその tarball を取ってきて sha256 を確かめ、中の Ubuntu 24.04 用の `.deb` を 1 つずつ別々に `dpkg-deb -x` で展開し (install スクリプトは動かさない)、`*.so*` という名前のファイルを全部 hash する。そのため GPU の Pod から `efa-installer.amazonaws.com` への外向きの HTTPS が要る。無いとテストは `IDENTITY FAIL could not download installer` で止まる。また Pod は EFA のメモリ登録のために `IPC_LOCK` の capability を足す。これは Pod Security の `baseline` でも `restricted` でも拒否されるので、namespace は `privileged` を強制するか、何も強制しない設定でなければならない。
+- installer には aws-ofi-nccl のビルドが 2 つ入っており、2 つの deb が `libnccl-net-ofi.so` と `libnccl-tuner-ofi.so` を違う中身で入れる。こういうパスは、イメージに実際に入っている (`dpkg` が示す) パッケージと版の deb を基準に判定する。一致する deb が無ければ失敗とする。表そのものの digest を両側で表示する。
+
+**読み込まれた側は、動いているランクから読む。**
+
+- `all_reduce` を両ホストにまたがる 16 ランクで動かす。
+- 各ランクが生きている間、見張りが `/proc/<pid>/maps` を 0.2 秒ごとに読み、対象のオブジェクトが初めて現れた時点でそれを hash する。比べるのは、プロセスが終わった後にそのパスにあるものではなく、生きているプロセスがマップしているファイルの中身である。
+- 見張りは全スナップショットの和集合を残し、NCCL が `Init COMPLETE` を出した後のスナップショットがあるかを記録する。後から確かめられるよう、1 つのスナップショットにあるファイルのパスを全部残し、ランク 0 の分を `MAPPED` の行として出す。
+
+**ランクが合格する条件**は、次の 4 つが全部成り立つこと。
+
+- 初期化後のスナップショットがある。
+- libfabric・ネットプラグイン・`libefa`・`libibverbs` を、ちょうど 1 つずつマップしている。
+- `/opt/srdsim-libfabric` の下のものを 1 つもマップしておらず、削除済みのファイルからのものも無い。
+- installer がそのパスに入れるもの、`libfabric*`・`libnccl-net*`・`libibverbs*`・`libefa*`・`librdmacm*` という名前のもの、`/opt/amazon` の下にあるものは、どれも表にあり sha256 が一致する。これで `libefa` だけでなく、`libibverbs` が読み込む rdma-core の他のプロバイダも対象になる。
+
+primary はそのあと 8 つの対照を流す。どれも、決まった理由で落ちなければならない。
+
+| 対照 | 何を変えるか | 必要な失敗 |
+|---|---|---|
+| hash | ランク 0 の実際のオブジェクトを、libfabric の hash を書き換えた表と比べる | `installer ships <hash>` |
+| count | ランク 0 の実際のオブジェクトに、もう一方の libfabric を足す | `2 libfabric objects mapped` |
+| deleted | ランク 0 の実際のオブジェクトで、libfabric を削除済みのファイルにする | `mapped from a deleted file` |
+| noinit | ランク 0 の実際のオブジェクトから、初期化後のスナップショットを外す | `no maps snapshot after Init COMPLETE` |
+| nolibefa | ランク 0 の実際のオブジェクトから `libefa` を外す | `0 libefa.so objects mapped` |
+| parse | パスに空白を含み ` (deleted)` で終わる maps の行 | 1 つのパスとして読み、削除済みとする |
+| swap | `LD_LIBRARY_PATH` の先頭に `/opt/srdsim-libfabric/lib` を置いて、2 ランクを実際に動かす | その libfabric が `not shipped by the installer` |
+| plugin | `NCCL_NET_PLUGIN` に本物のプラグインの複製を指定して、2 ランクを実際に動かす | 複製が `not shipped by the installer` |
+
+実際に動かす対照で、差し替えたものが一度もマップされなかった場合は「判定不能」とし、これも失敗にする。
+
+**p6-b200 の 2 台、installer 1.52.0 での結果**は、両側とも合格で、8 つの対照はどれも自分の理由で落ちた。
+
+- 表は 32 個の deb にある 243 のパスで、digest は両側で同じだった。2 つのビルドがある aws-ofi-nccl のパスは、イメージに入っている `libnccl-ofi 1.23.0-1` を基準にした。
+- 16 ランクのそれぞれが対象のオブジェクトを 21 個マップしており、どれも installer と同じ sha256 だった。主なものは次の 4 つである。
+
+| オブジェクト | パッケージ |
+|---|---|
+| `/opt/amazon/efa/lib/libfabric.so.1.33.0` | `libfabric1-aws_2.7.0amzn4.0` |
+| `/opt/amazon/ofi-nccl/lib/libnccl-net.so` | `libnccl-ofi_1.23.0-1` |
+| `/usr/lib/x86_64-linux-gnu/libefa.so.1.7.65.0` | `ibverbs-providers_65.0-1` |
+| `/usr/lib/x86_64-linux-gnu/libibverbs.so.1.18.65.0` | `libibverbs1_65.0-1` |
+
+- 残りは、`libibverbs` が起動時に読み込む rdma-core の他のプロバイダ (`libmlx5`・`libmlx4`・`libhns`・`libmana`・`libionic` と `libibverbs/*-rdmav65.so`) で、どれも `ibverbs-providers_65.0-1` のものである。
+- swap の対照から、検索パスを変えると本当にもう一方の libfabric が読み込まれることが分かった。このテストが守るのは、まさにこの場合である。
+- NCCL のチャンネルの行は 512 行すべてが `via NET/Libfabric/<n>/GDRDMA` だった。これは記録するだけで判定には使わない。ホスト間のチャンネルに GDRDMA を必須にするのは、C5 の次の段階である。
+
+**それより前の 3 回は失敗したが、どれも確認の側が安全な方 (失敗) に倒れた。**
+
+- 最初は、installer のディレクトリの一番上にある deb だけを表に入れていた。rdma-core の deb は下のディレクトリにあるので、全ランクが `libefa` と `libibverbs` を「出荷されていない」と報告した。
+- 次は、ランクごとに `timeout(1)` で包んだため、`$!` が timeout のプロセスの pid になった。見張りはライブラリを 1 つもマップしていないプロセスの maps を読むことになり、全ランクが「対象のオブジェクトが 1 つもマップされなかった」と報告した。今は、600 秒で止める見張り番をランクごとに付けている。
+- 重複の確認が本当に hash を比べるようになると、上に書いた aws-ofi-nccl の 2 つのビルドが見つかり、入っているパッケージを基準にするまで失敗した。
+
+**これで分からないこと**
+
+- このノードのライブラリが、本番のイメージと同じかどうか。本番のイメージに届くようになってから、別に確かめる。
+- 上の対象に入らないオブジェクト (NCCL 本体、CUDA) について。
+- 0.2 秒の間隔より短くだけマップされたもの、またはランクの最後のスナップショットより後に読み込まれたもの。
+- hash したバイトが、どの場合もマップされたものと同じであること。hash は、プロセスが生きている間に `/proc/<pid>/root` からそのパスを開き直して読むので、その瞬間にそのパスのファイルを差し替えられると見抜けない。
+- 256 MiB の `all_reduce` 1 回を超えて、中身が正しく動くかどうか。
+
+maps の inode は記録するが、`stat` とは比べない。overlayfs では同じファイルでも別の inode が見えるからである。
