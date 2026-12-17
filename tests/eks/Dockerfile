@@ -90,7 +90,7 @@ RUN NCCL_ROOT=$(/opt/venv/bin/python -c 'import nvidia.nccl as m; print(list(m._
  && NCCL_SRC=/opt/nccl-src ./scripts/prepare_nccl_headers.sh /opt/srdsim-inc \
  && export PKG_CONFIG_PATH=/opt/srdsim-libfabric/lib/pkgconfig \
  && cmake -S . -B /opt/srdsim-build -DSRDSIM_BUILD_TESTS=OFF -DSRDSIM_BUILD_PLUGIN=ON \
-      -DNCCL_PLUGIN_INCLUDE_DIRS=/opt/srdsim-inc/nccl \
+      -DNCCL_PLUGIN_INCLUDE_DIRS=/opt/srdsim-inc/nccl -DSRDSIM_WITH_GDRCOPY=ON \
       -DSRDSIM_BUILD_FI_TEST=ON -DSRDSIM_BUILD_FI_EFA_TEST=ON \
       -DSRDSIM_FI_PROVIDER=/opt/srdsim-libfabric/lib/srdsim/libsrdsim-fi.so \
  && cmake --build /opt/srdsim-build -j"$(nproc)" \

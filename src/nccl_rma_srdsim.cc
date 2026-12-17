@@ -740,12 +740,14 @@ public:
                 logf("SRDSIM_NO_GDRCOPY is set: no window will be pinned or mapped, and device access "
                      "falls back to CUDA copies, which do not complete while a resident kernel occupies "
                      "the device");
+                why_ = "SRDSIM_NO_GDRCOPY is set";
                 return false;
             }
             g_ = gdr_open();
             if (g_ == nullptr) {
                 logf("gdr_open failed; falling back to CUDA copies, which do not complete while a "
                      "resident kernel occupies the device");
+                why_ = "gdr_open failed (is the gdrdrv module loaded, and /dev/gdrdrv in this container?)";
             } else {
                 int rt_major = 0, rt_minor = 0, drv_major = 0, drv_minor = 0;
                 gdr_runtime_get_version(&rt_major, &rt_minor);
@@ -755,6 +757,12 @@ public:
             }
         }
         return g_ != nullptr;
+    }
+
+    // Why ready() said no; nullptr when it said yes or was never asked.
+    const char* why_not() {
+        std::lock_guard<std::mutex> lock(mu_);
+        return g_ == nullptr ? why_ : nullptr;
     }
 
     // Pins and maps one registered window. Called from `regMrSym`, before any of DeepEP's kernels exist.
@@ -956,6 +964,7 @@ private:
     std::mutex mu_;
     bool tried_open_ = false;
     gdr_t g_ = nullptr;
+    const char* why_ = nullptr;   // why GDRCopy is not used, once ready() has said no
     std::vector<Region> regions_;
 };
 
@@ -2447,8 +2456,10 @@ void report_device_delivery_once() {
     std::call_once(once, [] {
 #ifdef SRDSIM_WITH_GDRCOPY
         const bool gdr = g_gdr.ready();
+        const char* why_not = gdr ? nullptr : g_gdr.why_not();
 #else
         const bool gdr = false;
+        const char* why_not = "this build has no GDRCopy support (built with SRDSIM_WITH_GDRCOPY=OFF)";
 #endif
         const char* context = delivery_uses_primary() ? "primary" : delivery_uses_green() ? "green" : "own";
         lifecycle("device delivery: %s; CUDA context for copies: %s; signals into windows registered with "
@@ -2456,6 +2467,22 @@ void report_device_delivery_once() {
                   gdr ? "GDRCopy (CPU stores through the BAR mapping)"
                       : delivery_async() ? "CUDA copies, queued (asynchronous)" : "CUDA copies, each waited for",
                   context, env_size("SRDSIM_SIGNAL_KERNEL", 0) != 0 ? "an atomic add kernel" : "stored totals");
+        // Said as a warning, through NCCL's log at WARN as well as on stderr, because the failure it predicts does
+        // not look like this cause: an application whose kernels stay resident and spin for the data (DeepEP's)
+        // waits for a copy that waits for those kernels, until the kernels' own timeout ends the run with
+        // CUDA_ERROR_LAUNCH_FAILED ("unspecified launch failure"). That is a deadlock, not slowness.
+        if (not gdr) {
+            char msg[640];
+            std::snprintf(msg, sizeof(msg),
+                          "WARNING: device windows are written with CUDA copies because %s. A CUDA copy does not "
+                          "complete while a resident kernel spins waiting for the data it brings, so an application "
+                          "with such kernels (DeepEP) ends with 'unspecified launch failure' at its kernels' timeout. "
+                          "Use a build with SRDSIM_WITH_GDRCOPY=ON on a host whose gdrdrv module is loaded and "
+                          "visible as /dev/gdrdrv.", why_not ? why_not : "GDRCopy is not available");
+            if (g_log) g_log(NCCL_LOG_WARN, NCCL_ALL, __FILE__, __LINE__, "%s", msg);
+            std::fprintf(stderr, "[srdsim] %s\n", msg);   // not lifecycle(), whose buffer is shorter than this
+            std::fflush(stderr);
+        }
     });
 }
 

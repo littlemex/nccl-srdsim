@@ -149,6 +149,8 @@ The hazard on a GPU is a deadlock: the application's kernels stay resident on th
 | Green (`SRDSIM_DELIVERY_CONTEXT=green`) | Copies from a green context, a CUDA context limited to the smallest group of SMs (streaming multiprocessors) the device allows | VMM windows and CUDA 12.4 or later | Not a time slice on the GPU, but the primary context's lock, which a module load holds; suits applications that load and free nothing while their kernels wait |
 | GDRCopy (build option) | Maps the window into the process through the GPU's BAR (its PCIe memory aperture), and the CPU writes it | `/dev/gdrdrv`, and VMM windows unless the context is `primary`. A window not aligned to a GPU page falls back to a CUDA copy that is waited for | Nothing on the GPU |
 
+The EKS image (`tests/eks/Dockerfile`) builds the plugin with `SRDSIM_WITH_GDRCOPY=ON`. Whenever device windows are written with CUDA copies, the plugin says so at the first device window's registration, at NCCL's WARN level and on stderr, with the reason (a build without GDRCopy, `SRDSIM_NO_GDRCOPY`, or `gdr_open` failing because `/dev/gdrdrv` is missing): an application whose kernels stay resident while they wait for the data, such as DeepEP, then ends with `unspecified launch failure` at its kernels' timeout, which is the deadlock above and not slowness.
+
 ## Signals
 
 A signal unit adds to a 64-bit word, the signal word, in the target's signal window: the signal's value for `NCCL_GIN_SIGNAL_OP_ADD`, and one otherwise.
