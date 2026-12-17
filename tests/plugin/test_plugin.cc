@@ -354,6 +354,36 @@ void zero_byte_get_flush(Rank& R) {
 void get_multichunk_early_flush(Rank& R) { get_early_flush(R, (64 << 10) + 13); }
 void flush_without_get(Rank& R) { get_then_flush(R, 0, 9, false); }
 
+// Under SRDSIM_PROGRESS_MS the plugin logs a progress line on that interval, without SRDSIM_LOG_OPS. The target's
+// last line has to count the placements it applied, or the line could not tell a slow run from a stalled one.
+void progress_line(Rank& R) {
+    constexpr size_t n = 4 * 8192, src = 4099, dst = (1 << 20) + kGuard;
+    constexpr int kPuts = 8;
+    if (g_rank == 0) {
+        fill(R.at(src), n, 0, 31);
+        for (int i = 0; i < kPuts; ++ i) {
+            Op o = put_signal(0, 1, src, n, dst, 13, false);
+            o.keep_source = true;   // every put reads the same source
+            R.wait_retired(R.issue(o), "put-with-signal");
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        }
+        set_flag(0);
+    } else {
+        wait_flag(0, "sender-done");
+        if (size_t bad = mismatches(R.at(dst), n, 0, 31)) fail("assert", "data", "%zu bytes", bad);
+        // At least one line after the last placement: the monitor polls every 500 ms.
+        std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+        std::lock_guard<std::mutex> g(g_log_mu);
+        unsigned long long secs = 0, placements = 0;
+        if (g_progress_line.empty() or
+            std::sscanf(g_progress_line.c_str(), "progress at %llu s: %llu placement(s)", &secs, &placements) != 2)
+            fail("assert", "no-progress-line", "the plugin logged '%s'", g_progress_line.c_str());
+        else if (placements < static_cast<unsigned long long>(kPuts) * (n / 8192))
+            fail("assert", "progress-undercounts", "%llu placements in '%s', want >= %zu", placements,
+                 g_progress_line.c_str(), kPuts * (n / 8192));
+    }
+}
+
 // Under SRDSIM_DRY_RUN=1 every operation completes without moving data. Two puts, the second waited for
 // first, tell "the first request never completes" apart from "no dry-run request completes".
 void dry_run(Rank& R) {
@@ -830,6 +860,7 @@ const std::vector<Scenario>& scenarios() {
         {"impaired_signal_lag", impaired_signal_lag, 2, {"srd"}, {1}, "SRDSIM_SIGNAL_LAG_US=200000 SRDSIM_CHUNK_BYTES=8192"},
         {"get_owner_dies", get_owner_dies, 2, {"srd"}, {1}, nullptr},
         {"dry_run", dry_run, 2, {"srd"}, {1}, "SRDSIM_DRY_RUN=1"},
+        {"progress_line", progress_line, 2, {"srd"}, {1}, "SRDSIM_PROGRESS_MS=200 SRDSIM_CHUNK_BYTES=8192"},
         {"bench_put_signal", bench_put_signal, 2, {"srd"}, {1}, nullptr},
     };
     return s;

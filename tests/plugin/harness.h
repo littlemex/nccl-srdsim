@@ -159,6 +159,7 @@ inline void set_flag(int i) { g_shared->flag[i].store(1, std::memory_order_relea
 inline std::mutex g_log_mu;
 inline std::string g_init_line;
 inline std::string g_poison_line;
+inline std::string g_progress_line;   // the last SRDSIM_PROGRESS_MS line
 inline std::string g_unclean_line;    // the plugin logged a link that closed without a shutdown     // the plugin reported a CUDA error or stopped asynchronous delivery
 inline void plugin_log(ncclDebugLogLevel level, unsigned long, const char*, int, const char* fmt, ...) {
     char buf[512];
@@ -168,6 +169,7 @@ inline void plugin_log(ncclDebugLogLevel level, unsigned long, const char*, int,
     va_end(ap);
     std::lock_guard<std::mutex> g(g_log_mu);
     if (std::strncmp(buf, "SRD simulator: ", 15) == 0) g_init_line = buf;
+    if (std::strncmp(buf, "progress at ", 12) == 0) g_progress_line = buf;
     if (g_unclean_line.empty() and std::strstr(buf, "closed without a shutdown")) g_unclean_line = buf;
     if (g_poison_line.empty() and (std::strstr(buf, "FIRST CUDA ERROR") or std::strstr(buf, "asynchronous delivery stopped") or
                                    std::strstr(buf, "outbox room still reserved")))

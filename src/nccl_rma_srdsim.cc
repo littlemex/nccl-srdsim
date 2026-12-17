@@ -91,6 +91,13 @@ namespace {
 ncclDebugLogger_t g_log = nullptr;
 
 bool log_ops();   // defined below; needed here so logf can honour it
+uint64_t progress_ms();   // likewise
+
+// Placements applied into device windows, reported at 1, 4, 16, ... on stderr. Registering windows proves only
+// that the plugin was loaded; an application that routes its traffic elsewhere registers them all the same,
+// and then serves correct answers while the simulator carries nothing. This count is what tells the two apart.
+// Defined outside the CUDA build so the progress line can report it, as 0, in a build without device windows.
+std::atomic<uint64_t> g_device_placements{0};
 
 // Routed through NCCL's logger when there is one, and always to stderr as well once observation is
 // asked for. That second half is not redundant: NCCL's logger drops NCCL_LOG_INFO unless
@@ -105,7 +112,7 @@ void logf(const char* fmt, ...) {
     va_end(ap);
     if (g_log)
         g_log(NCCL_LOG_INFO, NCCL_ALL, __FILE__, __LINE__, "%s", buf);
-    if (g_log == nullptr or log_ops()) {
+    if (g_log == nullptr or log_ops() or progress_ms() != 0) {
         std::fprintf(stderr, "[srdsim] %s\n", buf);
         std::fflush(stderr);
     }
@@ -172,6 +179,13 @@ size_t max_frame_bytes() { return std::max<size_t>(chunk_bytes_setting(), size_t
 
 bool log_ops() {
     static const bool v = env_size("SRDSIM_LOG_OPS", 0) != 0;
+    return v;
+}
+
+// SRDSIM_PROGRESS_MS: the interval of the progress line, and with it the stall monitor, without the per-operation
+// logging of SRDSIM_LOG_OPS, whose cost would change the rate the line exists to measure. 0 (the default) is off.
+uint64_t progress_ms() {
+    static const uint64_t v = env_size("SRDSIM_PROGRESS_MS", 0);
     return v;
 }
 
@@ -878,6 +892,7 @@ public:
         }
         // No lock across the copy. The mapping is fixed for the life of the process, and holding a lock
         // here would serialise every peer's agent thread through one critical section for no reason.
+        const Timed t(&writes_, bytes);
         return gdr_copy_to_mapping(handle, target, src, bytes) == 0;
     }
 
@@ -934,10 +949,37 @@ public:
             source = static_cast<const char*>(r->bar) + offset;
             handle = r->handle;
         }
+        const Timed t(&reads_, bytes);
         return gdr_copy_from_mapping(handle, dst, source, bytes) == 0;
     }
 
+    // Copies through the mapping, counted only while SRDSIM_PROGRESS_MS is set so that the default path takes no
+    // clock reads. A read from the mapping is a CPU load across PCIe that no cache absorbs; this is what tells a
+    // run that spends its time there from one that spends it in the transport.
+    struct CopyStats {
+        std::atomic<uint64_t> calls{0}, bytes{0}, ns{0};
+    };
+    const CopyStats& reads() const { return reads_; }
+    const CopyStats& writes() const { return writes_; }
+
 private:
+    struct Timed {
+        CopyStats* s;
+        size_t bytes;
+        std::chrono::steady_clock::time_point t0;
+        Timed(CopyStats* stats, size_t n) : s(progress_ms() != 0 ? stats : nullptr), bytes(n) {
+            if (s) t0 = std::chrono::steady_clock::now();
+        }
+        ~Timed() {
+            if (s == nullptr) return;
+            const auto d = std::chrono::steady_clock::now() - t0;
+            s->calls.fetch_add(1, std::memory_order_relaxed);
+            s->bytes.fetch_add(bytes, std::memory_order_relaxed);
+            s->ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(d).count()),
+                            std::memory_order_relaxed);
+        }
+    };
+    CopyStats reads_, writes_;
     struct Region {
         uintptr_t base = 0;          // the window as this rank sees it
         uintptr_t mapped_base = 0;   // the GPU page the mapping starts at, which may be lower
@@ -2155,10 +2197,6 @@ bool device_copy_async(void* dst, const void* src, size_t bytes, CUstream stream
     return true;
 }
 
-// Placements applied into device windows, reported at 1, 4, 16, ... on stderr. Registering windows proves only
-// that the plugin was loaded; an application that routes its traffic elsewhere registers them all the same,
-// and then serves correct answers while the simulator carries nothing. This count is what tells the two apart.
-std::atomic<uint64_t> g_device_placements{0};
 
 bool device_copy(void* dst, const void* src, size_t bytes, void* /*user*/) {
     Mark mark("device_copy: applying a placement into a device window");
@@ -3035,6 +3073,25 @@ ncclResult_t srdsim_listen(void* /*ctx*/, int /*dev*/, void* handle, void** list
 
 void report_windows_once(CollComm* cc);   // defined below, next to the window bookkeeping
 
+// The progress line's account of copies through the GDRCopy mapping, empty in a build without it.
+std::string mapping_copies() {
+#ifdef SRDSIM_WITH_GDRCOPY
+    char buf[256];
+    std::snprintf(buf, sizeof buf,
+                  "; through the GDRCopy mapping %llu read(s) of %llu byte(s) in %.3f s and %llu write(s) of %llu "
+                  "byte(s) in %.3f s",
+                  static_cast<unsigned long long>(g_gdr.reads().calls.load()),
+                  static_cast<unsigned long long>(g_gdr.reads().bytes.load()),
+                  static_cast<double>(g_gdr.reads().ns.load()) / 1e9,
+                  static_cast<unsigned long long>(g_gdr.writes().calls.load()),
+                  static_cast<unsigned long long>(g_gdr.writes().bytes.load()),
+                  static_cast<double>(g_gdr.writes().ns.load()) / 1e9);
+    return buf;
+#else
+    return {};
+#endif
+}
+
 // The monitor thread. Independent of everything it watches, which is the whole point: a report printed
 // from the progress loop prints nothing when the progress loop is what has stopped.
 class StallMonitor {
@@ -3073,18 +3130,47 @@ private:
         uint64_t last_total = ~0ull;
         auto last_change = std::chrono::steady_clock::now();
         bool reported = false;
+        // The progress line: what has been applied, and at what rate since the last line. A rate that stays
+        // above zero is a slow run; a rate of zero for SRDSIM_STALL_MS is a stall, which the report below
+        // then describes. The two need telling apart before any timeout is raised.
+        const uint64_t every_ms = progress_ms();
+        const auto started = std::chrono::steady_clock::now();
+        auto last_line = started;
+        uint64_t line_placements = 0, line_signals = 0;
         while (running_.load(std::memory_order_acquire)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
-            uint64_t total = 0;
+            uint64_t total = 0, placements = 0, signals = 0;
+            size_t queued = 0;
             std::vector<CollComm*> comms;
             {
                 std::lock_guard<std::mutex> g(mu_);
                 comms = comms_;
             }
             for (CollComm* cc : comms)
-                if (cc and cc->agent)
-                    total += cc->agent->applied_placements() + cc->agent->applied_signals();
+                if (cc and cc->agent) {
+                    placements += cc->agent->applied_placements();
+                    signals += cc->agent->applied_signals();
+                    for (size_t i = 0; i < cc->links.peers(); ++ i) queued += cc->links.pending_bytes(int(i));
+                }
+            total = placements + signals;
             const auto now = std::chrono::steady_clock::now();
+            if (every_ms != 0) {
+                const auto since = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_line).count();
+                if (since >= static_cast<int64_t>(every_ms)) {
+                    const double secs = static_cast<double>(since) / 1000.0;
+                    logf("progress at %lld s: %llu placement(s) and %llu signal(s) applied, %.0f and %.0f per second "
+                         "over the last %.1f s, %zu byte(s) queued to send, %llu device placement(s)%s",
+                         static_cast<long long>(
+                             std::chrono::duration_cast<std::chrono::seconds>(now - started).count()),
+                         static_cast<unsigned long long>(placements), static_cast<unsigned long long>(signals),
+                         static_cast<double>(placements - line_placements) / secs,
+                         static_cast<double>(signals - line_signals) / secs, secs, queued,
+                         static_cast<unsigned long long>(g_device_placements.load()), mapping_copies().c_str());
+                    last_line = now;
+                    line_placements = placements;
+                    line_signals = signals;
+                }
+            }
             if (total != last_total) {
                 last_total = total;
                 last_change = now;
@@ -3157,7 +3243,7 @@ ncclResult_t srdsim_connect(void* /*ctx*/, void* handles[], int nranks, int rank
     if (const std::string d = cc->impair.describe(); not d.empty()) lifecycle("impairments: %s", d.c_str());
     cc->agent = std::make_unique<srdsim::ReceiveAgent>(&cc->windows, hooks);
     cc->agent->set_max_frame_bytes(max_frame_bytes());
-    if (log_ops()) {
+    if (log_ops() or progress_ms() != 0) {
         g_stall_monitor.watch(cc);
         // The transport reports where it is through the same breadcrumb map the rest of the plugin
         // uses, so one report covers every thread wherever it happens to be.
