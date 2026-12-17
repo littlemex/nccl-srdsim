@@ -92,6 +92,8 @@ And controls, each of which must fail, with the line that shows why:
 | no GDRCopy | `rma` with no `libgdrapi.so` on the library path | `Failed to initialize GDRCopy` |
 | GDRCopy drops writes | `rma` with the GDRCopy stand-in built to count and skip its writes into GPU memory (`GDR_MUTATION_DROP_WRITES`), so the signal the test waits for never arrives | the run timing out |
 | a test left out | each test a row leaves out (below), run once | the reason the row names: `Provider does not support FI_RX_CQ_DATA` |
+| known warning twice | the check, on a passing run's records with the known upstream warning added twice | `the known upstream warning 2 times` (or more) |
+| known warning changed | the check, on a passing run's records with the known warning's count changed (`there are 2 in-use`) | `1 warnings` |
 
 ### The rdma-core the stack is built against
 
@@ -108,7 +110,7 @@ GIN needs the efa-direct fabric with RDMA, which the provider offers only when b
 
 The plugin's GIN path writes signals into GPU memory from the host through GDRCopy, which it opens with `dlopen("libgdrapi.so")`. `src/gdr` is a `libgdrapi.so` built against the pinned GDRCopy header (`GDRCOPY_TAG`), defining every call of its `gdrapi.c` (`make -C src/gdr check` compares the two), whose pins and mappings go through the GPU stand-in's contract: a pin is `pin_va`, a mapping the host address it returns, and a copy a `memcpy` bounded by the pin. With no GPU stand-in in the process, `gdr_open` fails as on a host without the driver. The GPU stand-in backs every allocation in whole 64 KiB GPU pages, as GDRCopy's callers assume when they round a pin out to the page that holds a small buffer.
 
-Every run also fails on any warning from either rank: a fact the topology did not give, such as a device's PCI path, is logged as a warning and otherwise passes unnoticed.
+Every run also fails on any warning from either rank: a fact the topology did not give, such as a device's PCI path, is logged as a warning and otherwise passes unnoticed. The one exception is a known upstream warning that a row names (`KNOWN_WARNING_TESTS`, `KNOWN_WARNING`): a warning aws-ofi-nccl prints on a real GPU and EFA too, allowed at most once per run in the tests the row lists. The row also names the aws-ofi-nccl release it was seen with and the evidence; when `EFA_INSTALLER_OFI_NCCL` moves to another release, the job stops until the warning is checked again on a real GPU and EFA with it. Two controls hold the allowance to that one line: the records of a passing run with the warning added twice, and with its text changed, must fail the check.
 
 ## What passes, and what does not yet
 
@@ -121,18 +123,28 @@ On the p6-b200.48xlarge profile, with DMA-BUF registration off and on, these of 
 | `ring` | yes | 0.65 MB / 0.64 MB |
 | `reuse_listen_comm` | no | 3.65 GB / 3.36 GB |
 | `grouped_recv` | yes | 353 MB / 349 MB |
+| `rma` (efa-installer row) | yes, and its signals, written through the GDRCopy stand-in (264 to 368 bytes) | 0.65 MB / 0.65 MB |
 | `rma_duplicate_mr` (efa-installer row) | yes | 10 kB / 10 kB |
 | `eager_multirecv` (efa-installer row) | yes, 20 of 20 cases; its buffers are host memory | none, as required: the device carried its messages and moved no GPU memory |
 
 `ci/gpu_ofi_nccl.sh` runs 2 of the profile's 8 GPU and EFA pairs by default (`GPU_OFI_PAIRS`). Every open EFA device costs every rank the packet pools of libfabric's efa endpoints: one rank's peak resident memory was 2.8 to 3.8 GB with 2 pairs and 11.2 to 14.8 GB with 8, so two ranks of 8 pairs do not fit a 16 GB runner. With all 8 pairs on a larger host, `nccl_connection` and `nccl_message_transfer` pass every check, and the latter moves 4.4 GB out of and 4.1 GB into GPU memory.
 
+On a real GPU and EFA (p6-b200.48xlarge, the EFA installer 1.52.0 with its aws-ofi-nccl 1.23.0 and libfabric, unmodified, two ranks on one host), all nine of these functional tests pass with DMA-BUF off and on, 18 of 18 runs: the seven above, `inflight_close` and `eager_multirecv`. `rma` prints the known warning above at exit in each of 12 runs there, with exit status 0.
+
+| Test | Stand-ins, efa-installer row | Stand-ins, distribution row | Real GPU and EFA |
+|---|---|---|---|
+| `nccl_connection`, `nccl_message_transfer`, `ring`, `reuse_listen_comm`, `grouped_recv` | pass | pass | pass |
+| `rma` | pass, the known warning at most once | left out (no `EFADV_DEVICE_ATTR_CAPS_UNSOLICITED_WRITE_RECV`) | pass, the known warning once in 12 of 12 runs |
+| `rma_duplicate_mr` | pass | left out (same) | pass |
+| `eager_multirecv` | pass | T25 times out | pass |
+| `inflight_close` | hangs | hangs | pass |
+
 Not yet passing, and why:
 
 | Test | What happens | Cause |
 |---|---|---|
-| `rma` (efa-installer row; run and reported, not judged) | every check passes but one: at exit, the plugin warns `GIN Requests freelist: there are 1 in-use entries that are not released`, in 10 of 12 runs, with DMA-BUF off and on alike; the data and the signals (0.65 MB each way, 264 to 312 bytes through the GDRCopy stand-in) are correct | not decided. The request is released only when its completion is read, and the test closes its communicators right after its last check. Whether this is the plugin's teardown (upstream) or the stand-ins' timing is decided by a run of the same test on a real GPU and EFA: if it warns there too, the warning is allowed only in exactly that form (that text, one entry, at exit, with correct data), and its absence fails the row, so that an upstream fix is noticed; if not, it is a stand-in defect and is fixed |
 | `eager_multirecv` (distribution row) | case T25 times out (`isend never accepted eager tag 40`; the peer: `timed out polling grouped recv {30,31}`), 19 of 20 cases pass | not attributed. The same with the shipped plugin and a source build of it, and with the device stand-in delivering in order, so not the stand-in's reordering. On the efa-direct fabric (efa-installer row) all 20 pass. A real EFA host does not select the efa fabric for this test, so no real run of this case exists yet |
-| `inflight_close` | the run times out after 600 s; both ranks keep closing communicators with requests in flight (`Closing send_comm ... with inflight requests. Invalidating domain`, 89 of them by then), and neither the provider nor the device stand-in reports an error | not attributed. Same with the shipped plugin and a source build, and with in-order delivery. The next step is a stack of both ranks at the timeout, and the same test on a real host |
+| `inflight_close` | the 4-thread scenario hangs (the single-thread one passes, 10 of 10 iterations). The stacks of both ranks at the timeout: in rank 0 three threads keep calling `isend`, which returns no request because the receiver's message that its buffers are ready has not arrived; rank 1 has posted its receives, closed its communicators (`Closing recv_comm ... with inflight requests. Invalidating domain`) and waits in the test's next `MPI_Allreduce` | a stand-in defect: the same test passes on a real GPU and EFA (below). Not yet fixed; which stand-in loses the message is being traced |
 
 ## Next
 

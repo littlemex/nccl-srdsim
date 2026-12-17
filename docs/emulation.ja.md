@@ -92,6 +92,8 @@ DMA-BUF を切るとは、DMA-BUF の無い環境を両方の代役で模すこ�
 | GDRCopy 無し | ライブラリの探し先に `libgdrapi.so` を置かずに `rma` を動かす | `Failed to initialize GDRCopy` |
 | GDRCopy が書き込みを捨てる | GPU メモリへの書き込みを数えるだけで行わない GDRCopy の代役 (`GDR_MUTATION_DROP_WRITES`) で `rma` を動かす。テストが待つ合図が届かない | 時間切れ |
 | 外したテスト | 行が外したテスト (下を参照) を 1 回ずつ動かす | 行が挙げた理由: `Provider does not support FI_RX_CQ_DATA` |
+| 既知の警告が 2 回 | 通った実行の記録に上流の既知の警告を 2 回足して確認にかける | `the known upstream warning 2 times` (以上) |
+| 既知の警告の文面が違う | 通った実行の記録の既知の警告の数を変えて (`there are 2 in-use`) 確認にかける | `1 warnings` |
 
 ### 組み立てに使う rdma-core
 
@@ -108,7 +110,7 @@ GIN には RDMA 付きの efa-direct ファブリックが要り、プロバイ�
 
 プラグインの GIN の道は、ホストから GDRCopy を通して GPU メモリに合図を書く。プラグインは GDRCopy を `dlopen("libgdrapi.so")` で開く。`src/gdr` は、固定した GDRCopy のヘッダー (`GDRCOPY_TAG`) でビルドした `libgdrapi.so` で、その `gdrapi.c` の関数をすべて定義し (`make -C src/gdr check` が両者を比べる)、固定と写像を GPU の代役の契約を通して行う。固定は `pin_va`、写像はそれが返すホストのアドレス、コピーは固定の範囲内の `memcpy` である。プロセスに GPU の代役が無ければ、`gdr_open` はドライバの無いホストと同じように失敗する。GPU の代役はどの割り当ても 64 KiB の GPU のページ単位で用意する。小さいバッファを固定するとき、GDRCopy を使う側はそれを含むページまで広げて固定するからである。
 
-さらに、どちらかのランクが警告を一つでも出したら実行は失敗する。デバイスの PCI のパスのように配置が与えなかった事実は警告として出るだけで、そうしないと気づかれずに通ってしまう。
+さらに、どちらかのランクが警告を一つでも出したら実行は失敗する。デバイスの PCI のパスのように配置が与えなかった事実は警告として出るだけで、そうしないと気づかれずに通ってしまう。例外は、行が名指しした上流の既知の警告 (`KNOWN_WARNING_TESTS`, `KNOWN_WARNING`) だけである。これは本物の GPU と EFA でも aws-ofi-nccl が出す警告で、行が挙げたテストで 1 回の実行につき 1 回まで許す。行には、それを見た aws-ofi-nccl の版と証拠も書く。`EFA_INSTALLER_OFI_NCCL` が別の版になると、その版で本物の GPU と EFA で確かめ直すまでジョブは止まる。この許しを 1 行に限るために対照が 2 つある。通った実行の記録にその警告を 2 回足したものと、その文面を変えたものは、確認で落ちなければならない。
 
 ## 通るもの、まだ通らないもの
 
@@ -121,18 +123,28 @@ p6-b200.48xlarge の記録の上で、DMA-BUF での登録を切ったときと�
 | `ring` | はい | 0.65 MB / 0.64 MB |
 | `reuse_listen_comm` | いいえ | 3.65 GB / 3.36 GB |
 | `grouped_recv` | はい | 353 MB / 349 MB |
+| `rma` (efa-installer の行) | はい。GDRCopy の代役を通して書かれた合図 (264〜368 バイト) も | 0.65 MB / 0.65 MB |
 | `rma_duplicate_mr` (efa-installer の行) | はい | 10 kB / 10 kB |
 | `eager_multirecv` (efa-installer の行) | はい、20 ケースすべて。バッファはホストのメモリ | 無し (そうでなければならない)。デバイスはメッセージを運び、GPU メモリは動かさなかった |
 
 `ci/gpu_ofi_nccl.sh` は既定で、記録の 8 組の GPU と EFA のうち 2 組を使う (`GPU_OFI_PAIRS`)。EFA デバイスを 1 つ開くたびに、どのランクも libfabric の efa エンドポイントのパケットの置き場の分のメモリを使う。1 つのランクの使用メモリの最大は、2 組で 2.8〜3.8 GB、8 組で 11.2〜14.8 GB だったので、8 組の 2 ランクは 16 GB の実行マシンに収まらない。もっと大きいホストで 8 組すべてを使うと、`nccl_connection` と `nccl_message_transfer` がすべての確認を通り、後者は GPU メモリから 4.4 GB を出し、4.1 GB を入れる。
 
+本物の GPU と EFA (p6-b200.48xlarge、EFA インストーラ 1.52.0 とその aws-ofi-nccl 1.23.0 と libfabric を手を加えずに、1 台で 2 ランク) では、これらの機能のテスト 9 本がすべて DMA-BUF を切っても入れても通る (18 回中 18 回)。上の 7 本と、`inflight_close` と `eager_multirecv` である。そこでも `rma` は 12 回中 12 回、終了時に上の既知の警告を出し、終了コードは 0 である。
+
+| テスト | 代役、efa-installer の行 | 代役、distribution の行 | 本物の GPU と EFA |
+|---|---|---|---|
+| `nccl_connection`, `nccl_message_transfer`, `ring`, `reuse_listen_comm`, `grouped_recv` | 通る | 通る | 通る |
+| `rma` | 通る。既知の警告は 1 回まで | 外す (`EFADV_DEVICE_ATTR_CAPS_UNSOLICITED_WRITE_RECV` が無い) | 通る。既知の警告が 12 回中 12 回で 1 回 |
+| `rma_duplicate_mr` | 通る | 外す (同上) | 通る |
+| `eager_multirecv` | 通る | T25 が時間切れ | 通る |
+| `inflight_close` | 止まる | 止まる | 通る |
+
 まだ通らないものと、その理由:
 
 | テスト | 何が起きるか | 原因 |
 |---|---|---|
-| `rma` (efa-installer の行。動かして報告するが、合否は付けない) | 1 つを除くすべての確認を通る。終了時にプラグインが `GIN Requests freelist: there are 1 in-use entries that are not released` と警告する。12 回中 10 回で、DMA-BUF を切っても入れても同じ。データと合図 (それぞれの向きに 0.65 MB、GDRCopy の代役を通して 264〜312 バイト) は正しい | 未判断。依頼は完了を読んだときに返され、テストは最後の確認のすぐ後に通信路を閉じる。プラグインの後片付け (上流) か代役の速さかは、本物の GPU と EFA で同じテストを動かして決める。本物でも出るなら、その形 (この文面、1 件、終了時、データが正しい) のときだけ許し、出なくなったらその行を落とす (上流が直ったら気づける)。出なければ代役の不具合として直す |
 | `eager_multirecv` (distribution の行) | ケース T25 が時間切れになる (`isend never accepted eager tag 40`、相手は `timed out polling grouped recv {30,31}`)。20 ケース中 19 が通る | 原因は未特定。配布されたプラグインでも、ソースからビルドしたプラグインでも、デバイスの代役が順番どおりに届けても同じなので、代役の並べ替えのせいではない。efa-direct ファブリック (efa-installer の行) では 20 ケースすべて通る。本物の EFA のホストはこのテストで efa ファブリックを選ばないので、本物でのこのケースの結果はまだ無い |
-| `inflight_close` | 600 秒で時間切れになる。両方のランクが、要求を飛ばしたまま通信路を閉じ続け (`Closing send_comm ... with inflight requests. Invalidating domain`、時間切れまでに 89 回)、プロバイダもデバイスの代役も誤りを出さない | 原因は未特定。配布されたプラグインでも、ソースからビルドしたプラグインでも、順番どおりに届けても同じ。次は時間切れのときの両方のランクのスタックと、本物のホストでの同じテスト |
+| `inflight_close` | 4 スレッドの場面で止まる (1 スレッドの場面は 10 回中 10 回通る)。時間切れのときの両方のランクのスタック: ランク 0 では 3 つのスレッドが `isend` を呼び続けているが、受け手の「バッファの用意ができた」という知らせが届いていないので、要求が返らない。ランク 1 は受信を出し、通信路を閉じ (`Closing recv_comm ... with inflight requests. Invalidating domain`)、テストの次の `MPI_Allreduce` で待っている | 代役の不具合。同じテストは本物の GPU と EFA で通る (下)。まだ直していない。どの代役が知らせを失うかを追っている |
 
 ## 次
 

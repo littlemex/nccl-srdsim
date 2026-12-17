@@ -725,10 +725,14 @@ jobs:
             # eager_multirecv passes on the efa-direct fabric this rdma-core gives; on the efa fabric its case T25
             # times out (docs/emulation.md, "Not yet passing").
             extra-tests: eager_multirecv
-            # rma passes every check but one: at exit the plugin warns that one GIN request was not released
-            # (10 of 12 runs). Whether a real GPU and EFA show the same decides it (docs/emulation.md).
-            pending-tests: rma
-            pending-reason: the teardown warning of an unreleased GIN request awaits a run on a real GPU and EFA
+            # At exit, aws-ofi-nccl warns that one GIN request was not released. It does so on a real GPU and EFA
+            # too, so the warning is upstream behaviour, allowed in rma at most once per run (docs/emulation.md).
+            # Review when EFA_INSTALLER_OFI_NCCL changes: the job stops until known-warning-upstream names the
+            # new release, after a run of rma on a real GPU and EFA with it.
+            known-warning-tests: rma
+            known-warning: "NET/OFI GIN Requests freelist: there are 1 in-use entries that are not released"
+            known-warning-upstream: 1.23.0
+            known-warning-evidence: aws-ofi-nccl 1.23.0 and libfabric of the EFA installer 1.52.0 on a real GPU and EFA, 12 of 12 runs of rma (DMA-BUF off and on, 6 each), exit status 0
           - rdma-core: distribution
             exclude-tests: rma rma_duplicate_mr
             exclude-feature: EFADV_DEVICE_ATTR_CAPS_UNSOLICITED_WRITE_RECV
@@ -760,8 +764,10 @@ jobs:
           EXCLUDE_TESTS: ${{ matrix.exclude-tests }}
           EXCLUDE_FEATURE: ${{ matrix.exclude-feature }}
           EXTRA_TESTS: ${{ matrix.extra-tests }}
-          PENDING_TESTS: ${{ matrix.pending-tests }}
-          PENDING_REASON: ${{ matrix.pending-reason }}
+          KNOWN_WARNING_TESTS: ${{ matrix.known-warning-tests }}
+          KNOWN_WARNING: ${{ matrix.known-warning }}
+          KNOWN_WARNING_UPSTREAM: ${{ matrix.known-warning-upstream }}
+          KNOWN_WARNING_EVIDENCE: ${{ matrix.known-warning-evidence }}
         run: ./ci/gpu_ofi_nccl.sh "$RUNNER_TEMP/libfabric-src" "$RUNNER_TEMP/ofi-src" "$RUNNER_TEMP/aws-efa-installer" "$RUNNER_TEMP/gdrcopy" "$RUNNER_TEMP/work"
       - name: Results
         if: always()
