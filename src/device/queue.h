@@ -164,6 +164,9 @@ struct sd_qp {
 	struct sd_recv *rq, **rq_tail;
 	uint32_t rq_count;
 	struct sd_held *held, **held_tail;
+#if SD_HAVE_EFADV_QP_EX
+	struct efadv_qp dv;		/* efadv_qp_from_ibv_qp_ex */
+#endif
 };
 
 static inline struct sd_qp *qp_of(struct ibv_qp *qp)

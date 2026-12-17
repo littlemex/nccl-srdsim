@@ -15,7 +15,7 @@ export FI_EFA_ENABLE_SHM_TRANSFER=0
 fi_info -p efa
 ```
 
-`LIBFABRIC_PREFIX` は efa プロバイダ付き (`--enable-efa=yes`) でビルドした libfabric である。ビルドには verbs と efadv のヘッダー (`libibverbs-dev`) が要る。Makefile はそのヘッダーに 5 つの任意の verbs と efadv の関数があるかを調べ、あるものについて代役の実装を作る。同じヘッダーでビルドしたプロバイダと合わせるためである。結果は `make -C src/device features` で表示できる。あるプロバイダのバイナリが使う verbs と efadv の記号がすべて定義されていることは、`ci/device_symbols.sh` が確かめる。`FI_EFA_ENABLE_SHM_TRANSFER=0` は、同じホストの 2 つのプロセスを共有メモリでなくデバイスでつなぐための設定である。
+`LIBFABRIC_PREFIX` は efa プロバイダ付き (`--enable-efa=yes`) でビルドした libfabric である。ビルドには verbs と efadv のヘッダー (`libibverbs-dev`) が要る。Makefile はそのヘッダーに 9 組の任意の verbs と efadv の関数があるかを調べ、あるものについて代役の実装を作る。同じヘッダーでビルドしたプロバイダと合わせるためである。`CPPFLAGS=-I<dir>` を渡すと、ビルドするマシンのものではないヘッダー (たとえば EFA インストーラーが同梱する rdma-core のもの。`ci/gpu_ofi_nccl.sh` はこれを使う) で調べてビルドする。結果は `make -C src/device features` で表示できる。あるプロバイダのバイナリが使う verbs と efadv の記号がすべて定義されていることは、`ci/device_symbols.sh` が確かめる。`FI_EFA_ENABLE_SHM_TRANSFER=0` は、同じホストの 2 つのプロセスを共有メモリでなくデバイスでつなぐための設定である。
 
 CI は `versions.env` が固定する libfabric のリリースでだけ動かしている。
 
@@ -50,6 +50,7 @@ CI は `versions.env` が固定する libfabric のリリースでだけ動か�
 - **自分から失う、重ねる、遅らせることはしない。** フレームの順番は入れ替わるが、ちょうど 1 回届く。出されている receive が無い send は、receive が出るまで上限無しに待つ。immediate data 付きの write の完了も同じである。そのためプロバイダの再送、RNR、時間切れの経路は通らない。capability のビットは RNR retry を報告しているが、その上限は再現していない。
 - **CQ があふれると完了を落とす。** 入りきらない項目はあふれとして数え、失われる。代役のログにもそう出る。軌跡にはその完了が無くなるので、軌跡の検査はそれを拒否する。
 - **direct のデータ経路は無い。** `efadv_query_cq` と `efadv_query_qp_wqs` は、ヘッダーにあれば定義するが `EOPNOTSUPP` を返す。そのため、デバイスのキューのリングを自分で書くプロバイダの `efa-direct` のデータ経路は動かない。`efa-direct` の fabric での試験は、verbs の呼び出しを通る経路を確かめる。
+- **幅の広い作業要求、処理のヒント、完了カウンタは無い。** `efadv_get_max_sq_depth` は `inline_buf_size` までのインラインデータについて答え、それを超える要求は断る。`inline_buf_size_ex` が大きくないデバイスと同じである。`efadv_wr_set_processing_hints` は `EFADV_WR_EX_WITH_PROCESSING_HINTS` を付けて作った QP で受け付け、何も変えない。`ibv_query_comp_cntr_caps` と完了カウンタの呼び出しはすべて `EOPNOTSUPP` を返し、`EFADV_DEVICE_ATTR_CAPS_COMP_CNTR` も報告しないので、プロバイダは完了をソフトウェアで数える。これらの関数は、ヘッダーにあるとき (EFA インストーラが入れる rdma-core 65 以降) に定義する。
 - **UD の QP はデータを運ばない。** `efa-dgram` の fabric の準備に要るので作成と削除はできる。しかし受信の先頭に GRH が付くことも、配送が信頼できないことも再現していない。
 - **1 台のホストだけ。** QP 同士は、1 台のホストの 1 つのディレクトリを通してつながる。
 - **推測の値。** `profile.h` とコードで `assumed` と印を付けた上限と状態の値 (たとえば、だれも待っていない QP に送ったときの状態) は、まだハードウェアでの記録が無い ([#81](https://github.com/littlemex/nccl-srdsim/issues/81))。結果がそのどれかに依る試験は、デバイスの振る舞いではなく代役の選んだ値を確かめている。

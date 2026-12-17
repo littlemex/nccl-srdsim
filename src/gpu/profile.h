@@ -33,5 +33,10 @@
 #define SG_DMA_BUF_SUPPORTED	1		/* assumed; SRDSIM_GPU_DMABUF=0 reports 0 */
 /* Granularity of cuMemCreate and of cuMemAlloc's alignment. */
 #define SG_GRANULARITY		(2ULL << 20)	/* assumed */
+/* The GPU page: memory is backed and pinned for peer access in whole pages of this size (GDRCopy's GPU_PAGE_SIZE,
+ * the NVIDIA peer-to-peer page), so cuMemAlloc backs every allocation in whole pages, and a pin of the page that
+ * holds a small allocation, which GDRCopy's callers round to, stays inside it.
+ * https://github.com/NVIDIA/gdrcopy/blob/c91ad9f178e5fb729fc5b6dc62a77c3bb364d6c9/include/gdrapi.h#L41-L42 */
+#define SG_GPU_PAGE_SIZE	(64ULL << 10)	/* documented */
 
 #endif

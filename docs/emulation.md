@@ -37,7 +37,7 @@ These are constraints of the components, not choices:
 2. **The shipped libfabric carries its own rdma-core.** Measured: the EFA installer's `libfabric.so.1` lists only `libnl-route-3`, `libnl-3` and `libc` as needed libraries; rdma-core is linked into it statically. A user-space L5 stand-in cannot sit under it, so runs with the L5 stand-in use libfabric built from source at the pinned commit. Putting the shipped libfabric on a stand-in means standing in one level lower, for the kernel's uverbs interface (see "Next").
 3. **Stock NCCL links the CUDA runtime statically.** Running NCCL on the L1 stand-in needs NCCL built with the runtime as a shared library (`CUDARTLIB=cudart`).
 4. **Real kernels need a real GPU** until L2 exists.
-5. **The L5 stand-in reaches GPU memory only from the L1 stand-in.** With a real GPU, it can carry host memory only.
+5. **The L5 stand-in reaches GPU memory only from the L1 stand-in.** With a real GPU, it can carry host memory only. NCCL on a real GPU with the L5 stand-in therefore does not take the network plugin, which registers GPU memory, and falls back to its socket transport with correct data; the EKS jobs that run NCCL fail when NCCL's network is not `Libfabric`, so that such a run cannot pass as a run of the plugin.
 6. **The L6 stand-in describes the machine the L1 and L5 stand-ins claim to be.** The GPU addresses, the EFA addresses and the `/sys` tree all come from one profile, so L6 does not combine with a real L1 or L5.
 
 ## How a layer stays out of the others' way
@@ -72,21 +72,41 @@ Adding a version is adding its pins and, where the generated surface differs, re
 | Check | What it rules out |
 |---|---|
 | both ranks initialised the GPU stand-in, and called no entry point it lacks | a run that never reached the GPU stand-in, or one that skipped a call it needed |
-| both ranks logged `Using CUDA driver version 13000 with runtime 13000` and `Selected provider is efa, fabric is efa (found N nics)` with the profile's N | the plugin running on another CUDA, another provider, or fewer devices |
+| both ranks logged `Using CUDA driver version 13000 with runtime 13000` and `Selected provider is efa, fabric is F (found N nics)` with the profile's N, where F is the fabric the row's rdma-core lets the provider offer (below) | the plugin running on another CUDA, another provider, another fabric, or fewer devices |
 | both ranks logged `Results: N/N passed` (tests built on the harness's `TestSuite`) | a test that exited 0 without running its cases |
 | GPU memory registered with the device stand-in by address with DMA-BUF off, and by DMA-BUF with it on | the plugin falling back to host buffers, which it does without `FI_HMEM` |
 | the device stand-in itself moved payload bytes out of and into GPU memory (`gpu_out`, `gpu_in`), for every test that sends data | a transfer staged through host memory instead of the device path |
+| for a test whose buffers are host memory (`eager_multirecv`), the device carried its messages and moved no GPU memory | messages the device did not carry, or a detour through GPU memory nobody asked for |
 | no `/sys` path under the shown prefixes missing from the tree | the plugin falling back to a default for a fact the profile should have given it |
+| for the GIN tests (`rma`, `rma_duplicate_mr`), the GDRCopy stand-in opened in both ranks; for `rma`, which puts with a signal, bytes written into GPU memory through it | a GIN path that did not reach GDRCopy, or signals that did not go through it |
 
 DMA-BUF off models a platform without DMA-BUF on both stand-ins: the GPU stand-in reports no DMA-BUF support (`SRDSIM_GPU_DMABUF=0`) and the device stand-in refuses `ibv_reg_dmabuf_mr`. With DMA-BUF on, which component asks for it depends on the host's kernel: the plugin passes DMA-BUF file descriptors itself only on Linux 5.12 or later, and otherwise libfabric's efa provider gets one from CUDA for the address it is given. Either way the registration reaches the device stand-in by DMA-BUF, which is what the check counts. The run records the kernel in `results.txt`.
 
-And three controls, each of which must fail, with the line that shows why:
+And controls, each of which must fail, with the line that shows why:
 
 | Control | Built or run wrong | Must fail with |
 |---|---|---|
 | no GPU | `SRDSIM_GPU` unset | `cudaErrorNoDevice` |
 | no contract | the device stand-in built without the GPU contract (`SD_MUTATION_NO_GPU_CONTRACT`), so GPU memory is registered by its device address | `Segmentation fault`: device memory is reserved `PROT_NONE` at its device address, so the device cannot reach it except through the contract |
 | corrupt GPU writes | the device stand-in built to change the first byte of every placement into GPU memory (`SD_MUTATION_CORRUPT_GPU_WRITES`), on `ring`, which checks what it received in GPU memory | `Data validation failed` |
+| no GDRCopy | `rma` with no `libgdrapi.so` on the library path | `Failed to initialize GDRCopy` |
+| GDRCopy drops writes | `rma` with the GDRCopy stand-in built to count and skip its writes into GPU memory (`GDR_MUTATION_DROP_WRITES`), so the signal the test waits for never arrives | the run timing out |
+| a test left out | each test a row leaves out (below), run once | the reason the row names: `Provider does not support FI_RX_CQ_DATA` |
+
+### The rdma-core the stack is built against
+
+Which efadv calls the efa provider makes, and which features it gives up, are decided by the rdma-core headers it is compiled against, and the device stand-in is compiled against the same headers (it defines what they declare, and answers as a device without a capability for the features its profile lacks, such as completion counters). The CI job runs once per rdma-core (`RDMA_CORE`):
+
+| Row | Headers | Fabric | Tests |
+|---|---|---|---|
+| `efa-installer` | the rdma-core the EFA installer ships (`EFA_INSTALLER_RDMA_CORE`), which an EFA host has | `efa-direct` | all |
+| `distribution` | the build host's (Ubuntu 24.04, rdma-core 50) | `efa` | all but `rma` and `rma_duplicate_mr` |
+
+GIN needs the efa-direct fabric with RDMA, which the provider offers only when built with `EFADV_DEVICE_ATTR_CAPS_UNSOLICITED_WRITE_RECV` (rdma-core 52 and later). A row leaves tests out only by naming that feature (`EXCLUDE_TESTS`, `EXCLUDE_FEATURE`): the job fails if the row's headers define it, checks that the provider was built with it exactly when the headers have it, and runs each test left out as a control that must fail for that reason. A newer rdma-core is a new row.
+
+### The GDRCopy stand-in
+
+The plugin's GIN path writes signals into GPU memory from the host through GDRCopy, which it opens with `dlopen("libgdrapi.so")`. `src/gdr` is a `libgdrapi.so` built against the pinned GDRCopy header (`GDRCOPY_TAG`), defining every call of its `gdrapi.c` (`make -C src/gdr check` compares the two), whose pins and mappings go through the GPU stand-in's contract: a pin is `pin_va`, a mapping the host address it returns, and a copy a `memcpy` bounded by the pin. With no GPU stand-in in the process, `gdr_open` fails as on a host without the driver. The GPU stand-in backs every allocation in whole 64 KiB GPU pages, as GDRCopy's callers assume when they round a pin out to the page that holds a small buffer.
 
 Every run also fails on any warning from either rank: a fact the topology did not give, such as a device's PCI path, is logged as a warning and otherwise passes unnoticed.
 
@@ -101,6 +121,8 @@ On the p6-b200.48xlarge profile, with DMA-BUF registration off and on, these of 
 | `ring` | yes | 0.65 MB / 0.64 MB |
 | `reuse_listen_comm` | no | 3.65 GB / 3.36 GB |
 | `grouped_recv` | yes | 353 MB / 349 MB |
+| `rma_duplicate_mr` (efa-installer row) | yes | 10 kB / 10 kB |
+| `eager_multirecv` (efa-installer row) | yes, 20 of 20 cases; its buffers are host memory | none, as required: the device carried its messages and moved no GPU memory |
 
 `ci/gpu_ofi_nccl.sh` runs 2 of the profile's 8 GPU and EFA pairs by default (`GPU_OFI_PAIRS`). Every open EFA device costs every rank the packet pools of libfabric's efa endpoints: one rank's peak resident memory was 2.8 to 3.8 GB with 2 pairs and 11.2 to 14.8 GB with 8, so two ranks of 8 pairs do not fit a 16 GB runner. With all 8 pairs on a larger host, `nccl_connection` and `nccl_message_transfer` pass every check, and the latter moves 4.4 GB out of and 4.1 GB into GPU memory.
 
@@ -108,14 +130,13 @@ Not yet passing, and why:
 
 | Test | What happens | Cause |
 |---|---|---|
-| `rma`, `rma_duplicate_mr` | the plugin's GIN initialisation fails: `Failed to initialize GDRCopy: Could not load libgdrapi.so` | the RMA path writes GPU memory from the host through GDRCopy, which has no stand-in yet (see "Next") |
-| `inflight_close` | the efa provider aborts with `EFA internal error: (9) Bad queue pair (QP) number` after the test closes communicators with requests in flight | under investigation: the device stand-in reports a send to a destroyed QP as the device does, and the provider has no operation to attribute it to |
-| `eager_multirecv` | case T25 times out (`isend never accepted eager tag 40`) | under investigation |
+| `rma` (efa-installer row; run and reported, not judged) | every check passes but one: at exit, the plugin warns `GIN Requests freelist: there are 1 in-use entries that are not released`, in 10 of 12 runs, with DMA-BUF off and on alike; the data and the signals (0.65 MB each way, 264 to 312 bytes through the GDRCopy stand-in) are correct | not decided. The request is released only when its completion is read, and the test closes its communicators right after its last check. Whether this is the plugin's teardown (upstream) or the stand-ins' timing is decided by a run of the same test on a real GPU and EFA: if it warns there too, the warning is allowed only in exactly that form (that text, one entry, at exit, with correct data), and its absence fails the row, so that an upstream fix is noticed; if not, it is a stand-in defect and is fixed |
+| `eager_multirecv` (distribution row) | case T25 times out (`isend never accepted eager tag 40`; the peer: `timed out polling grouped recv {30,31}`), 19 of 20 cases pass | not attributed. The same with the shipped plugin and a source build of it, and with the device stand-in delivering in order, so not the stand-in's reordering. On the efa-direct fabric (efa-installer row) all 20 pass. A real EFA host does not select the efa fabric for this test, so no real run of this case exists yet |
+| `inflight_close` | the run times out after 600 s; both ranks keep closing communicators with requests in flight (`Closing send_comm ... with inflight requests. Invalidating domain`, 89 of them by then), and neither the provider nor the device stand-in reports an error | not attributed. Same with the shipped plugin and a source build, and with in-order delivery. The next step is a stack of both ranks at the timeout, and the same test on a real host |
 
 ## Next
 
 - **Shipped libfabric on the device stand-in.** Stand in for the kernel's uverbs character device instead of `libibverbs`, so that the rdma-core inside the shipped libfabric talks to it. The ABI is that of the kernel headers in rdma-core (`ib_user_verbs.h`, `ib_user_ioctl_cmds.h`, `efa-abi.h`) at the version linked into that libfabric. The first step is a logging front on `open`, `ioctl` and `mmap`, and a recording of the same calls on a real EFA device to compare against.
 - **L2, NCCL's device side without a GPU.** Build NCCL with the shared runtime on the L1 stand-in and run its host side first; then NCCL's device code compiled for the host, with GIN's device API on shared memory, through the RMA plugin.
 - **EFA-GDA from the emulated GPU.** GPU-initiated EFA writes work requests into the device's rings directly. The device stand-in exposes rings in the layout of `efa_io_defs.h` (`efadv_query_qp_wqs`, `efadv_query_cq`); written first from CPU threads, then from L2's emulated GPU threads.
-- **A GDRCopy stand-in**: `libgdrapi.so` whose pinning and mapping of GPU memory go through the GPU stand-in's contract, so the plugin's RMA (GIN) path runs.
 - **A matrix of supported combinations**, one row per run above, naming its pins and its layers, with a linter that checks the rows against the constraints and the pins.

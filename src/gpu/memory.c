@@ -157,7 +157,7 @@ EXPORT CUresult CUDAAPI cuMemAlloc(CUdeviceptr *dptr, size_t bytes)
 		return res;
 	if (!bytes)
 		return CUDA_ERROR_INVALID_VALUE;
-	size = round_up(bytes, (size_t)sysconf(_SC_PAGESIZE));
+	size = round_up(bytes, (size_t)SG_GPU_PAGE_SIZE);
 	r = calloc(1, sizeof(*r));
 	if (!r)
 		return CUDA_ERROR_OUT_OF_MEMORY;

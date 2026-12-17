@@ -129,6 +129,7 @@ spec:
                   grep -q "\[srdsim\] device delivery" "$f" || { echo "   FAIL: pair $g did not go through the srdsim plugin's device delivery"; allok=1; continue; }
                   grep -q "RMA/Plugin: Successfully loaded" "$f" || { echo "   FAIL: pair $g never logged the srdsim RMA plugin loading"; allok=1; continue; }
                   grep -qE " 0 wrong elements" "$f" || { echo "   FAIL: pair $g did not report 0 wrong elements"; allok=1; continue; }
+                  grep -q "Using network Libfabric" "$f" || { echo "   FAIL: pair $g did not use the network plugin (NCCL chose: $(grep -hoE 'Using network [A-Za-z_]+' "$f" | sort -u | paste -sd, -))"; allok=1; continue; }
                   echo "   OK: pair $g, $(grep -oE 'rounds, .* wrong elements' "$f")"
                 done
                 return "$allok"
@@ -156,6 +157,7 @@ spec:
                 grep -q "\[srdsim\] device delivery" "/tmp/pair-$label.log" || { echo "   FAIL: did not go through the srdsim plugin"; return 1; }
                 grep -q "RMA/Plugin: Successfully loaded" "/tmp/pair-$label.log" || { echo "   FAIL: never logged the srdsim RMA plugin loading"; return 1; }
                 grep -qE " 0 wrong elements" "/tmp/pair-$label.log" || { echo "   FAIL: did not report 0 wrong elements"; return 1; }
+                grep -q "Using network Libfabric" "/tmp/pair-$label.log" || { echo "   FAIL: probe_rail did not use the network plugin (NCCL chose: $(grep -hoE 'Using network [A-Za-z_]+' "/tmp/pair-$label.log" | sort -u | paste -sd, -))"; return 1; }
                 [ "$(echo "$delta" | grep -c .)" -eq 1 ] || { echo "   FAIL: expected exactly one EFA device to move bytes, got: ${delta:-none}"; return 1; }
                 return 0
               }
@@ -252,6 +254,7 @@ spec:
                   grep -q "\[srdsim\] device delivery" "$f" || { echo "   FAIL: pair $g did not go through the srdsim plugin's device delivery"; allok=1; continue; }
                   grep -q "RMA/Plugin: Successfully loaded" "$f" || { echo "   FAIL: pair $g never logged the srdsim RMA plugin loading"; allok=1; continue; }
                   grep -qE " 0 wrong elements" "$f" || { echo "   FAIL: pair $g did not report 0 wrong elements"; allok=1; continue; }
+                  grep -q "Using network Libfabric" "$f" || { echo "   FAIL: pair $g did not use the network plugin (NCCL chose: $(grep -hoE 'Using network [A-Za-z_]+' "$f" | sort -u | paste -sd, -))"; allok=1; continue; }
                   echo "   OK: pair $g, $(grep -oE 'rounds, .* wrong elements' "$f")"
                 done
                 return "$allok"
@@ -277,6 +280,7 @@ spec:
                 grep -q "\[srdsim\] device delivery" "/tmp/pair-$label.log" || { echo "   FAIL: did not go through the srdsim plugin"; return 1; }
                 grep -q "RMA/Plugin: Successfully loaded" "/tmp/pair-$label.log" || { echo "   FAIL: never logged the srdsim RMA plugin loading"; return 1; }
                 grep -qE " 0 wrong elements" "/tmp/pair-$label.log" || { echo "   FAIL: did not report 0 wrong elements"; return 1; }
+                grep -q "Using network Libfabric" "/tmp/pair-$label.log" || { echo "   FAIL: probe_rail did not use the network plugin (NCCL chose: $(grep -hoE 'Using network [A-Za-z_]+' "/tmp/pair-$label.log" | sort -u | paste -sd, -))"; return 1; }
                 [ "$(echo "$delta" | grep -c .)" -eq 1 ] || { echo "   FAIL: expected exactly one EFA device to move bytes, got: ${delta:-none}"; return 1; }
                 return 0
               }

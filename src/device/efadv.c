@@ -89,3 +89,34 @@ EXPORT int efadv_query_qp_wqs(struct ibv_qp *qp, struct efadv_wq_attr *sq, struc
 	return p(qp, sq, rq, inlen);
 }
 #endif
+
+#if SD_HAVE_EFADV_QUEUE_DEPTH
+EXPORT int efadv_get_max_sq_depth(struct ibv_context *c, struct efadv_sq_depth_attr *attr, uint32_t inlen)
+{
+	FORWARD(efadv_get_max_sq_depth);
+	return p(c, attr, inlen);
+}
+
+EXPORT int efadv_get_max_rq_depth(struct ibv_context *c, struct efadv_rq_depth_attr *attr, uint32_t inlen)
+{
+	FORWARD(efadv_get_max_rq_depth);
+	return p(c, attr, inlen);
+}
+#endif
+
+#if SD_HAVE_EFADV_QP_EX
+EXPORT struct efadv_qp *efadv_qp_from_ibv_qp_ex(struct ibv_qp_ex *ex)
+{
+	FORWARD(efadv_qp_from_ibv_qp_ex);
+	return p(ex);
+}
+#endif
+
+#if SD_HAVE_EFADV_COMP_CNTR
+EXPORT struct ibv_comp_cntr *efadv_create_comp_cntr(struct ibv_context *c, struct ibv_comp_cntr_init_attr *attr,
+						    struct efadv_comp_cntr_init_attr *efa_attr, uint32_t inlen)
+{
+	FORWARD(efadv_create_comp_cntr);
+	return p(c, attr, efa_attr, inlen);
+}
+#endif

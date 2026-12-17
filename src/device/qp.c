@@ -498,6 +498,18 @@ struct ibv_qp *sd_create_qp_ex(struct ibv_context *c, struct ibv_qp_init_attr_ex
 	return create_qp(c, attr, false);
 }
 
+#if SD_HAVE_EFADV_QP_EX
+/*
+ * A hint asks the device to schedule the next work request for packet rate. The stand-in has one way of moving
+ * a message, so the hint changes nothing; it is accepted on the QPs on which rdma-core accepts it.
+ */
+static void set_processing_hints(struct efadv_qp *dv, uint32_t hints)
+{
+	(void)dv;
+	dlog("wr_set_processing_hints 0x%x", hints);
+}
+#endif
+
 EXPORT struct ibv_qp *sd_efadv_create_qp_ex(struct ibv_context *c, struct ibv_qp_init_attr_ex *attr,
 					 struct efadv_qp_init_attr *efa_attr, uint32_t inlen)
 {
@@ -513,8 +525,33 @@ EXPORT struct ibv_qp *sd_efadv_create_qp_ex(struct ibv_context *c, struct ibv_qp
 	if (efa_attr && inlen >= offsetof(struct efadv_qp_init_attr, flags) + sizeof(efa_attr->flags))
 		unsolicited = efa_attr->flags & EFADV_QP_FLAGS_UNSOLICITED_WRITE_RECV;
 #endif
+#if SD_HAVE_EFADV_QP_EX
+	uint64_t wr_flags = 0;
+	struct ibv_qp *ibqp;
+
+	if (efa_attr && inlen >= offsetof(struct efadv_qp_init_attr, wr_flags) + sizeof(efa_attr->wr_flags))
+		wr_flags = efa_attr->wr_flags;
+	/* As rdma-core: processing hints are the only work request flag there is. */
+	if (wr_flags & ~(uint64_t)EFADV_WR_EX_WITH_PROCESSING_HINTS) {
+		errno = EOPNOTSUPP;
+		return NULL;
+	}
+	ibqp = create_qp(c, attr, unsolicited);
+	/* As rdma-core, the hint call exists only on a QP created asking for it. */
+	if (ibqp && (wr_flags & EFADV_WR_EX_WITH_PROCESSING_HINTS))
+		qp_of(ibqp)->dv.wr_set_processing_hints = set_processing_hints;
+	return ibqp;
+#else
 	return create_qp(c, attr, unsolicited);
+#endif
 }
+
+#if SD_HAVE_EFADV_QP_EX
+EXPORT struct efadv_qp *sd_efadv_qp_from_ibv_qp_ex(struct ibv_qp_ex *ex)
+{
+	return &qp_of_ex(ex)->dv;
+}
+#endif
 
 EXPORT struct ibv_qp_ex *ibv_qp_to_qp_ex(struct ibv_qp *qp)
 {
