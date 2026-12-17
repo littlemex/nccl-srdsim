@@ -1,0 +1,426 @@
+# SPDX-License-Identifier: Apache-2.0
+# Test 12 (docs/eks-validation.md): the libfabric, aws-ofi-nccl and rdma-core libraries a live two-host NCCL job
+# maps are, byte for byte, files the pinned AWS EFA installer ships. This is the first step of the GPU release check
+# (C5): everything that runs on a GPU host past the plugin's init() rests on which binaries were loaded, and a file
+# on disk with the right hash proves nothing about that. NCCL dlopens its net plugin (so ldd never lists it), and this
+# image carries two libfabric builds (/opt/amazon/efa/lib from the installer, /opt/srdsim-libfabric from upstream
+# source), so a search-path change swaps one for the other without any other test failing.
+#
+# Run with tests/eks/run2.sh (a ConfigMap, a Service and two Jobs, like test 6). run2.sh renders the installer pin
+# (EFA_INSTALLER_VERSION, EFA_INSTALLER_SHA256) from the checkout's versions.env into this manifest, so the pin
+# judged is the repository's, not whatever copy the image under test carries; the image's copy must equal it.
+#
+# How. Each side, independently:
+#   1. builds the expected table from the installer, not from the image: downloads the tarball for the rendered
+#      version, checks the rendered sha256, unpacks each Ubuntu 24.04 .deb in it on its own with dpkg-deb -x (no
+#      install script runs), and records "sha256 path deb" for every file named *.so*. The installer carries more
+#      than one build of some packages (aws-ofi-nccl's plugin and tuner ship with different bytes in two debs); such a
+#      path is judged against the deb whose package and version dpkg says the image installed, and fails when none
+#      is. The table's own digest is printed, so the two sides' tables can be compared;
+#   2. runs all_reduce on 16 ranks across the two hosts (8 per host, one per GPU, each killed after 600 s). While each
+#      local rank is alive, a watcher reads its /proc/<pid>/maps every 0.2 s and, the moment an object of interest
+#      first appears, hashes it through /proc/<pid>/root while the process still maps it, so a file replaced at the
+#      same path after the process exits cannot stand in for it. It keeps the union over all snapshots, notes whether
+#      any snapshot was taken after NCCL logged "Init COMPLETE" for the rank, and keeps one full list of the rank's
+#      file-backed paths for audit (printed as MAPPED lines for rank 0);
+#   3. per rank: a snapshot after Init COMPLETE exists; exactly one libfabric, one net plugin, one libefa and one
+#      libibverbs were mapped; nothing under /opt/srdsim-libfabric was; no mapped object was a deleted file; and every
+#      mapped object that the installer ships at that path, or that is named libfabric*, libnccl-net*, libibverbs*,
+#      libefa*, librdmacm* or lies under /opt/amazon, is in the expected table with the same sha256. Each one is
+#      printed as an IDENTITY line with its path, hash, the deb that ships it and the dev:inode the maps line gave,
+#      so a pass record keeps the values compared, not only the verdict.
+# Then the primary side runs eight controls, each of which must fail step 3 with its own message:
+#   hash     rank 0's own objects against a table with libfabric's hash altered     -> "installer ships"
+#   count    rank 0's own objects plus a second libfabric                           -> "2 libfabric objects mapped"
+#   deleted  rank 0's own objects with libfabric marked deleted                     -> "mapped from a deleted file"
+#   noinit   rank 0's own objects without the post-init snapshot                    -> "no maps snapshot after Init COMPLETE"
+#   nolibefa rank 0's own objects without libefa                                    -> "0 libefa.so objects mapped"
+#   parse    a maps line whose path holds a space and ends in " (deleted)"          -> read whole, marked deleted
+#   swap     two local ranks with /opt/srdsim-libfabric/lib first on LD_LIBRARY_PATH -> that libfabric "not shipped"
+#   plugin   two local ranks with NCCL_NET_PLUGIN at a copy of the plugin            -> the copy "not shipped"
+# A live control whose substitute never gets mapped is inconclusive, which fails the test too.
+#
+# PASS: on both sides the image's pin equals the rendered one, the tarball's sha256 matched, all_reduce exited 0 on
+# every rank (it exits 1 on any wrong element, tests/gpu/all_reduce.cu), every rank selected the efa provider through
+# NET/OFI, and step 3 held for all 8 local ranks; on the primary side, every control failed for its own reason.
+# NCCL's transport lines ("via NET/...") are recorded, not judged: whether the cross-host channels must say GDRDMA is
+# the next C5 step's to decide.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: srdsim-12-c5-loaded-identity
+  namespace: ${NAMESPACE}
+  labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, app.kubernetes.io/instance: test-12}
+data:
+  identity.sh: |
+    # Sourced by both sides. Functions only; the caller decides what fails.
+    PIN_VERSION=${EFA_INSTALLER_VERSION}
+    PIN_SHA256=${EFA_INSTALLER_SHA256}
+    INTEREST='(^/opt/amazon/|^/opt/srdsim-libfabric/|/lib(fabric|nccl-net|ibverbs|efa|rdmacm)[^/]*$)'
+
+    # context: what decides which libraries load, for the record.
+    context() {
+      local v
+      for v in LD_LIBRARY_PATH LD_PRELOAD NCCL_NET_PLUGIN FI_PROVIDER FI_PROVIDER_PATH; do
+        echo "IDENTITY env $v=${!v-<unset>}"
+      done
+    }
+
+    # pin_matches_image: the image's versions.env pins the same installer as the checkout that rendered this file.
+    pin_matches_image() {
+      local v s
+      v=$(. /opt/nccl-srdsim/versions.env && echo "$EFA_INSTALLER_VERSION")
+      s=$(. /opt/nccl-srdsim/versions.env && echo "$EFA_INSTALLER_SHA256")
+      if [ "$v" != "$PIN_VERSION" ] || [ "$s" != "$PIN_SHA256" ]; then
+        echo "IDENTITY FAIL the image pins installer $v ($s), the checkout pins $PIN_VERSION ($PIN_SHA256)"
+        return 1
+      fi
+      echo "IDENTITY pin installer $PIN_VERSION, the image's versions.env agrees"
+    }
+
+    # expect_table OUT: "sha256 path deb" for every shared object the pinned installer's Ubuntu 24.04 debs install.
+    expect_table() {
+      local out=$1 tgz dir deb root n ndeb dup
+      tgz=/tmp/aws-efa-installer-$PIN_VERSION.tar.gz
+      curl -fsSL --retry 3 --max-time 300 -o "$tgz" "https://efa-installer.amazonaws.com/aws-efa-installer-$PIN_VERSION.tar.gz" \
+        || { echo "IDENTITY FAIL could not download installer $PIN_VERSION"; return 1; }
+      echo "$PIN_SHA256  $tgz" | sha256sum -c --quiet \
+        || { echo "IDENTITY FAIL installer $PIN_VERSION tarball does not match its pinned sha256"; return 1; }
+      echo "IDENTITY installer $PIN_VERSION tarball sha256 $PIN_SHA256"
+      rm -rf /tmp/inst && mkdir -p /tmp/inst
+      tar xzf "$tgz" -C /tmp/inst || { echo "IDENTITY FAIL could not unpack the installer tarball"; return 1; }
+      dir=/tmp/inst/aws-efa-installer/DEBS/UBUNTU2404/x86_64
+      [ -d "$dir" ] || { echo "IDENTITY FAIL installer $PIN_VERSION has no $dir"; return 1; }
+      : > "$out.raw"; : > "$out.debs"
+      ndeb=0
+      # Some packages sit in subdirectories of $dir (rdma-core's, for one), so every .deb under it counts.
+      while IFS= read -r -d '' deb; do
+        root=/tmp/inst/root-$ndeb; ndeb=$((ndeb + 1))
+        mkdir -p "$root" && dpkg-deb -x "$deb" "$root" || { echo "IDENTITY FAIL dpkg-deb -x $deb"; return 1; }
+        echo "$(basename "$deb") $(dpkg-deb -f "$deb" Package Version | awk '{printf "%s%s", (NR > 1 ? "=" : ""), $2}')" >> "$out.debs"
+        (cd "$root" && find . -type f -name '*.so*' -print0 | xargs -0 -r sha256sum) \
+          | sed "s#  \./#  /#; s#\$# $(basename "$deb")#" >> "$out.raw" \
+          || { echo "IDENTITY FAIL could not hash $deb"; return 1; }
+      done < <(find "$dir" -name '*.deb' -print0)
+      [ "$ndeb" -gt 0 ] || { echo "IDENTITY FAIL $dir holds no .deb"; return 1; }
+      sort -k2,2 -k1,1 -u "$out.raw" > "$out"
+      # $out is sorted by path, one line per (path, hash). A path that debs ship with different bytes (the installer
+      # carries more than one build of some packages) is judged against the deb this image installed: the package
+      # and version dpkg says owns the path. The bytes still come from the tarball; only the choice of deb does not.
+      for dup in $(awk '{print $2}' "$out" | uniq -d); do
+        local inst keep
+        inst=$(owner "$dup")
+        keep=$(D="$dup" W="${inst// /=}" awk 'NR == FNR { pv[$1] = $2; next } $2 == ENVIRON["D"] && pv[$3] == ENVIRON["W"]' "$out.debs" "$out")
+        if [ "$(printf '%s\n' "$keep" | awk 'NF' | cut -d' ' -f1 | sort -u | wc -l)" -ne 1 ]; then
+          echo "IDENTITY FAIL debs ship different bytes at $dup, and none of them is the installed $inst:"
+          D="$dup" awk '$2 == ENVIRON["D"] { print "  " $1, $3 }' "$out"
+          return 1
+        fi
+        echo "IDENTITY table: $dup ships with different bytes in $(D="$dup" awk '$2 == ENVIRON["D"] { printf "%s%s", s, $3; s = ", " }' "$out");" \
+             "judged against $(printf '%s\n' "$keep" | head -1 | awk '{print $3}'), the installed $inst"
+        D="$dup" awk '$2 != ENVIRON["D"]' "$out" > "$out.tmp"; printf '%s\n' "$keep" | head -1 >> "$out.tmp"; sort -k2,2 "$out.tmp" > "$out"
+      done
+      n=$(wc -l < "$out")
+      [ "$n" -gt 0 ] || { echo "IDENTITY FAIL the installer's debs ship no shared object"; return 1; }
+      echo "IDENTITY expected table: $n files named *.so* from $ndeb debs, table digest $(awk '{print $1, $2}' "$out" | sha256sum | cut -c1-64)"
+    }
+
+    # maps_objects MAPS [TABLE]: "path<TAB>dev:inode<TAB>deleted" for each file-backed object of interest in a maps
+    # copy: a path matching INTEREST, or any path TABLE lists (so every library the installer ships that a rank maps
+    # is judged, not only the named ones). A path is everything after the fifth field (it may hold spaces); a
+    # " (deleted)" suffix is split off and kept.
+    maps_objects() {
+      RE="$INTEREST" T="${2:-/dev/null}" awk 'BEGIN { while ((getline l < ENVIRON["T"]) > 0) { split(l, f, " "); ship[f[2]] = 1 } }
+           { p = $0; for (i = 1; i <= 5; i++) sub(/^[^ ]+ +/, "", p); if (p !~ /^\//) next;
+             d = "no"; if (p ~ / \(deleted\)$/) { d = "yes"; sub(/ \(deleted\)$/, "", p) }
+             if (p !~ ENVIRON["RE"] && !(p in ship)) next
+             printf "%s\t%s:%s\t%s\n", p, $4, $5, d }' "$1" | sort -u
+    }
+
+    # watch_maps PID LOG OUT: until PID exits, union of its objects of interest, each hashed when first seen
+    # (OUT.obj: "path<TAB>dev:inode<TAB>deleted<TAB>sha256"); OUT.postinit is created once a snapshot is taken after
+    # LOG shows NCCL's Init COMPLETE.
+    watch_maps() {
+      local pid=$1 log=$2 out=$3 path di del sum post
+      : > "$out.obj"; rm -f "$out.postinit"
+      while kill -0 "$pid" 2>/dev/null; do
+        post=no; grep -q 'Init COMPLETE' "$log" 2>/dev/null && post=yes
+        cat "/proc/$pid/maps" > "$out.snap" 2>/dev/null || break
+        while IFS=$'\t' read -r path di del; do
+          K="$path"$'\t'"$di"$'\t'"$del" awk -F'\t' '$1 "\t" $2 "\t" $3 == ENVIRON["K"] { f = 1 } END { exit !f }' "$out.obj" && continue
+          sum=$(sha256sum < "/proc/$pid/root$path" 2>/dev/null | cut -c1-64)
+          printf '%s\t%s\t%s\t%s\n' "$path" "$di" "$del" "${sum:-unreadable}" >> "$out.obj"
+        done < <(maps_objects "$out.snap" /tmp/expected.txt)
+        # Every file-backed path of one post-plugin snapshot, kept once, so what the filter left out can be audited.
+        if [ ! -e "$out.paths" ] && grep -q libnccl-net "$out.snap"; then
+          awk '{ p = $0; for (i = 1; i <= 5; i++) sub(/^[^ ]+ +/, "", p); if (p ~ /^\//) print p }' "$out.snap" \
+            | sort -u > "$out.paths"
+        fi
+        [ "$post" = yes ] && grep -q 'libnccl-net' "$out.snap" && : > "$out.postinit"
+        sleep 0.2
+      done
+      rm -f "$out.snap"
+    }
+
+    # check OBJ TABLE LABEL: 0 when step 3 holds for this rank, 1 otherwise. One IDENTITY line per object.
+    check() {
+      local obj=$1 table=$2 label=$3 path di del got want deb bad=0 base n
+      [ -e "${obj%.obj}.postinit" ] || { echo "IDENTITY $label FAIL no maps snapshot after Init COMPLETE"; bad=1; }
+      [ -s "$obj" ] || { echo "IDENTITY $label FAIL no object of interest was ever mapped"; return 1; }
+      for base in 'libfabric[^/]*\.so' 'libnccl-net[^/]*\.so' 'libefa\.so' 'libibverbs\.so'; do
+        n=$(cut -f1 "$obj" | sort -u | grep -cE "/$base[^/]*$" || true)
+        [ "$n" -eq 1 ] || { echo "IDENTITY $label FAIL $n $(echo "$base" | sed 's/\[.*//; s/\\//g') objects mapped, want exactly 1"; bad=1; }
+      done
+      while IFS=$'\t' read -r path di del got; do
+        read -r want deb < <(P="$path" awk '$2 == ENVIRON["P"] { print $1, $3; exit }' "$table")
+        if [ "$del" = yes ]; then echo "IDENTITY $label FAIL $path ($di) was mapped from a deleted file"; bad=1
+        elif [ -z "${want:-}" ]; then
+          echo "IDENTITY $label FAIL $path $got not shipped by the installer ($di; package: $(owner "$path"))"; bad=1
+        elif [ "$want" != "$got" ]; then echo "IDENTITY $label FAIL $path $got installer ships $want ($deb)"; bad=1
+        else echo "IDENTITY $label ok $path $got $deb $di"; fi
+        want="" deb=""
+      done < "$obj"
+      return $bad
+    }
+
+    # owner PATH: the image's package that installed PATH, with its version, or "none".
+    owner() {
+      local pkg
+      pkg=$(dpkg -S "$1" 2>/dev/null | head -1 | cut -d: -f1)
+      if [ -n "$pkg" ]; then echo "$pkg $(dpkg-query -W -f='${Version}' "$pkg" 2>/dev/null)"; else echo none; fi
+    }
+
+    # ranks FIRST COUNT NRANKS URL BYTES ITERS PREFIX: start COUNT ranks (global ranks FIRST..) on GPUs 0..COUNT-1,
+    # each with a watcher; wait for all; return the first nonzero exit status.
+    ranks() {
+      local first=$1 count=$2 nranks=$3 url=$4 bytes=$5 iters=$6 prefix=$7 r rc pid pids=() wpids=() dpids=() st=0
+      for ((r = 0; r < count; r++)); do
+        # Started directly, not under timeout(1): the watcher must read the rank's own maps, and $! would be timeout's.
+        CUDA_VISIBLE_DEVICES=$r NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET \
+          /opt/srdsim-build/all_reduce "$((first + r))" "$nranks" "$url" "$bytes" "$iters" > "/tmp/$prefix-$r.log" 2>&1 &
+        pid=$!; pids+=("$pid")
+        watch_maps "$pid" "/tmp/$prefix-$r.log" "/tmp/$prefix-$r" & wpids+=($!)
+        { sleep 600; kill -9 "$pid" 2>/dev/null && echo "   rank $((first + r)) killed after 600 s"; } & dpids+=($!)
+      done
+      for ((r = 0; r < count; r++)); do wait "${pids[$r]}"; rc=$?; [ "$st" -ne 0 ] || st=$rc; done
+      kill "${dpids[@]}" 2>/dev/null; wait "${dpids[@]}" 2>/dev/null
+      wait "${wpids[@]}"
+      return "$st"
+    }
+
+    # side_checks PREFIX FIRST: step 3 and the provider check on ranks 0-7 of PREFIX; 0 when all hold.
+    side_checks() {
+      local prefix=$1 first=$2 r bad=0
+      for r in 0 1 2 3 4 5 6 7; do
+        grep -q "NET/OFI Selected provider is efa" "/tmp/$prefix-$r.log" \
+          || { echo "IDENTITY rank$((first + r)) FAIL did not select the efa provider through NET/OFI"; bad=1; }
+        check "/tmp/$prefix-$r.obj" /tmp/expected.txt "rank$((first + r))" || bad=1
+      done
+      return $bad
+    }
+
+    # transports LOG...: NCCL's channel lines, counted by transport (recorded, not judged).
+    transports() {
+      grep -hoE 'via NET/[A-Za-z]+/[0-9]+(/[A-Za-z]+)?' "$@" | sed -E 's#/[0-9]+(/|$)#/N\1#' | sort | uniq -c \
+        | sed 's/^ */TRANSPORT /' || true
+    }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: srdsim-12-c5-loaded-identity-primary
+  namespace: ${NAMESPACE}
+  labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, app.kubernetes.io/instance: test-12}
+spec:
+  selector: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, app.kubernetes.io/instance: test-12, role: primary}
+  ports:
+    - {name: p29500, port: 29500, targetPort: 29500}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: srdsim-12-c5-loaded-identity-primary
+  namespace: ${NAMESPACE}
+  labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, app.kubernetes.io/instance: test-12, role: primary}
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 3000
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, app.kubernetes.io/instance: test-12, role: primary}
+    spec:
+      restartPolicy: Never
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - {key: node.kubernetes.io/instance-type, operator: In, values: [${INSTANCE_TYPE}]}
+                  - {key: kubernetes.io/hostname, operator: In, values: [${NODE1}]}
+      tolerations:
+        - {key: ${GPU_TAINT}, operator: Exists, effect: NoSchedule}
+        - {key: workload, operator: Exists, effect: NoSchedule}
+        - {key: capacity-reservation, operator: Exists, effect: NoSchedule}
+      containers:
+        - name: test
+          image: ${IMAGE}
+          imagePullPolicy: IfNotPresent
+          workingDir: /opt/nccl-srdsim
+          resources:
+            limits: {nvidia.com/gpu: 8, vpc.amazonaws.com/efa: 8, memory: 192Gi, ephemeral-storage: 8Gi}
+            requests: {nvidia.com/gpu: 8, vpc.amazonaws.com/efa: 8, cpu: "32", memory: 192Gi, ephemeral-storage: 4Gi}
+          securityContext:
+            capabilities: {add: [IPC_LOCK]}
+          ports:
+            - {containerPort: 29500}
+            - {containerPort: 29501}
+            - {containerPort: 29502}
+          env:
+            - {name: FI_EFA_USE_HUGE_PAGE, value: "0"}
+          volumeMounts:
+            - {name: shm, mountPath: /dev/shm}
+            - {name: identity, mountPath: /opt/test12, readOnly: true}
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              set -uo pipefail
+              . /opt/test12/identity.sh
+              me=12-c5-loaded-identity-primary
+              context
+              pin_matches_image && expect_table /tmp/expected.txt || { echo "VERDICT $me FAIL"; exit 1; }
+              fail=0
+              ranks 0 8 16 "tcp://127.0.0.1:29500" 268435456 5 ar; st=$?
+              echo "== all_reduce 256 MiB, 16 ranks (primary): exit $st"
+              grep -h "^RESULT" /tmp/ar-*.log
+              transports /tmp/ar-*.log
+              [ "$st" -eq 0 ] || { echo "   FAIL: a rank exited $st"; tail -5 /tmp/ar-*.log; fail=1; }
+              side_checks ar 0 || fail=1
+              sed 's/^/MAPPED rank0 /' /tmp/ar-0.paths 2>/dev/null || echo "MAPPED rank0 (no post-plugin snapshot)"
+              # Each control must fail step 3, and for its own reason: expect LABEL FILE PATTERN.
+              expect() {
+                if ! grep -qE "$3" "$2"; then
+                  cat "$2"; echo "CONTROL $1 FAIL: step 3 did not report /$3/"; fail=1
+                else
+                  grep -E "$3" "$2" | head -2; echo "CONTROL $1 ok"
+                fi
+              }
+              # hash: rank 0's real objects against a table whose libfabric hash has its first digit changed.
+              awk '$2 ~ /\/libfabric[^\/]*\.so/ { c = substr($1, 1, 1); $1 = (c == "0" ? "1" : "0") substr($1, 2) } 1' \
+                /tmp/expected.txt > /tmp/ctl-hash-table.txt
+              if check /tmp/ar-0.obj /tmp/ctl-hash-table.txt ctl-hash > /tmp/ctl-hash.txt; then
+                echo "CONTROL hash FAIL: accepted"; fail=1
+              else expect hash /tmp/ctl-hash.txt 'ctl-hash FAIL /[^ ]*/libfabric[^ ]* [0-9a-f]{64} installer ships'; fi
+              # count: rank 0's real objects plus the other libfabric build's library.
+              cp /tmp/ar-0.obj /tmp/ctl-count.obj; cp /tmp/ar-0.postinit /tmp/ctl-count.postinit 2>/dev/null
+              other=$(ls /opt/srdsim-libfabric/lib/libfabric.so.1.* | head -1)
+              printf '%s\t0:0\tno\t%s\n' "$other" "$(sha256sum < "$other" | cut -c1-64)" >> /tmp/ctl-count.obj
+              if check /tmp/ctl-count.obj /tmp/expected.txt ctl-count > /tmp/ctl-count.txt; then
+                echo "CONTROL count FAIL: accepted"; fail=1
+              else expect count /tmp/ctl-count.txt 'ctl-count FAIL 2 libfabric objects mapped'; fi
+              # deleted, noinit, nolibefa: rank 0's real objects with one fact changed each.
+              awk -F'\t' 'BEGIN { OFS = "\t" } $1 ~ /\/libfabric[^\/]*\.so/ { $3 = "yes" } 1' /tmp/ar-0.obj > /tmp/ctl-deleted.obj
+              cp /tmp/ar-0.postinit /tmp/ctl-deleted.postinit
+              cp /tmp/ar-0.obj /tmp/ctl-noinit.obj
+              grep -v '/libefa\.so' /tmp/ar-0.obj > /tmp/ctl-nolibefa.obj; cp /tmp/ar-0.postinit /tmp/ctl-nolibefa.postinit
+              for c in deleted:'was mapped from a deleted file' noinit:'FAIL no maps snapshot after Init COMPLETE' \
+                       nolibefa:'FAIL 0 libefa.so objects mapped'; do
+                name=${c%%:*}
+                if check "/tmp/ctl-$name.obj" /tmp/expected.txt "ctl-$name" > "/tmp/ctl-$name.txt"; then
+                  echo "CONTROL $name FAIL: accepted"; fail=1
+                else expect "$name" "/tmp/ctl-$name.txt" "ctl-$name .*${c#*:}"; fi
+              done
+              # parse: a maps line whose path holds a space and ends in " (deleted)" is read whole and marked deleted.
+              printf '%s\n' '7f00-7f01 r-xp 00000000 00:2a 77 /opt/amazon/efa/lib/lib fabric.so.1 (deleted)' > /tmp/ctl-parse.maps
+              if [ "$(maps_objects /tmp/ctl-parse.maps)" = "$(printf '%s\t%s\t%s' '/opt/amazon/efa/lib/lib fabric.so.1' 00:2a:77 yes)" ]; then
+                echo "CONTROL parse ok"
+              else
+                echo "CONTROL parse FAIL: maps_objects read $(maps_objects /tmp/ctl-parse.maps | cat -A)"; fail=1
+              fi
+              # swap: the loader finds the other libfabric build first.
+              LD_LIBRARY_PATH=/opt/srdsim-libfabric/lib ranks 0 2 2 "tcp://127.0.0.1:29501" 1048576 5 swap
+              echo "== control swap: 2 local ranks, LD_LIBRARY_PATH=/opt/srdsim-libfabric/lib: exit $?"
+              if ! cut -f1 /tmp/swap-0.obj | grep -q '^/opt/srdsim-libfabric/lib/libfabric'; then
+                echo "CONTROL swap inconclusive: the other libfabric was never mapped"; tail -5 /tmp/swap-0.log; fail=1
+              elif check /tmp/swap-0.obj /tmp/expected.txt ctl-swap > /tmp/ctl-swap.txt; then
+                echo "CONTROL swap FAIL: accepted"; fail=1
+              else expect swap /tmp/ctl-swap.txt 'ctl-swap FAIL /opt/srdsim-libfabric/lib/libfabric[^ ]* [0-9a-f]{64} not shipped'; fi
+              # plugin: NCCL is told to load a copy of the real plugin.
+              real=$(cut -f1 /tmp/ar-0.obj | grep -E '/libnccl-net[^/]*\.so[^/]*$' | head -1)
+              mkdir -p /tmp/decoy && cp "$real" /tmp/decoy/libnccl-net-decoy.so
+              NCCL_NET_PLUGIN=/tmp/decoy/libnccl-net-decoy.so ranks 0 2 2 "tcp://127.0.0.1:29502" 1048576 5 plugin
+              echo "== control plugin: 2 local ranks, NCCL_NET_PLUGIN=/tmp/decoy/libnccl-net-decoy.so: exit $?"
+              if ! cut -f1 /tmp/plugin-0.obj | grep -qx '/tmp/decoy/libnccl-net-decoy.so'; then
+                echo "CONTROL plugin inconclusive: the copy was never mapped"; tail -5 /tmp/plugin-0.log; fail=1
+              elif check /tmp/plugin-0.obj /tmp/expected.txt ctl-plugin > /tmp/ctl-plugin.txt; then
+                echo "CONTROL plugin FAIL: accepted"; fail=1
+              else expect plugin /tmp/ctl-plugin.txt 'ctl-plugin FAIL /tmp/decoy/libnccl-net-decoy.so [0-9a-f]{64} not shipped'; fi
+              if [ "$fail" -eq 0 ]; then echo "VERDICT $me PASS"; exit 0; fi
+              echo "VERDICT $me FAIL"; exit 1
+      volumes:
+        - name: shm
+          emptyDir: {medium: Memory, sizeLimit: 32Gi}
+        - name: identity
+          configMap: {name: srdsim-12-c5-loaded-identity}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: srdsim-12-c5-loaded-identity-secondary
+  namespace: ${NAMESPACE}
+  labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, app.kubernetes.io/instance: test-12, role: secondary}
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 3000
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: nccl-srdsim, app.kubernetes.io/component: eks-validation-2node, app.kubernetes.io/instance: test-12, role: secondary}
+    spec:
+      restartPolicy: Never
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - {key: node.kubernetes.io/instance-type, operator: In, values: [${INSTANCE_TYPE}]}
+                  - {key: kubernetes.io/hostname, operator: In, values: [${NODE2}]}
+      tolerations:
+        - {key: ${GPU_TAINT}, operator: Exists, effect: NoSchedule}
+        - {key: workload, operator: Exists, effect: NoSchedule}
+        - {key: capacity-reservation, operator: Exists, effect: NoSchedule}
+      containers:
+        - name: test
+          image: ${IMAGE}
+          imagePullPolicy: IfNotPresent
+          workingDir: /opt/nccl-srdsim
+          resources:
+            limits: {nvidia.com/gpu: 8, vpc.amazonaws.com/efa: 8, memory: 192Gi, ephemeral-storage: 8Gi}
+            requests: {nvidia.com/gpu: 8, vpc.amazonaws.com/efa: 8, cpu: "32", memory: 192Gi, ephemeral-storage: 4Gi}
+          securityContext:
+            capabilities: {add: [IPC_LOCK]}
+          env:
+            - {name: FI_EFA_USE_HUGE_PAGE, value: "0"}
+          volumeMounts:
+            - {name: shm, mountPath: /dev/shm}
+            - {name: identity, mountPath: /opt/test12, readOnly: true}
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              set -uo pipefail
+              . /opt/test12/identity.sh
+              me=12-c5-loaded-identity-secondary
+              context
+              pin_matches_image && expect_table /tmp/expected.txt || { echo "VERDICT $me FAIL"; exit 1; }
+              fail=0
+              ranks 8 8 16 "tcp://srdsim-12-c5-loaded-identity-primary:29500" 268435456 5 ar; st=$?
+              echo "== all_reduce 256 MiB, 16 ranks (secondary): exit $st"
+              grep -h "^RESULT" /tmp/ar-*.log
+              transports /tmp/ar-*.log
+              [ "$st" -eq 0 ] || { echo "   FAIL: a rank exited $st"; tail -5 /tmp/ar-*.log; fail=1; }
+              side_checks ar 8 || fail=1
+              if [ "$fail" -eq 0 ]; then echo "VERDICT $me PASS"; exit 0; fi
+              echo "VERDICT $me FAIL"; exit 1
+      volumes:
+        - name: shm
+          emptyDir: {medium: Memory, sizeLimit: 32Gi}
+        - name: identity
+          configMap: {name: srdsim-12-c5-loaded-identity}

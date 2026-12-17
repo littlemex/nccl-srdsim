@@ -75,6 +75,7 @@ tests/eks/run2.sh 7-nixl-2node
 tests/eks/run.sh 8-gin-weak-only
 tests/eks/run2.sh 9-srdsim-plugin-2node
 tests/eks/run2.sh 10-nccl-tuning-2node
+tests/eks/run2.sh 12-c5-loaded-identity
 ```
 
 `tests/eks/run.sh` applies the Job, waits for it, saves its log, its pod's description and its events under `eks-results/<time>-<name>/`, deletes the Job, and exits with the verdict. `tests/eks/run.sh render NAME` prints the manifest without applying it. `tests/eks/run2.sh` does the same for both the primary and secondary Job, saving `primary-*` and `secondary-*` files side by side, and the verdict it checks is each side's own `VERDICT <name>-primary|secondary` line, not the Kubernetes resource name (which carries an `srdsim-` prefix the printed line does not).
@@ -93,6 +94,7 @@ tests/eks/run2.sh 10-nccl-tuning-2node
 | 8 | `8-gin-weak-only` | 2 | 1 | 10 min | With `ginStrongSignalsRequired`/`ginVaSignalsRequired` both false, `gin_signal_order` and `gin_get` pass on the proxy backend; the EFA-GDA row is recorded (its own, unrelated failure), not judged |
 | 9 | `9-srdsim-plugin-2node` | 8+8 | 8+8 | 15 min (`run2.sh`, two real hosts) | `gin_signal_order` and `gin_get`, both through nccl-srdsim's own RMA plugin, exit 0 on every one of 8 cross-node pairs on both sides, each pair's log shows `GIN: backend srdsim` (and no other backend) and `[srdsim] device delivery`, and `probe_rail`'s one isolated pair shows exactly one of the pod's 8 EFA devices moved bytes |
 | 10 | `10-nccl-tuning-2node` | 8+8 | 8+8 | 10 min (`run2.sh`, two real hosts) | Every row's `all_reduce` (two baselines plus six tuned rows, GPU 0 on each host only) exits 0 on both ranks with no wrong element and its log shows it went through `NET/OFI`; busbw itself is reported, not judged |
+| 12 | `12-c5-loaded-identity` | 8+8 | 8+8 | 5 min (`run2.sh`, two real hosts) | On both hosts the image pins the same installer as the checkout, `all_reduce` (16 ranks) exits 0 on every rank through the `efa` provider, and every rank mapped exactly one libfabric, one net plugin, one `libefa` and one `libibverbs`, each a file the pinned installer ships with the same sha256; on the primary, eight controls each fail for their own reason |
 
 ## Test 1: which GIN backend
 
@@ -205,3 +207,62 @@ Test 9 ran at a single fixed point: 8 cross-node pairs, `ROUNDS=50`, `ELEMENTS=6
 Dumping all nine `*bytes*` `hw_counters` fields (not just the two gated on) showed what did move: `send_bytes`, `recv_bytes`, `rx_bytes`, `tx_bytes`, `rdma_write_bytes` and `rdma_write_recv_bytes` each increased by **exactly 21,312 bytes per active device, in every one of the 9 combinations** — identical for 4,096-element and 1,048,576-element payloads (a 256x difference in actual data volume), identical for 1 pair and 8 pairs, identical for 50 rounds and 20 rounds. A delta that does not scale with payload size or round count is connection/control-plane traffic, not the GPU-to-GPU RMA payload itself (the same 21,312-byte, single-device signature test 6's and test 9's own `probe_rail` already measured once, at their own single fixed point). **The conclusion this forces: on this cluster's p6-b200 driver/firmware stack, the device-initiated GIN get's actual bulk data transfer is not visible in host-side `/sys/class/infiniband/*/hw_counters` at all** — `docs/architecture.md` and `src/device/qp.c`'s own description of the wire-level operation is not in question, but host-visible hw_counters are not a reliable proxy for this specific path's data volume, only for whether a device was touched at all (which is exactly how test 6/9's own `probe_rail` already used them — a presence check, never a volume check — and is why their passing results were never actually contradicted by this).
 
 The fix dropped the field-specific gate and replaced it with test 9's own presence check (devices with any `hw_counters` movement, summed across all nine fields first), generalized from test 9's single pair ("exactly one device") to this file's N pairs ("exactly N devices"); `rdma_read_bytes`/`rdma_read_resp_bytes` stayed in the log as a named, explicit diagnostic (not a gate), so a future run on different hardware or firmware can still see directly whether that counter pair ever does move. Rerun on real hardware (`results/20261215T181202Z-11-srdsim-plugin-sweep-2node/`, same image tag): **both sides PASS, all 9 combinations.** Every combination's device count matched its pair count exactly (1↔1, 4↔4, 8↔8, no WARN fired on either side), every pair reported 0 wrong elements, and `rdma_read_bytes`/`rdma_read_resp_bytes` stayed at 0 on every combination as the diagnostic confirms the first run's finding was not a fluke. Elapsed time per combination (primary side) ranged from 6.5 s (`large-p1`, fewest rounds and pairs) to 26.3 s (`medium-p8`, full parallelism at the size test 9 itself runs at).
+
+## Test 12: the libraries a live NCCL job loads are the installer's, byte for byte
+
+Every other test here takes for granted that the libfabric and aws-ofi-nccl the image's EFA installer put under `/opt/amazon` are the ones NCCL runs on. Nothing checked it, and on this image it is easy to break without noticing. The image carries a second libfabric, built from upstream source under `/opt/srdsim-libfabric`, and the installer's aws-ofi-nccl has no RPATH, so one `LD_LIBRARY_PATH` entry swaps them (test 5 does this on purpose). NCCL dlopens its net plugin, so `ldd` of the test binaries never shows the plugin, and a file on disk with the right hash says nothing about what a process mapped. `tests/eks/jobs/12-c5-loaded-identity.yaml` checks the loaded side directly. It is the first step of the GPU release check (C5): whatever runs past the plugin's `init()` on a GPU host rests on which binaries were loaded.
+
+The expected side does not come from the image. `run2.sh` renders the installer version and sha256 from the checkout's `versions.env` into the manifest, and each side fails if the image's own `versions.env` pins something else. Each side then downloads that tarball, checks its sha256, unpacks every Ubuntu 24.04 `.deb` in it on its own with `dpkg-deb -x` (no install script runs), and hashes every file named `*.so*`. The installer carries two builds of aws-ofi-nccl, and two of its debs ship `libnccl-net-ofi.so` and `libnccl-tuner-ofi.so` with different bytes. Such a path is judged against the deb whose package and version `dpkg` says the image installed; if no deb matches, the test fails. The table's digest is printed on both sides.
+
+The loaded side is read from the running ranks. `all_reduce` runs on 16 ranks across both hosts. While each local rank is alive, a watcher reads its `/proc/<pid>/maps` every 0.2 s and hashes each object of interest the moment it first appears. So the bytes compared are those of the file the live process maps, not whatever sits at that path after the process exits. The watcher keeps the union over all snapshots and records whether a snapshot was taken after NCCL logged `Init COMPLETE`. It also keeps the full list of file-backed paths of one snapshot for audit; rank 0's is printed as `MAPPED` lines.
+
+A rank passes when all of these hold:
+
+- a post-init snapshot exists;
+- exactly one libfabric, one net plugin, one `libefa` and one `libibverbs` were mapped;
+- nothing under `/opt/srdsim-libfabric` was mapped, and no object came from a deleted file;
+- every mapped object that the installer ships at that path, or that is named `libfabric*`, `libnccl-net*`, `libibverbs*`, `libefa*`, `librdmacm*` or lies under `/opt/amazon`, is in the table with the same sha256. This covers the rdma-core providers that `libibverbs` loads, not only `libefa`.
+
+The primary then runs eight controls, each of which must fail for its own reason:
+
+| Control | What it changes | Required failure |
+|---|---|---|
+| hash | rank 0's real objects, against a table with libfabric's hash altered | `installer ships <hash>` |
+| count | rank 0's real objects plus the other libfabric build | `2 libfabric objects mapped` |
+| deleted | rank 0's real objects with libfabric marked as a deleted file | `mapped from a deleted file` |
+| noinit | rank 0's real objects without the post-init snapshot | `no maps snapshot after Init COMPLETE` |
+| nolibefa | rank 0's real objects without `libefa` | `0 libefa.so objects mapped` |
+| parse | a maps line whose path holds a space and ends in ` (deleted)` | read as one path, marked deleted |
+| swap | two live ranks with `/opt/srdsim-libfabric/lib` first on `LD_LIBRARY_PATH` | that libfabric `not shipped by the installer` |
+| plugin | two live ranks with `NCCL_NET_PLUGIN` at a copy of the real plugin | the copy `not shipped by the installer` |
+
+A live control whose substitute is never mapped counts as inconclusive, and that fails the test.
+
+The run on two p6-b200 hosts, with installer 1.52.0, passed on both sides, and every control failed for its own reason. The table held 243 paths from 32 debs, with the same digest on both sides; the two aws-ofi-nccl paths shipped in two builds resolved to `libnccl-ofi 1.23.0-1`, the installed one. Each of the 16 ranks mapped 21 objects in scope, every one with the installer's sha256, among them:
+
+| Object | Package |
+|---|---|
+| `/opt/amazon/efa/lib/libfabric.so.1.33.0` | `libfabric1-aws_2.7.0amzn4.0` |
+| `/opt/amazon/ofi-nccl/lib/libnccl-net.so` | `libnccl-ofi_1.23.0-1` |
+| `/usr/lib/x86_64-linux-gnu/libefa.so.1.7.65.0` | `ibverbs-providers_65.0-1` |
+| `/usr/lib/x86_64-linux-gnu/libibverbs.so.1.18.65.0` | `libibverbs1_65.0-1` |
+
+The rest are the other rdma-core providers `libibverbs` loads at start (`libmlx5`, `libmlx4`, `libhns`, `libmana`, `libionic` and the `libibverbs/*-rdmav65.so` modules), all from `ibverbs-providers_65.0-1`.
+
+The swap control showed that the other build really gets loaded when the search path changes, which is the case this test exists for. All 512 of NCCL's channel lines read `via NET/Libfabric/<n>/GDRDMA`. They are recorded, not judged: requiring GDRDMA on the cross-host channels is the next C5 step.
+
+Three earlier runs failed, and each time the checker failed closed:
+
+- The table at first read only the debs at the top of the installer's directory, while rdma-core's debs sit in a subdirectory. Every rank then reported `libefa` and `libibverbs` as not shipped.
+- A per-rank `timeout(1)` made `$!` the timeout process's pid, so the watcher read a maps file with no libraries in it. Every rank reported that no object of interest was ever mapped. The ranks now get a 600 s watchdog instead.
+- Once the duplicate check really compared hashes, it found the two aws-ofi-nccl builds described above and failed until the table resolved them by the installed package.
+
+What this does not show:
+
+- that this node's libraries equal a production image's (a separate check, once a production image is reachable);
+- anything about objects outside the scope above (NCCL itself, CUDA);
+- what a library maps for less than the 0.2 s polling interval, or loads after the rank's last snapshot;
+- that the bytes hashed are the mapped ones in every case: the hash reads the path again through `/proc/<pid>/root` while the process is alive, which a file replaced at that path in that moment would defeat;
+- whether the bytes behave correctly beyond one 256 MiB `all_reduce`.
+
+The inode from maps is recorded but not compared with `stat`, because overlayfs reports a different inode for the same file.
