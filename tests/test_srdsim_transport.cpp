@@ -21,6 +21,8 @@
 //   T5  a placement that would run past the end of its window is refused, and the stream survives.
 
 #include <algorithm>
+#include <thread>
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -28,6 +30,7 @@
 #include <memory>
 #include <vector>
 
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -806,6 +809,51 @@ void test_a_signal_word_orders_the_bytes_before_it() {
     agent.stop();
 }
 
+// T13. What the socket refused is pushed by `flush_all`, and only by it.
+//
+// `flush_all` returns at once when no outbox holds bytes, because the progress callback calls it constantly and
+// almost always with nothing queued. That shortcut reads a total kept wherever an outbox grows or shrinks; a total
+// that missed one of those places would read zero with bytes still queued, and those bytes would never be sent. So
+// the frames here are larger than the socket takes, the reader starts only after the send returned, and nothing
+// but `flush_all` is left to push the remainder: every byte has to arrive, and the outbox has to end empty.
+void test_flush_all_pushes_what_the_socket_refused() {
+    int sv[2];
+    expect(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "T13 a socket pair was created");
+    const int small = 4096;
+    ::setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &small, sizeof(small));
+    ::setsockopt(sv[1], SOL_SOCKET, SO_RCVBUF, &small, sizeof(small));
+    srdsim::SendLinks links;
+    links.set(0, sv[0]);
+
+    const size_t frames = 4;
+    std::vector<char> chunk(256 * 1024, 'f');
+    for (size_t i = 0; i < frames; ++ i)
+        expect(links.send_placement(0, 0, 0, chunk.data(), chunk.size(), uint64_t(i) + 1),
+               "T13 the placement was accepted");
+    expect(links.pending_bytes(0) > 0, "T13 the socket refused part of the frames, so the outbox holds bytes");
+
+    const size_t want = frames * (sizeof(srdsim::WireHeader) + chunk.size());
+    std::atomic<size_t> got{0};
+    std::thread reader([&] {
+        std::vector<char> buf(64 * 1024);
+        while (got.load() < want) {
+            const ssize_t n = ::read(sv[1], buf.data(), buf.size());
+            if (n <= 0) break;
+            got += static_cast<size_t>(n);
+        }
+    });
+    for (int i = 0; i < 20000 and got.load() < want; ++ i) {
+        links.flush_all();
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+    expect(got.load() == want, ctx("T13 every byte arrived through flush_all (%zu of %zu)", got.load(), want));
+    expect(links.pending_bytes(0) == 0, ctx("T13 the outbox ended empty (%zu queued)", links.pending_bytes(0)));
+    links.shutdown_all();
+    ::shutdown(sv[1], SHUT_RDWR);
+    reader.join();
+    ::close(sv[1]);
+}
+
 int main() {
     test_the_four_silent_losses();
     test_a_finished_connection_releases_its_number();
@@ -816,6 +864,7 @@ int main() {
     test_bytes_land_correctly();
     test_bad_descriptors_are_refused();
     test_a_signal_word_orders_the_bytes_before_it();
+    test_flush_all_pushes_what_the_socket_refused();
 
     std::printf("%s: %d checks, %d failures\n", g_failures == 0 ? "PASS" : "FAIL", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
