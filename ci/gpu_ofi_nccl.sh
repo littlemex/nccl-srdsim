@@ -195,10 +195,15 @@ control() {
 TESTS="${GPU_OFI_TESTS:-nccl_connection nccl_message_transfer ring reuse_listen_comm grouped_recv}"
 fail=0
 results="$WORK/results.txt"; : > "$results"
+# DMA-BUF off is a platform without it, on both sides: the GPU stand-in reports no DMA-BUF support and
+# the device stand-in refuses ibv_reg_dmabuf_mr. Turning off only the device side leaves the plugin free
+# to pass DMA-BUF file descriptors (it does so only on Linux 5.12 or later), so the result would depend
+# on the host's kernel.
+echo "kernel $(uname -r)" | tee -a "$results"
 for dmabuf in 0 1; do
     for t in $TESTS; do
         RUN_TAG="dmabuf$dmabuf"
-        rc=0; run "$t" "$WORK/gpu" "$WORK/device" SRDSIM_GPU=1 SRDSIM_DEVICE_DMABUF=$dmabuf || rc=$?
+        rc=0; run "$t" "$WORK/gpu" "$WORK/device" SRDSIM_GPU=1 SRDSIM_GPU_DMABUF=$dmabuf SRDSIM_DEVICE_DMABUF=$dmabuf || rc=$?
         if [ $rc -ne 0 ]; then
             echo "$t dmabuf=$dmabuf FAIL: exit $rc" | tee -a "$results"; fail=1; tail -25 "$WORK/runs/$t.$RUN_TAG.log"
         fi
@@ -208,6 +213,6 @@ done
 
 # Controls, each of which must fail, and for its own reason.
 control no-gpu nccl_message_transfer "$WORK/gpu" "$WORK/device" 'cudaErrorNoDevice'
-control no-contract nccl_message_transfer "$WORK/gpu" "$WORK/device-no-contract" 'Segmentation fault|signal 11|Bad address|fi_mr_reg|Unable to register' SRDSIM_GPU=1
-control corrupt-gpu-writes ring "$WORK/gpu" "$WORK/device-corrupt-gpu" 'Data validation failed' SRDSIM_GPU=1
+control no-contract nccl_message_transfer "$WORK/gpu" "$WORK/device-no-contract" 'Segmentation fault|signal 11' SRDSIM_GPU=1 SRDSIM_GPU_DMABUF=0
+control corrupt-gpu-writes ring "$WORK/gpu" "$WORK/device-corrupt-gpu" 'Data validation failed' SRDSIM_GPU=1 SRDSIM_GPU_DMABUF=0
 exit $fail

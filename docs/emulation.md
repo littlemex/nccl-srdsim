@@ -78,6 +78,8 @@ Adding a version is adding its pins and, where the generated surface differs, re
 | the device stand-in itself moved payload bytes out of and into GPU memory (`gpu_out`, `gpu_in`), for every test that sends data | a transfer staged through host memory instead of the device path |
 | no `/sys` path under the shown prefixes missing from the tree | the plugin falling back to a default for a fact the profile should have given it |
 
+DMA-BUF off models a platform without DMA-BUF on both stand-ins: the GPU stand-in reports no DMA-BUF support (`SRDSIM_GPU_DMABUF=0`) and the device stand-in refuses `ibv_reg_dmabuf_mr`. With DMA-BUF on, which component asks for it depends on the host's kernel: the plugin passes DMA-BUF file descriptors itself only on Linux 5.12 or later, and otherwise libfabric's efa provider gets one from CUDA for the address it is given. Either way the registration reaches the device stand-in by DMA-BUF, which is what the check counts. The run records the kernel in `results.txt`.
+
 And three controls, each of which must fail, with the line that shows why:
 
 | Control | Built or run wrong | Must fail with |
