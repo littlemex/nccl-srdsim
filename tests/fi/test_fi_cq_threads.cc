@@ -197,6 +197,21 @@ int main(int argc, char** argv) {
                     got[r].fetch_add(1, std::memory_order_relaxed);
                     total.fetch_add(1, std::memory_order_relaxed);
                 }
+                // After its first entries a reader waits for the others to take theirs. Without this, a reader the
+                // scheduler runs first (common under a sanitizer on a busy runner) can drain all the completions
+                // before the other is scheduled, and the run exercises one reader instead of two. Bounded, so a
+                // reader that is stuck elsewhere still reaches the verdict below.
+                if (n > 0 and got[r].load(std::memory_order_relaxed) == int(n)) {
+                    const auto wait_until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                    auto all_in = [&] {
+                        for (int q = 0; q < kReaders; ++q)
+                            if (got[q].load(std::memory_order_relaxed) == 0) return false;
+                        return true;
+                    };
+                    while (not all_in() and not stop.load(std::memory_order_relaxed) and
+                           std::chrono::steady_clock::now() < wait_until)
+                        std::this_thread::yield();
+                }
             }
         });
     }
