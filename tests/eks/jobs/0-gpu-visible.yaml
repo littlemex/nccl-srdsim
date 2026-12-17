@@ -35,16 +35,25 @@ spec:
         - name: test
           image: ${IMAGE}
           imagePullPolicy: IfNotPresent
+          # nvidia-smi needs no privilege, so the pod meets PodSecurity "restricted" except runAsNonRoot, which would
+          # depend on the image's user.
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+            seccompProfile: {type: RuntimeDefault}
           resources:
             limits: {nvidia.com/gpu: 1, cpu: "1", memory: 2Gi}
             requests: {nvidia.com/gpu: 1, cpu: "1", memory: 2Gi}
           env:
             - {name: NVIDIA_DRIVER_CAPABILITIES, value: "compute,utility"}
+            # The node the scheduler picked; /etc/hostname in the pod holds the pod name.
+            - name: NODE_NAME
+              valueFrom: {fieldRef: {fieldPath: spec.nodeName}}
           command: ["/bin/bash", "-c"]
           args:
             - |
               set -uo pipefail
-              echo "== node $(cat /etc/hostname)"
+              echo "== node $(printenv NODE_NAME) (pod $(cat /etc/hostname))"
               q=$(nvidia-smi --query-gpu=index,name,compute_cap,driver_version,pci.bus_id --format=csv,noheader 2>&1); st=$?
               echo "$q"
               n=$(printf '%s\n' "$q" | grep -c ',')
