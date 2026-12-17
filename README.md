@@ -77,6 +77,8 @@ cmake -S . -B build -DSRDSIM_BUILD_PLUGIN=ON -DNCCL_PLUGIN_INCLUDE_DIRS=/tmp/srd
 cmake --build build -j
 ```
 
+With no `CMAKE_BUILD_TYPE`, the build adds `-O2` and keeps assertions on; an explicit build type is used as given.
+
 The script also writes `/tmp/srdsim-inc/cuda-stub`, declaration-only CUDA stand-ins used to type-check the plugin without CUDA; a real build must not add it to the include path.
 
 | CMake option | Default | Effect |
