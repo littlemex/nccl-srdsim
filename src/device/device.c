@@ -836,3 +836,84 @@ EXPORT int sd_efadv_query_device(struct ibv_context *c, struct efadv_device_attr
 	memcpy(attr, &a, inlen < sizeof(a) ? inlen : sizeof(a));
 	return 0;
 }
+
+#if SD_HAVE_EFADV_QUEUE_DEPTH
+/*
+ * The deepest queue a QP with these limits can have. rdma-core works it out from the size of the device's send
+ * queue memory and the size of one work request; the stand-in's queues hold any work request of the sizes it
+ * accepts, so the depth is the one it reports in efadv_query_device. It has no wide work requests, so inline
+ * data beyond inline_buf_size is refused, as on a device whose inline_buf_size_ex is not larger.
+ */
+EXPORT int sd_efadv_get_max_sq_depth(struct ibv_context *c, struct efadv_sq_depth_attr *attr, uint32_t inlen)
+{
+	(void)c;
+	if (inlen < offsetof(struct efadv_sq_depth_attr, max_inline_data) + sizeof(attr->max_inline_data) ||
+	    attr->comp_mask)
+		return -EINVAL;
+	if (attr->max_send_sge > SD_EFA_MAX_SQ_SGE || attr->max_rdma_sge > SD_MAX_SGE_RD ||
+	    attr->max_inline_data > SD_EFA_INLINE_BUF_SIZE)
+		return -EINVAL;
+	return SD_EFA_MAX_SQ_WR;
+}
+
+EXPORT int sd_efadv_get_max_rq_depth(struct ibv_context *c, struct efadv_rq_depth_attr *attr, uint32_t inlen)
+{
+	(void)c;
+	if (inlen < offsetof(struct efadv_rq_depth_attr, max_recv_sge) + sizeof(attr->max_recv_sge) ||
+	    attr->comp_mask)
+		return -EINVAL;
+	if (attr->max_recv_sge > SD_EFA_MAX_RQ_SGE)
+		return -EINVAL;
+	/* As rdma-core: the receive queue is counted in scatter entries. */
+	return SD_EFA_MAX_RQ_WR / (attr->max_recv_sge ? attr->max_recv_sge : 1);
+}
+#endif
+
+/*
+ * ---- completion counters -------------------------------------------------
+ *
+ * The stand-in has no completion counters, and says so the way rdma-core does for a device without them: the
+ * capability query fails with EOPNOTSUPP, EFADV_DEVICE_ATTR_CAPS_COMP_CNTR is not in device_caps, and creating
+ * one fails. A caller that checks either of the first two never creates one, so the calls that take a counter
+ * cannot be reached with one the stand-in made; they fail the same way.
+ */
+#if SD_HAVE_EFADV_COMP_CNTR
+EXPORT struct ibv_comp_cntr *sd_efadv_create_comp_cntr(struct ibv_context *c, struct ibv_comp_cntr_init_attr *attr,
+						      struct efadv_comp_cntr_init_attr *efa_attr, uint32_t inlen)
+{
+	(void)c; (void)attr; (void)efa_attr; (void)inlen;
+	errno = EOPNOTSUPP;
+	return NULL;
+}
+#endif
+
+#if SD_HAVE_IBV_COMP_CNTR
+EXPORT int _ibv_query_comp_cntr_caps(struct ibv_context *c, struct ibv_comp_cntr_caps *caps, size_t caps_size)
+{
+	(void)c;
+	memset(caps, 0, caps_size);
+	return EOPNOTSUPP;
+}
+
+EXPORT struct ibv_comp_cntr *ibv_create_comp_cntr(struct ibv_context *c, struct ibv_comp_cntr_init_attr *attr)
+{
+	(void)c; (void)attr;
+	errno = EOPNOTSUPP;
+	return NULL;
+}
+
+EXPORT int ibv_destroy_comp_cntr(struct ibv_comp_cntr *cc) { (void)cc; return EOPNOTSUPP; }
+EXPORT int ibv_set_comp_cntr(struct ibv_comp_cntr *cc, uint64_t v) { (void)cc; (void)v; return EOPNOTSUPP; }
+EXPORT int ibv_set_err_comp_cntr(struct ibv_comp_cntr *cc, uint64_t v) { (void)cc; (void)v; return EOPNOTSUPP; }
+EXPORT int ibv_inc_comp_cntr(struct ibv_comp_cntr *cc, uint64_t n) { (void)cc; (void)n; return EOPNOTSUPP; }
+EXPORT int ibv_inc_err_comp_cntr(struct ibv_comp_cntr *cc, uint64_t n) { (void)cc; (void)n; return EOPNOTSUPP; }
+EXPORT int ibv_read_comp_cntr(struct ibv_comp_cntr *cc, uint64_t *v) { (void)cc; (void)v; return EOPNOTSUPP; }
+EXPORT int ibv_read_err_comp_cntr(struct ibv_comp_cntr *cc, uint64_t *v) { (void)cc; (void)v; return EOPNOTSUPP; }
+
+EXPORT int ibv_qp_attach_comp_cntr(struct ibv_qp *qp, struct ibv_comp_cntr *cc,
+				   struct ibv_qp_attach_comp_cntr_attr *attr)
+{
+	(void)qp; (void)cc; (void)attr;
+	return EOPNOTSUPP;
+}
+#endif

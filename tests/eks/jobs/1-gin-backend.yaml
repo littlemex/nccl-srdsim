@@ -92,7 +92,11 @@ spec:
               if [ -z "$backend" ] && grep -q "Failed to initialize GDRCopy" /tmp/default-0; then
                 echo "CAUSE no GIN backend: GDRCopy could not be opened in this pod (see == gdrcopy above); the question is not answered"
               fi
-              if [ "$st_default" -eq 0 ] && [ -n "$backend" ]; then echo "VERDICT 1-gin-backend PASS"; exit 0; fi
+              net_ok=1
+              for r in 0 1; do
+                grep -q "Using network Libfabric" /tmp/default-$r || { echo "   FAIL: rank $r did not use the network plugin (NCCL chose: $(grep -hoE 'Using network [A-Za-z_]+' /tmp/default-$r | sort -u | paste -sd, -))"; net_ok=0; }
+              done
+              if [ "$st_default" -eq 0 ] && [ -n "$backend" ] && [ "$net_ok" -eq 1 ]; then echo "VERDICT 1-gin-backend PASS"; exit 0; fi
               echo "VERDICT 1-gin-backend FAIL"; exit 1
       volumes:
         - name: shm

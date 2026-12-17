@@ -101,6 +101,7 @@ spec:
                 grep -hoE "NET/OFI Selected provider is [a-z]+, fabric is [a-z-]+ \(found [0-9]+ nics\)|Using transport protocol [A-Z]+ \([a-z ]+\)|Skipping adding NCCL_PROTO to environment, already set" \
                   "/tmp/row-$label.log" | sort -u
                 [ "$st" -eq 0 ] || { echo "   FAIL: row $label exited $st"; tail -n 8 "/tmp/row-$label.log"; fail=1; }
+                grep -q "Using network Libfabric" "/tmp/row-$label.log" || { echo "   FAIL: row $label did not use the network plugin (NCCL chose: $(grep -hoE 'Using network [A-Za-z_]+' "/tmp/row-$label.log" | sort -u | paste -sd, -))"; fail=1; }
                 return "$st"
               }
               run_row baseline-1
@@ -170,6 +171,7 @@ spec:
                 st=$?
                 echo "ROW $label (secondary) exit=$st"
                 [ "$st" -eq 0 ] || { echo "   FAIL: row $label exited $st"; tail -n 8 "/tmp/row-$label.log"; fail=1; }
+                grep -q "Using network Libfabric" "/tmp/row-$label.log" || { echo "   FAIL: row $label did not use the network plugin (NCCL chose: $(grep -hoE 'Using network [A-Za-z_]+' "/tmp/row-$label.log" | sort -u | paste -sd, -))"; fail=1; }
                 return "$st"
               }
               run_row baseline-1

@@ -3,3 +3,6 @@ EFA_1.1 { global: efadv_create_qp_ex; efadv_query_ah; efadv_query_device; local:
 EFA_1.2 { global: efadv_create_cq; efadv_cq_from_ibv_cq_ex; } EFA_1.1;
 EFA_1.3 { global: efadv_query_mr; } EFA_1.2;
 EFA_1.4 { global: efadv_query_cq; efadv_query_qp_wqs; } EFA_1.3;
+EFA_1.5 { global: efadv_get_max_sq_depth; efadv_get_max_rq_depth; } EFA_1.4;
+EFA_1.6 { global: efadv_qp_from_ibv_qp_ex; } EFA_1.5;
+EFA_1.7 { global: efadv_create_comp_cntr; } EFA_1.6;

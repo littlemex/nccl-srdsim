@@ -709,11 +709,29 @@ jobs:
   # The aws-ofi-nccl plugin the EFA installer ships, unmodified, running its own release's functional tests on
   # GPU memory of the GPU stand-in, through the efa provider of upstream libfabric on the device stand-in, with
   # the host topology of a profile (docs/emulation.md). In a container, because the installer's packages are
-  # unpacked into /, where their paths are built in.
+  # unpacked into /, where their paths are built in. One row per rdma-core whose headers libfabric and the device
+  # stand-in are built against (ci/gpu_ofi_nccl.sh): the one the installer ships, which an EFA host has, and the
+  # distribution's. A row leaves tests out only by naming the efadv feature they need; the script checks that the
+  # row's rdma-core lacks it and that each test left out fails for that reason.
   gpu-ofi-nccl:
     runs-on: ubuntu-24.04
     container: ubuntu:24.04
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rdma-core: efa-installer
+            # eager_multirecv passes on the efa-direct fabric this rdma-core gives; on the efa fabric its case T25
+            # times out (docs/emulation.md, "Not yet passing").
+            extra-tests: eager_multirecv
+            # rma passes every check but one: at exit the plugin warns that one GIN request was not released
+            # (10 of 12 runs). Whether a real GPU and EFA show the same decides it (docs/emulation.md).
+            pending-tests: rma
+            pending-reason: the teardown warning of an unreleased GIN request awaits a run on a real GPU and EFA
+          - rdma-core: distribution
+            exclude-tests: rma rma_duplicate_mr
+            exclude-feature: EFADV_DEVICE_ATTR_CAPS_UNSOLICITED_WRITE_RECV
     defaults:
       run:
         shell: bash
@@ -730,12 +748,21 @@ jobs:
           test "$(git -C "$RUNNER_TEMP/libfabric-src" rev-parse HEAD)" = "$LIBFABRIC_COMMIT"
           git clone --quiet --depth 1 --branch "$AWS_OFI_NCCL_TESTS_TAG" https://github.com/aws/aws-ofi-nccl.git "$RUNNER_TEMP/ofi-src"
           test "$(git -C "$RUNNER_TEMP/ofi-src" rev-parse HEAD)" = "$AWS_OFI_NCCL_TESTS_COMMIT"
+          git clone --quiet --depth 1 --branch "$GDRCOPY_TAG" https://github.com/NVIDIA/gdrcopy.git "$RUNNER_TEMP/gdrcopy"
+          test "$(git -C "$RUNNER_TEMP/gdrcopy" rev-parse HEAD)" = "$GDRCOPY_COMMIT"
           cd "$RUNNER_TEMP"
           curl -fsSLO "https://efa-installer.amazonaws.com/aws-efa-installer-$EFA_INSTALLER_VERSION.tar.gz"
           echo "$EFA_INSTALLER_SHA256  aws-efa-installer-$EFA_INSTALLER_VERSION.tar.gz" | sha256sum -c --quiet
           tar xzf "aws-efa-installer-$EFA_INSTALLER_VERSION.tar.gz"
       - name: Run the plugin's functional tests on the stand-ins
-        run: ./ci/gpu_ofi_nccl.sh "$RUNNER_TEMP/libfabric-src" "$RUNNER_TEMP/ofi-src" "$RUNNER_TEMP/aws-efa-installer" "$RUNNER_TEMP/work"
+        env:
+          RDMA_CORE: ${{ matrix.rdma-core }}
+          EXCLUDE_TESTS: ${{ matrix.exclude-tests }}
+          EXCLUDE_FEATURE: ${{ matrix.exclude-feature }}
+          EXTRA_TESTS: ${{ matrix.extra-tests }}
+          PENDING_TESTS: ${{ matrix.pending-tests }}
+          PENDING_REASON: ${{ matrix.pending-reason }}
+        run: ./ci/gpu_ofi_nccl.sh "$RUNNER_TEMP/libfabric-src" "$RUNNER_TEMP/ofi-src" "$RUNNER_TEMP/aws-efa-installer" "$RUNNER_TEMP/gdrcopy" "$RUNNER_TEMP/work"
       - name: Results
         if: always()
         run: |

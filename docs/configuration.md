@@ -145,3 +145,12 @@ Read by `libsrdsim-sysfs.so` (`src/topo`), which shows a process `/sys` entries 
 | `SRDSIM_SYSFS_ROOT` | path | none: required | The tree to show. Without an absolute path to a tree from `tools/sysfs_tree.py`, the library exits at load |
 | `SRDSIM_SYSFS_STATS` | path | unset | Appends JSON lines to this file: each path under a shown prefix that the tree does not have, when it is asked for, and at exit how many paths were shown and which libraries the process had loaded |
 | `SRDSIM_SYSFS_LOG` | name | unset | `1` logs each shown path to stderr |
+
+## GDRCopy stand-in
+
+Read by `libgdrapi.so` (`src/gdr`), which maps the GPU stand-in's memory for host code as GDRCopy maps GPU memory. It works only beside the GPU stand-in: `gdr_open` fails in a process without it.
+
+| Variable | Type | Default | Effect |
+|---|---|---|---|
+| `SRDSIM_GDR_STATS` | path | unset | Appends one JSON line per process at exit to this file: handles opened and refused, pins, maps, bytes copied to and from GPU memory, and calls given a handle that is not one of its own |
+| `SRDSIM_GDR_LOG` | name | unset | `1` logs refused opens and pins to stderr |

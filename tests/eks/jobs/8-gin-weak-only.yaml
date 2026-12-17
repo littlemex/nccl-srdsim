@@ -114,7 +114,11 @@ spec:
               }
               echo "EFA_GDA_SIGNAL_ORDER exit=$st_efagda_so devcomm=$(classify /tmp/so-efa-gda-0 "$st_efagda_so")"
               echo "EFA_GDA_GET exit=$st_efagda_get devcomm=$(classify /tmp/get-efa-gda-0 "$st_efagda_get")"
-              if [ "$st_so" -eq 0 ] && [ -n "$backend" ]; then echo "VERDICT 8-gin-weak-only PASS"; exit 0; fi
+              net_ok=1
+              for r in 0 1; do
+                grep -q "Using network Libfabric" /tmp/so-default-$r || { echo "   FAIL: rank $r did not use the network plugin (NCCL chose: $(grep -hoE 'Using network [A-Za-z_]+' /tmp/so-default-$r | sort -u | paste -sd, -))"; net_ok=0; }
+              done
+              if [ "$st_so" -eq 0 ] && [ -n "$backend" ] && [ "$net_ok" -eq 1 ]; then echo "VERDICT 8-gin-weak-only PASS"; exit 0; fi
               echo "VERDICT 8-gin-weak-only FAIL"; exit 1
       volumes:
         - name: shm

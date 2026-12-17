@@ -145,3 +145,12 @@ GPU の代役 (`src/gpu` の `libcuda.so.1`、`libcudart.so.13`、`libnvidia-ml.
 | `SRDSIM_SYSFS_ROOT` | パス | 無し (必須) | 見せる木。`tools/sysfs_tree.py` が書いた木への絶対パスでなければ、読み込みの時点で終了する |
 | `SRDSIM_SYSFS_STATS` | パス | 無し | このファイルへ JSON の行を追記する: 見せる接頭辞の下で木に無かったパスを、問われた時点で 1 件ずつ。終了時には見せたパスの数と、プロセスが読み込んでいたライブラリ |
 | `SRDSIM_SYSFS_LOG` | 名前 | 無し | `1` で見せたパスを 1 件ずつ stderr に記録する |
+
+## GDRCopy の代役
+
+`libgdrapi.so` (`src/gdr`) が読む。GDRCopy が GPU メモリをホストのコードに見せるのと同じように、GPU の代役のメモリを見せる。GPU の代役と一緒のときだけ働き、GPU の代役が無いプロセスでは `gdr_open` が失敗する。
+
+| 変数 | 型 | 既定値 | 働き |
+|---|---|---|---|
+| `SRDSIM_GDR_STATS` | パス | 無し | プロセスごとに終了時に 1 行の JSON をこのファイルに追記する。開いた数と断った数、固定と写像の数、GPU メモリへ書いたバイト数と読んだバイト数、自分のものでない handle を渡された呼び出しの数 |
+| `SRDSIM_GDR_LOG` | 名前 | 無し | `1` で、断った open と固定を stderr に記録する |
