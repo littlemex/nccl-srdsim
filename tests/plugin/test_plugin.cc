@@ -739,6 +739,45 @@ void get_owner_dies(Rank& R) {
     }
 }
 
+
+// Not a check: a measurement, run only when HARNESS_BENCH is set (otherwise it reports a skip). Both ranks put to
+// each other, each put carrying a weak signal, keeping HARNESS_BENCH_WINDOW operations in flight, until each has
+// issued HARNESS_BENCH_OPS puts of HARNESS_BENCH_SIZE bytes and seen the peer's last signal. Each rank prints one
+// line: BENCH rank R size S ops N window W secs T MB/s X us/op Y. Sources are kept, so no time goes to scribbling.
+size_t bench_env(const char* name, size_t dflt) {
+    const char* v = std::getenv(name);
+    return v and *v ? size_t(std::strtoull(v, nullptr, 10)) : dflt;
+}
+void bench_put_signal(Rank& R) {
+    if (std::getenv("HARNESS_BENCH") == nullptr) finish("skip:bench not asked for (HARNESS_BENCH)");
+    const size_t size = bench_env("HARNESS_BENCH_SIZE", 7168), ops = bench_env("HARNESS_BENCH_OPS", 20000);
+    const size_t window = std::max<size_t>(1, bench_env("HARNESS_BENCH_WINDOW", 64));
+    const size_t half = kDataBytes / 2, slots = std::max<size_t>(1, half / std::max<size_t>(size, 1));
+    if (size == 0 or size > half) fail("assert", "bench-size", "%zu bytes does not fit half the window", size);
+    const int peer = 1 - g_rank;
+    fill(R.at(0), half, 0, 33);
+    barrier("bench-start");
+    const auto start = Clock::now();
+    std::deque<const Ticket*> inflight;
+    for (size_t i = 0; i < ops; ++ i) {
+        while (inflight.size() >= window) {
+            if (inflight.front()->retired.load(std::memory_order_acquire)) inflight.pop_front();
+            else std::this_thread::yield();
+        }
+        Op o = put_signal(int(i % kContexts), peer, (i % slots) * size, size, half + (i % slots) * size, 0, false);
+        o.keep_source = true;
+        inflight.push_back(R.issue(o));
+    }
+    for (const Ticket* t : inflight) R.wait_retired(t, "bench-retired");
+    R.wait_peer([&] { return R.signal_word(0) >= ops; }, "bench-peer-signals");
+    const double secs = std::chrono::duration<double>(Clock::now() - start).count();
+    std::printf("BENCH rank %d size %zu ops %zu window %zu chunk %s secs %.3f MB/s %.1f us/op %.2f\n", g_rank, size, ops,
+                window, std::getenv("SRDSIM_CHUNK_BYTES") ? std::getenv("SRDSIM_CHUNK_BYTES") : "default", secs,
+                double(size) * double(ops) / secs / 1e6, secs * 1e6 / double(ops));
+    std::fflush(stdout);
+    barrier("bench-end");
+}
+
 struct Scenario {
     const char* name;
     void (*run)(Rank&);
@@ -791,6 +830,7 @@ const std::vector<Scenario>& scenarios() {
         {"impaired_signal_lag", impaired_signal_lag, 2, {"srd"}, {1}, "SRDSIM_SIGNAL_LAG_US=200000 SRDSIM_CHUNK_BYTES=8192"},
         {"get_owner_dies", get_owner_dies, 2, {"srd"}, {1}, nullptr},
         {"dry_run", dry_run, 2, {"srd"}, {1}, "SRDSIM_DRY_RUN=1"},
+        {"bench_put_signal", bench_put_signal, 2, {"srd"}, {1}, nullptr},
     };
     return s;
 }

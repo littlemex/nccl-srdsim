@@ -37,6 +37,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <memory>
 #include <condition_variable>
 #include <poll.h>
@@ -65,7 +66,18 @@ namespace srdsim {
 // stale -- three different bugs with three different owners. "no progress call for 104312 ms" is
 // consistent with only the first two, and pairing it with a mark taken on entry to each call
 // separates those.
+//
+// The clock is the coarse monotonic one where there is one. These marks are taken on the data path (each
+// breadcrumb, each frame header), and the precise clock reads the time source on every call, which under a
+// paravirtualised clock is a measurable share of a small put (8 % of the cycles of 7 KiB puts in the plugin
+// harness's bench). The coarse clock is the same clock read at the last timer tick: monotonic, a few
+// milliseconds of granularity at most, which is below what the ages these marks report are used for.
 inline uint64_t mono_ms() {
+#ifdef CLOCK_MONOTONIC_COARSE
+    timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC_COARSE, &ts) == 0)
+        return static_cast<uint64_t>(ts.tv_sec) * 1000u + static_cast<uint64_t>(ts.tv_nsec) / 1000000u;
+#endif
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count());
 }
