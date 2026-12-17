@@ -209,7 +209,7 @@ NIXL と `nixlbench` を LIBFABRIC バックエンドだけでビルドし (`tes
 **期待する側は、イメージから取らない。**
 
 - `run2.sh` が、チェックアウトの `versions.env` にある installer の版と sha256 をマニフェストに埋め込む。イメージ自身の `versions.env` が別のものを固定していれば、その側は失敗する。
-- 各側はその tarball を取ってきて sha256 を確かめ、中の Ubuntu 24.04 用の `.deb` を 1 つずつ別々に `dpkg-deb -x` で展開し (install スクリプトは動かさない)、`*.so*` という名前のファイルを全部 hash する。
+- 各側はその tarball を取ってきて sha256 を確かめ、中の Ubuntu 24.04 用の `.deb` を 1 つずつ別々に `dpkg-deb -x` で展開し (install スクリプトは動かさない)、`*.so*` という名前のファイルを全部 hash する。そのため GPU の Pod から `efa-installer.amazonaws.com` への外向きの HTTPS が要る。無いとテストは `IDENTITY FAIL could not download installer` で止まる。また Pod は EFA のメモリ登録のために `IPC_LOCK` の capability を足す。これは Pod Security の `baseline` でも `restricted` でも拒否されるので、namespace は `privileged` を強制するか、何も強制しない設定でなければならない。
 - installer には aws-ofi-nccl のビルドが 2 つ入っており、2 つの deb が `libnccl-net-ofi.so` と `libnccl-tuner-ofi.so` を違う中身で入れる。こういうパスは、イメージに実際に入っている (`dpkg` が示す) パッケージと版の deb を基準に判定する。一致する deb が無ければ失敗とする。表そのものの digest を両側で表示する。
 
 **読み込まれた側は、動いているランクから読む。**

@@ -142,11 +142,12 @@ fi
 img_p=$(cat "$out/primary-image.txt" 2>/dev/null); img_s=$(cat "$out/secondary-image.txt" 2>/dev/null)
 echo "image (primary):   ${img_p:-unknown}"
 echo "image (secondary): ${img_s:-unknown}"
-# A verdict that cannot say which image produced it is not a pass; two digests under one tag are worth knowing.
-[ -n "$img_p" ] && [ -n "$img_s" ] || { echo "no image digest recorded for one side; not a pass (see $out/)" >&2; exit 1; }
-[ "$img_p" = "$img_s" ] || echo "WARNING: the two sides ran different images" >&2
 echo "${v_p:-VERDICT $vprimary FAIL (no verdict line; see $out/primary-log.txt)}"
 echo "${v_s:-VERDICT $vsecondary FAIL (no verdict line; see $out/secondary-log.txt)}"
+# A verdict that cannot say which image produced it is not a pass; two digests under one tag are worth knowing.
+# The verdict lines come first so that the terminal still shows what the test itself said.
+[ -n "$img_p" ] && [ -n "$img_s" ] || { echo "no image digest recorded for one side; not a pass (see $out/)" >&2; exit 1; }
+[ "$img_p" = "$img_s" ] || echo "WARNING: the two sides ran different images" >&2
 ok_p=0; ok_s=0
 case " $state_p " in *" Complete "*) [ "$w_p" = PASS ] && ok_p=1 ;; esac
 case " $state_s " in *" Complete "*) [ "$w_s" = PASS ] && ok_s=1 ;; esac
