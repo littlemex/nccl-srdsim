@@ -57,6 +57,8 @@
 #include <condition_variable>
 #include <thread>
 
+#include <pthread.h>
+
 #include <execinfo.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -1013,6 +1015,97 @@ private:
 
 // Never destroyed; see `g_where`.
 GdrWindows& g_gdr = *new GdrWindows;
+
+// Reads device sources through the mapping on several threads at once.
+//
+// A read through the mapping is a CPU load across PCIe that no cache absorbs, and one thread gets about 0.6 GB/s
+// out of it whatever the size, so the GIN proxy thread, which stages every device source of a progress call one
+// after another, is bound by that one thread's rate. Separate threads reading separate units add up nearly in
+// proportion (4.7 GB/s from eight on a B200). A copy-engine read is no way round it: with a kernel resident on every
+// SM, as DeepEP's are, a 1 MiB `cuMemcpyDtoHAsync` gets under 0.8 GB/s and an 8 KiB one takes over 300 µs.
+//
+// Fork and join within one call: the caller hands over the call's reads, takes a share itself, and returns once all
+// are done, so the frames are still appended in the order the scheduler released them and nothing outlives the
+// call. SRDSIM_READ_THREADS is the number of threads reading, the caller included; 1 reads on the caller alone, as
+// before. Only one call fans out at a time; a second proxy thread arriving meanwhile reads its own units itself.
+class ParallelReads {
+public:
+    struct Job {
+        void* dst;
+        const void* src;
+        size_t bytes;
+        bool ok;
+    };
+    static size_t threads() {
+        static const size_t v = std::max<size_t>(1, env_size("SRDSIM_READ_THREADS", 4, 64));
+        return v;
+    }
+    void run(std::vector<Job>& jobs) {
+        std::unique_lock<std::mutex> turn(run_mu_, std::try_to_lock);
+        if (threads() <= 1 or jobs.size() < 2 or not turn.owns_lock()) {
+            for (Job& j : jobs) j.ok = g_gdr.read(j.dst, j.src, j.bytes);
+            return;
+        }
+        start_once();
+        {
+            std::lock_guard<std::mutex> g(mu_);
+            jobs_ = &jobs;
+            next_.store(0, std::memory_order_relaxed);
+            active_ = helpers_.size();
+            ++ generation_;
+        }
+        cv_.notify_all();
+        work(jobs);
+        std::unique_lock<std::mutex> g(mu_);
+        done_.wait(g, [&] { return active_ == 0; });
+        jobs_ = nullptr;
+    }
+
+private:
+    void work(std::vector<Job>& jobs) {
+        for (;;) {
+            const size_t i = next_.fetch_add(1, std::memory_order_relaxed);
+            if (i >= jobs.size()) return;
+            Job& j = jobs[i];
+            j.ok = g_gdr.read(j.dst, j.src, j.bytes);
+        }
+    }
+    // Threads that live as long as the process, like the other singletons here: a pool torn down by a static
+    // destructor would join threads blocked on a condition variable that is being destroyed.
+    void start_once() {
+        std::call_once(started_, [this] {
+            for (size_t k = 1; k < threads(); ++ k) {
+                helpers_.emplace_back([this, k] {
+                    char name[16];
+                    std::snprintf(name, sizeof(name), "srdsim read %zu", k);
+                    pthread_setname_np(pthread_self(), name);
+                    uint64_t seen = 0;
+                    std::unique_lock<std::mutex> g(mu_);
+                    for (;;) {
+                        cv_.wait(g, [&] { return generation_ != seen; });
+                        seen = generation_;
+                        std::vector<Job>* jobs = jobs_;
+                        g.unlock();
+                        work(*jobs);
+                        g.lock();
+                        if (-- active_ == 0) done_.notify_one();
+                    }
+                });
+                helpers_.back().detach();
+            }
+        });
+    }
+    std::mutex run_mu_;               // one fan-out at a time
+    std::once_flag started_;
+    std::vector<std::thread> helpers_;
+    std::mutex mu_;
+    std::condition_variable cv_, done_;
+    std::vector<Job>* jobs_ = nullptr;   // under `mu_` when handed over; read by helpers after they wake
+    std::atomic<size_t> next_{0};
+    size_t active_ = 0;                  // helpers not yet done with this generation, under `mu_`
+    uint64_t generation_ = 0;            // under `mu_`
+};
+ParallelReads& g_reads = *new ParallelReads;
 #endif  // SRDSIM_WITH_GDRCOPY
 
 #ifdef SRDSIM_WITH_CUDA
@@ -1896,7 +1989,10 @@ bool read_device(void* host, const void* src, size_t bytes) {
 }
 #endif
 
-bool send_unit(CollComm* cc, const srdsim::Unit& u, [[maybe_unused]] RmaCtx* owner) {
+// `staged`: a placement's device source already read into host memory by this call (`stage_device_sources`), or
+// null to read it here.
+bool send_unit(CollComm* cc, const srdsim::Unit& u, [[maybe_unused]] RmaCtx* owner,
+               [[maybe_unused]] const void* staged = nullptr) {
 #ifdef SRDSIM_WITH_CUDA
     // Asynchronous only with a reserved pool; without one, the synchronous path below stages as before.
     if (delivery_async() and g_pinned.reserved()) return send_unit_async(u, owner);
@@ -1919,7 +2015,10 @@ bool send_unit(CollComm* cc, const srdsim::Unit& u, [[maybe_unused]] RmaCtx* own
         // inside the branch would be freed before the bytes were written -- the fallback path would
         // send freed memory, which is worse than the deadlock it exists to avoid.
         std::vector<char> pageable;
-        if (u.src_is_device) {
+        if (u.src_is_device and staged != nullptr) {
+            src = staged;
+            if (snapshot_source()) apply_snapshot(owner, u, const_cast<void*>(staged));
+        } else if (u.src_is_device) {
             // The sending side needs a context for exactly the same reason the receiving side does:
             // this runs on an NCCL proxy thread, which has none of its own. Without it every copy
             // fails with CUDA_ERROR_INVALID_CONTEXT (201) and no payload ever leaves the rank.
@@ -4134,7 +4233,7 @@ void release_reservation(CollComm* cc, const srdsim::Unit& u) {
     cc->links.unreserve(u.peer, sizeof(srdsim::WireHeader) + (u.kind == srdsim::Unit::Kind::Placement ? u.bytes : 0));
 }
 
-bool send_unit(CollComm* cc, const srdsim::Unit& u, RmaCtx* owner);
+bool send_unit(CollComm* cc, const srdsim::Unit& u, RmaCtx* owner, const void* staged);
 
 // Whether this communicator holds units back at all: a delay, a burst, a signal lag or a frozen link is set.
 bool parks(const CollComm* cc) { return cc->delayer != nullptr or (cc->impair.freeze_peer >= 0 and cc->impair.freeze_ms != 0); }
@@ -4250,6 +4349,41 @@ size_t release_bytes_per_call() {
     static const size_t v = env_size("SRDSIM_RELEASE_BYTES_PER_CALL", size_t{4} << 20);
     return v;
 }
+
+#ifdef SRDSIM_WITH_GDRCOPY
+// Reads the device sources of a call's placements through the mapping, on several threads (`ParallelReads`), into
+// one buffer per calling thread, and says where each landed. A unit that may be parked is left to `send_unit`, which
+// reads it when it is sent, as a parked unit's source is read then; so is a unit whose read failed, which then
+// takes the path it always took.
+void stage_device_sources(const std::vector<srdsim::Unit>& batch, const std::vector<RmaCtx*>& owners,
+                          std::vector<const void*>* staged) {
+    if (ParallelReads::threads() <= 1 or not g_gdr.ready()) return;
+    constexpr size_t kAlign = 64;
+    std::vector<size_t> pick;
+    size_t total = 0;
+    for (size_t i = 0; i < batch.size(); ++ i) {
+        const srdsim::Unit& u = batch[i];
+        if (u.kind != srdsim::Unit::Kind::Placement or not u.src_is_device or u.bytes == 0) continue;
+        if (CollComm* oc = owners[i]->coll; oc and parks(oc)) continue;
+        pick.push_back(i);
+        total += (u.bytes + kAlign - 1) & ~(kAlign - 1);
+    }
+    if (pick.size() < 2) return;
+    // Grows to the largest call seen and is kept: the next call reuses it, and nothing here is pinned.
+    static thread_local std::vector<char> arena;
+    if (arena.size() < total + kAlign) arena.resize(total + kAlign);
+    char* at = reinterpret_cast<char*>((reinterpret_cast<uintptr_t>(arena.data()) + kAlign - 1) & ~(kAlign - 1));
+    std::vector<ParallelReads::Job> jobs;
+    jobs.reserve(pick.size());
+    for (size_t i : pick) {
+        jobs.push_back({at, batch[i].src, batch[i].bytes, false});
+        at += (batch[i].bytes + kAlign - 1) & ~(kAlign - 1);
+    }
+    g_reads.run(jobs);
+    for (size_t k = 0; k < pick.size(); ++ k)
+        if (jobs[k].ok) (*staged)[pick[k]] = jobs[k].dst;
+}
+#endif
 
 ncclResult_t srdsim_progress(void* rmaCtx) {
     Mark mark("rmaProgress");
@@ -4397,6 +4531,10 @@ ncclResult_t srdsim_progress(void* rmaCtx) {
     // reported as a failed send, as each would have been had it been pushed at once.
     std::vector<bool> noted(batch.size(), false);
     std::vector<std::pair<srdsim::SendLinks*, int>> broken;
+    std::vector<const void*> staged(batch.size(), nullptr);
+#ifdef SRDSIM_WITH_GDRCOPY
+    stage_device_sources(batch, owners, &staged);
+#endif
     {
         srdsim::DeferDrain defer;
         // Held-back units that are now due go first: they were released earlier.
@@ -4409,7 +4547,7 @@ ncclResult_t srdsim_progress(void* rmaCtx) {
             const auto& u = batch[i];
             if (CollComm* oc = owners[i]->coll; oc and parks(oc) and park_if_delayed(oc, u, owners[i]))
                 continue;   // sent by a later call, once due
-            if (send_unit(owners[i]->coll, u, owners[i])) {
+            if (send_unit(owners[i]->coll, u, owners[i], staged[i])) {
                 if (owners[i]->coll) note_sent_for_freeze(owners[i]->coll, u.peer);
                 continue;
             }
