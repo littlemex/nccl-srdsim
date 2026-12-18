@@ -3249,11 +3249,14 @@ private:
         const uint64_t every_ms = progress_ms();
         const auto started = std::chrono::steady_clock::now();
         auto last_line = started;
-        uint64_t line_placements = 0, line_signals = 0;
+        // Each communicator's counts at the last line, so that the rate is what was applied since then by the
+        // communicators alive now. A difference of sums would fall, and wrap, when one is destroyed in between.
+        std::map<const CollComm*, std::pair<uint64_t, uint64_t>> at_line;
         while (running_.load(std::memory_order_acquire)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
-            uint64_t total = 0, placements = 0, signals = 0;
+            uint64_t total = 0, placements = 0, signals = 0, new_placements = 0, new_signals = 0;
             size_t queued = 0;
+            std::map<const CollComm*, std::pair<uint64_t, uint64_t>> now_counts;
             std::vector<CollComm*> comms;
             {
                 std::lock_guard<std::mutex> g(mu_);
@@ -3261,8 +3264,15 @@ private:
             }
             for (CollComm* cc : comms)
                 if (cc and cc->agent) {
-                    placements += cc->agent->applied_placements();
-                    signals += cc->agent->applied_signals();
+                    const uint64_t p = cc->agent->applied_placements(), s = cc->agent->applied_signals();
+                    placements += p;
+                    signals += s;
+                    // A count below the last line's is a new communicator at a freed one's address, or a new agent.
+                    const auto was = at_line.find(cc);
+                    const auto grown = [](uint64_t n, uint64_t then) { return n >= then ? n - then : n; };
+                    new_placements += was == at_line.end() ? p : grown(p, was->second.first);
+                    new_signals += was == at_line.end() ? s : grown(s, was->second.second);
+                    now_counts[cc] = {p, s};
                     for (size_t i = 0; i < cc->links.peers(); ++ i) queued += cc->links.pending_bytes(int(i));
                 }
             total = placements + signals;
@@ -3276,12 +3286,11 @@ private:
                          static_cast<long long>(
                              std::chrono::duration_cast<std::chrono::seconds>(now - started).count()),
                          static_cast<unsigned long long>(placements), static_cast<unsigned long long>(signals),
-                         static_cast<double>(placements - line_placements) / secs,
-                         static_cast<double>(signals - line_signals) / secs, secs, queued,
+                         static_cast<double>(new_placements) / secs, static_cast<double>(new_signals) / secs, secs,
+                         queued,
                          static_cast<unsigned long long>(g_device_placements.load()), mapping_copies().c_str());
                     last_line = now;
-                    line_placements = placements;
-                    line_signals = signals;
+                    at_line = std::move(now_counts);
                 }
             }
             if (total != last_total) {
