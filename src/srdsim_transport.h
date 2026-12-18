@@ -1597,10 +1597,23 @@ private:
         uint64_t pushed = 0;    // bytes the socket accepted
         uint64_t blocked = 0;   // times the socket refused
         size_t size() const { return queued; }
+        // Copy buffers of segments the socket has taken, kept with their capacity so a header after a handed-over
+        // payload does not allocate (and grow) a new vector each time.
+        std::vector<std::vector<char>> spare;
+        static constexpr size_t kSpareMax = 16;
+        static constexpr size_t kCopiedReserve = size_t(64) << 10;
         void append(const char* p, size_t n) {
             if (n == 0) return;
-            if (segments.empty() or segments.back().owned or segments.back().copied.size() >= kCopiedSegmentMax)
+            if (segments.empty() or segments.back().owned or segments.back().copied.size() >= kCopiedSegmentMax) {
                 segments.emplace_back();
+                auto& c = segments.back().copied;
+                if (not spare.empty()) {
+                    c.swap(spare.back());
+                    spare.pop_back();
+                } else {
+                    c.reserve(kCopiedReserve);
+                }
+            }
             auto& v = segments.back().copied;
             v.insert(v.end(), p, p + n);
             queued += n;
@@ -1628,12 +1641,20 @@ private:
                 const size_t left = sg.size() - sg.off;
                 if (n < left) { sg.off += n; return; }
                 n -= left;
-                PayloadPool::instance().give(std::move(sg.owned));
+                recycle(sg);
                 segments.pop_front();
             }
         }
+        void recycle(Segment& sg) {
+            PayloadPool::instance().give(std::move(sg.owned));
+            if (sg.copied.capacity() and sg.copied.capacity() <= kCopiedSegmentMax + kCopiedReserve and
+                spare.size() < kSpareMax) {
+                sg.copied.clear();
+                spare.push_back(std::move(sg.copied));
+            }
+        }
         void clear() {
-            for (Segment& sg : segments) PayloadPool::instance().give(std::move(sg.owned));
+            for (Segment& sg : segments) recycle(sg);
             segments.clear();
             queued = 0;
         }
