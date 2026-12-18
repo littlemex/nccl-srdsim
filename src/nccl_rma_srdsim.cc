@@ -1044,33 +1044,46 @@ public:
         return v;
     }
     void run(std::vector<Job>& jobs) {
+        run_tasks(jobs.size(), [](void* arg, size_t i) {
+            Job& j = (*static_cast<std::vector<Job>*>(arg))[i];
+            j.ok = g_gdr.read(j.dst, j.src, j.bytes);
+        }, &jobs);
+    }
+    // Runs fn(arg, i) for every i below n, the caller included, and returns when all have returned. Each i is taken
+    // by exactly one thread. The same threads also push a call's outboxes (`srdsim::DeferDrain::set_runner`): the
+    // reads of a call are done before its frames are pushed, so the two never want the threads at once.
+    void run_tasks(size_t n, void (*fn)(void*, size_t), void* arg) {
         std::unique_lock<std::mutex> turn(run_mu_, std::try_to_lock);
-        if (threads() <= 1 or jobs.size() < 2 or not turn.owns_lock()) {
-            for (Job& j : jobs) j.ok = g_gdr.read(j.dst, j.src, j.bytes);
+        if (threads() <= 1 or n < 2 or not turn.owns_lock()) {
+            for (size_t i = 0; i < n; ++ i) fn(arg, i);
             return;
         }
         start_once();
         {
             std::lock_guard<std::mutex> g(mu_);
-            jobs_ = &jobs;
+            task_ = {n, fn, arg};
             next_.store(0, std::memory_order_relaxed);
             active_ = helpers_.size();
             ++ generation_;
         }
         cv_.notify_all();
-        work(jobs);
+        work(task_);
         std::unique_lock<std::mutex> g(mu_);
         done_.wait(g, [&] { return active_ == 0; });
-        jobs_ = nullptr;
+        task_ = {};
     }
 
 private:
-    void work(std::vector<Job>& jobs) {
+    struct Task {
+        size_t n = 0;
+        void (*fn)(void*, size_t) = nullptr;
+        void* arg = nullptr;
+    };
+    void work(const Task& t) {
         for (;;) {
             const size_t i = next_.fetch_add(1, std::memory_order_relaxed);
-            if (i >= jobs.size()) return;
-            Job& j = jobs[i];
-            j.ok = g_gdr.read(j.dst, j.src, j.bytes);
+            if (i >= t.n) return;
+            t.fn(t.arg, i);
         }
     }
     // Threads that live as long as the process, like the other singletons here: a pool torn down by a static
@@ -1087,9 +1100,9 @@ private:
                     for (;;) {
                         cv_.wait(g, [&] { return generation_ != seen; });
                         seen = generation_;
-                        std::vector<Job>* jobs = jobs_;
+                        const Task t = task_;
                         g.unlock();
-                        work(*jobs);
+                        work(t);
                         g.lock();
                         if (-- active_ == 0) done_.notify_one();
                     }
@@ -1103,12 +1116,31 @@ private:
     std::vector<std::thread> helpers_;
     std::mutex mu_;
     std::condition_variable cv_, done_;
-    std::vector<Job>* jobs_ = nullptr;   // under `mu_` when handed over; read by helpers after they wake
+    Task task_;                          // under `mu_` when handed over; copied by helpers when they wake
     std::atomic<size_t> next_{0};
     size_t active_ = 0;                  // helpers not yet done with this generation, under `mu_`
     uint64_t generation_ = 0;            // under `mu_`
 };
 ParallelReads& g_reads = *new ParallelReads;
+
+// SRDSIM_PARALLEL_PUSH (on unless 0) pushes the outboxes a progress call appended to on the read threads, one peer
+// per thread, instead of one after another on the proxy thread. A push is the kernel copying the frames into the
+// socket, about a third of the GIN proxy thread's time under DeepEP when done in turn; on p6-b200 with 16 ranks,
+// pushing in parallel took dispatch from 84.2 to 76.2 ms and combine from 151.5 to 130.8 ms (medians of 6 runs).
+bool parallel_push() {
+    static const bool v = env_size("SRDSIM_PARALLEL_PUSH", 1) != 0;
+    return v;
+}
+void install_parallel_push_once() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        if (not parallel_push() or ParallelReads::threads() <= 1) return;
+        srdsim::DeferDrain::set_runner([](size_t n, void (*fn)(void*, size_t), void* arg) {
+            g_reads.run_tasks(n, fn, arg);
+        });
+        logf("pushing outboxes on up to %zu thread(s) (SRDSIM_PARALLEL_PUSH)", ParallelReads::threads());
+    });
+}
 #endif  // SRDSIM_WITH_GDRCOPY
 
 #ifdef SRDSIM_WITH_CUDA
@@ -3079,6 +3111,9 @@ ncclResult_t srdsim_init(void** context, uint64_t /*commId*/, ncclDebugLogger_t 
     if (dry_run())
         logf("DRY RUN: operations are accepted and completed without moving data. Results will be "
              "wrong. Use this only to observe which plugin entry points NCCL calls.");
+#ifdef SRDSIM_WITH_GDRCOPY
+    install_parallel_push_once();
+#endif
     return ncclSuccess;
 }
 
@@ -3249,6 +3284,7 @@ private:
         const uint64_t every_ms = progress_ms();
         const auto started = std::chrono::steady_clock::now();
         auto last_line = started;
+        uint64_t finishes_at_line = 0, peers_at_line = 0;
         // Each communicator's counts at the last line, so that the rate is what was applied since then by the
         // communicators alive now. A difference of sums would fall, and wrap, when one is destroyed in between.
         std::map<const CollComm*, std::pair<uint64_t, uint64_t>> at_line;
@@ -3281,14 +3317,22 @@ private:
                 const auto since = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_line).count();
                 if (since >= static_cast<int64_t>(every_ms)) {
                     const double secs = static_cast<double>(since) / 1000.0;
+                    // Peers pushed per batch push: how many outboxes a parallel push could spread over.
+                    const uint64_t f = srdsim::DeferDrain::finishes(), pp = srdsim::DeferDrain::peers_pushed();
+                    const double per_push = f > finishes_at_line ? static_cast<double>(pp - peers_at_line) /
+                                                                       static_cast<double>(f - finishes_at_line) : 0.0;
                     logf("progress at %lld s: %llu placement(s) and %llu signal(s) applied, %.0f and %.0f per second "
-                         "over the last %.1f s, %zu byte(s) queued to send, %llu device placement(s)%s",
+                         "over the last %.1f s, %zu byte(s) queued to send, %llu device placement(s)%s, %.0f batch "
+                         "push(es) per second of %.2f peer(s) each",
                          static_cast<long long>(
                              std::chrono::duration_cast<std::chrono::seconds>(now - started).count()),
                          static_cast<unsigned long long>(placements), static_cast<unsigned long long>(signals),
                          static_cast<double>(new_placements) / secs, static_cast<double>(new_signals) / secs, secs,
                          queued,
-                         static_cast<unsigned long long>(g_device_placements.load()), mapping_copies().c_str());
+                         static_cast<unsigned long long>(g_device_placements.load()), mapping_copies().c_str(),
+                         static_cast<double>(f - finishes_at_line) / secs, per_push);
+                    finishes_at_line = f;
+                    peers_at_line = pp;
                     last_line = now;
                     at_line = std::move(now_counts);
                 }
