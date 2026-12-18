@@ -692,6 +692,9 @@ jobs:
       - name: Acknowledgement before the receive's completion
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: ./ci/device_ack.sh "$WORK"
+      - name: RNR for a send that finds no receive
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: ./ci/device_rnr.sh "$WORK"
       - name: Device contract monitor
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: ./ci/device_monitor.sh "$WORK"

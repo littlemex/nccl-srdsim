@@ -59,7 +59,7 @@ def check(events, require_ack=False, require_queued_destroy=False):
     accepted = {}                    # (pid, dev, op) -> (qpn, kind, index)
     ends = collections.defaultdict(list)
     destroyed = {}                   # (pid, dev, qpn) -> index of its latest destroy
-    acked = set()                    # (pid, dev, qpn, from, op) whose acknowledgement left or was deferred
+    acked = set()                    # (pid, dev, qpn, from, op) whose placing acknowledgement left or was deferred
     last_seen = {}                   # (pid, dev, qpn) -> the last event at that QP
     visible = 0
     queued_at_destroy = 0
@@ -87,7 +87,8 @@ def check(events, require_ack=False, require_queued_destroy=False):
         elif ev == "destroy":
             destroyed[(pid, e["dev"], e["qpn"])] = i
             queued_at_destroy += e.get("queued", 0)
-        elif ev == "ack":
+        elif ev == "ack" and not e.get("st"):
+            # an acknowledgement with a status (an RNR answer) did not place the operation
             acked.add((pid, e["dev"], e["qpn"], e["from"], e["op"]))
         elif ev == "visible":
             visible += 1

@@ -12,6 +12,7 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/timerfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -46,6 +47,8 @@ enum sd_frame_type {
 };
 
 #define SD_FF_IMM 1u
+/* The requester's QP resends a message without a receive a limited number of times (rnr_retry below 7). */
+#define SD_FF_RNR_LIMITED 4u
 #define SD_MORE 1
 /* How long a QP being destroyed waits for full destinations to take what was posted to it. */
 #define SD_ORPHAN_SEND_MS 2000
@@ -99,6 +102,7 @@ struct sd_rxw {
 struct sd_agent {
 	pthread_t thread;
 	int epfd, wakefd;
+	int rnr_timer;			/* timerfd: fires when the first held frame is due for RNR */
 	bool stop;
 	struct sd_tx *tx, **tx_tail;
 	struct sd_op *inflight;		/* sent, waiting for their answer */
@@ -109,6 +113,7 @@ struct sd_agent {
 	/* reported at close under SRDSIM_DEVICE_STATS */
 	uint64_t frames, reordered, chunks_reordered;
 	uint64_t gpu_out, gpu_in;	/* payload bytes read from and placed into GPU memory (src/gpu contract) */
+	uint64_t rnr;			/* messages answered with RNR because no receive was posted */
 	unsigned char buf[SD_FRAME_MAX];
 };
 
@@ -318,7 +323,7 @@ static ssize_t recv_frame(int fd, void *buf, size_t len);
 static void handle(struct sd_context *ctx, struct sd_qp *qp, struct sd_frame *f, size_t size);
 static int pump_reply(struct sd_context *ctx, struct sd_tx *t);
 static void ack_event(struct sd_context *ctx, struct sd_qp *from, uint32_t src_dev, uint32_t src_qpn, uint64_t op_id,
-		      bool deferred);
+		      int st, bool deferred);
 static int pump_op(struct sd_context *ctx, struct sd_op *op);
 
 /* The operations a QP being destroyed has refused, so that each requester is told once. */
@@ -628,6 +633,8 @@ static void frame_init(struct sd_frame *f, struct sd_context *ctx, struct sd_qp 
 	f->src_qpn = from->ex.qp_base.qp_num;
 	f->dst_qpn = dst_qpn;
 	f->op_id = op_id;
+	if (from->rnr_retry != SD_RNR_RETRY_INFINITE)
+		f->flags |= SD_FF_RNR_LIMITED;
 }
 
 
@@ -751,7 +758,7 @@ static int pump_reply(struct sd_context *ctx, struct sd_tx *t)
 	if (st == EAGAIN)
 		return EAGAIN;
 	if (t->kind == SD_TX_ACK)
-		ack_event(ctx, t->from, (uint32_t)t->dev, t->dst_qpn, t->op_id, false);
+		ack_event(ctx, t->from, (uint32_t)t->dev, t->dst_qpn, t->op_id, t->status, false);
 	if (st)
 		return 0;	/* the requester is gone; nothing waits for this answer */
 	if (t->kind == SD_TX_RESP && !t->status) {
@@ -827,12 +834,21 @@ static bool pump(struct sd_context *ctx)
 	return false;
 }
 
-/* The event of an acknowledgement of req leaving from, or, deferred, queued because its destination is full. */
+/*
+ * The event of an acknowledgement of req leaving from, or, deferred, queued because its destination is full. st is
+ * the device status it carries, written only when it is not 0: an RNR answer is an acknowledgement too, but says
+ * the operation was not placed.
+ */
 static void ack_event(struct sd_context *ctx, struct sd_qp *from, uint32_t src_dev, uint32_t src_qpn, uint64_t op_id,
-		      bool deferred)
+		      int st, bool deferred)
 {
-	dev_event("\"ev\":\"ack\",\"dev\":%d,\"qpn\":%u,\"from\":\"%u:%u\",\"op\":%llu%s", ctx->device->index,
-		  from->ex.qp_base.qp_num, src_dev, src_qpn, (unsigned long long)op_id, deferred ? ",\"deferred\":true" : "");
+	char status[24] = "";
+
+	if (st)
+		snprintf(status, sizeof(status), ",\"st\":%d", st);
+	dev_event("\"ev\":\"ack\",\"dev\":%d,\"qpn\":%u,\"from\":\"%u:%u\",\"op\":%llu%s%s", ctx->device->index,
+		  from->ex.qp_base.qp_num, src_dev, src_qpn, (unsigned long long)op_id, status,
+		  deferred ? ",\"deferred\":true" : "");
 }
 
 static void trace_ack(struct sd_context *ctx, struct sd_qp *from, const struct sd_frame *req, enum sd_status st)
@@ -895,7 +911,7 @@ static void ack_now(struct sd_context *ctx, struct sd_qp *from, const struct sd_
 	frame_init(&f, ctx, from, SD_F_ACK, req->src_qpn, req->op_id);
 	f.status = (uint16_t)st;
 	r = send_frame(from, (int)req->src_dev, req->src_qpn, &f, sizeof(f));
-	ack_event(ctx, from, req->src_dev, req->src_qpn, req->op_id, r == EAGAIN);
+	ack_event(ctx, from, req->src_dev, req->src_qpn, req->op_id, st, r == EAGAIN);
 	if (r == EAGAIN)
 		queue_answer(ctx, from, req, SD_TX_ACK, st);
 	else if (!r)
@@ -999,7 +1015,7 @@ static void deliver_write_imm(struct sd_context *ctx, struct sd_qp *qp, const st
 	free(r);
 }
 
-static void hold(struct sd_qp *qp, const struct sd_frame *f, size_t size, uint8_t extra_flags)
+static struct sd_held *hold(struct sd_qp *qp, const struct sd_frame *f, size_t size, uint8_t extra_flags)
 {
 	struct sd_held *h = xcalloc(1, sizeof(*h) + size);
 
@@ -1009,6 +1025,67 @@ static void hold(struct sd_qp *qp, const struct sd_frame *f, size_t size, uint8_
 	((struct sd_frame *)h->frame)->flags |= extra_flags;
 	*qp->held_tail = h;
 	qp->held_tail = &h->next;
+	return h;
+}
+
+static uint64_t mono_ns(void)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
+}
+
+/*
+ * A send or a write with immediate data that finds no receive is held until one is posted. A requester whose
+ * rnr_retry is limited is answered with RNR if none is posted within SD_RNR_HOLD_US, and resends it itself. Under
+ * SRDSIM_MODE=inorder nothing is answered with RNR: the resend would arrive after later messages, and that mode is
+ * the device that never changes the order.
+ */
+static void no_receive(struct sd_qp *qp, const struct sd_frame *f, size_t size, uint8_t extra_flags)
+{
+	struct sd_held *h = hold(qp, f, size, extra_flags);
+
+#ifndef SD_MUTATION_RNR_HOLD
+	if ((f->flags & SD_FF_RNR_LIMITED) && sd_ctx(qp->ex.qp_base.context)->agent->reorder)
+		h->rnr_at_ns = mono_ns() + SD_RNR_HOLD_US * 1000ull;
+#else
+	(void)h;
+#endif
+}
+
+/* Under ctx->lock: answers with RNR the held frames whose time is up, and arms the timer for the next. */
+static void expire_held(struct sd_context *ctx)
+{
+	uint64_t now = mono_ns(), next = 0;
+	struct sd_qp *qp;
+
+	for (qp = ctx->qps; qp; qp = qp->next) {
+		struct sd_held **p = &qp->held;
+
+		while (*p) {
+			struct sd_held *h = *p;
+
+			if (!h->rnr_at_ns || h->rnr_at_ns > now) {
+				if (h->rnr_at_ns && (!next || h->rnr_at_ns < next))
+					next = h->rnr_at_ns;
+				p = &h->next;
+				continue;
+			}
+			*p = h->next;
+			ctx->agent->rnr++;
+			reply(ctx, qp, (const struct sd_frame *)h->frame, SD_TX_ACK, SD_ST_REMOTE_RNR);
+			free(h);
+		}
+		qp->held_tail = p;
+	}
+	{
+		struct itimerspec at = { { 0, 0 }, { (time_t)(next / 1000000000u), (long)(next % 1000000000u) } };
+
+		/* next is 0 when nothing is held with a limit, which disarms the timer */
+		if (timerfd_settime(ctx->agent->rnr_timer, TFD_TIMER_ABSTIME, &at, NULL))
+			dlog("rnr timer: %s", strerror(errno));
+	}
 }
 
 /* Under ctx->lock: hands held frames to receives posted since, in arrival order. */
@@ -1110,7 +1187,7 @@ static void handle(struct sd_context *ctx, struct sd_qp *qp, struct sd_frame *f,
 		trace("place %u:%u %d:%u %llu 1", f->src_dev, f->src_qpn, ctx->device->index, qp->ex.qp_base.qp_num,
 		      (unsigned long long)f->op_id);
 		if (qp->held || !qp->rq)
-			hold(qp, f, size, 0);	/* assumed: the device retries until a receive is posted */
+			no_receive(qp, f, size, 0);
 		else
 			deliver_send(ctx, qp, f, rq_pop(qp));
 		return;
@@ -1182,7 +1259,7 @@ static void handle(struct sd_context *ctx, struct sd_qp *qp, struct sd_frame *f,
 		else if (qp->unsolicited_write_recv)
 			deliver_write_imm(ctx, qp, f, NULL);
 		else if (qp->held || !qp->rq)
-			hold(qp, f, sizeof(*f), SD_FF_WRITE_DONE);
+			no_receive(qp, f, sizeof(*f), SD_FF_WRITE_DONE);
 		else
 			deliver_write_imm(ctx, qp, f, rq_pop(qp));
 		return;
@@ -1318,6 +1395,13 @@ static void *agent_main(void *arg)
 					dlog("wake read: %s", strerror(errno));
 				continue;
 			}
+			if (ev[i].data.fd == ag->rnr_timer) {
+				uint64_t v;
+
+				if (read(ag->rnr_timer, &v, sizeof(v)) < 0 && errno != EAGAIN)
+					dlog("rnr timer read: %s", strerror(errno));
+				continue;
+			}
 			qp = qp_by_fd(ctx, ev[i].data.fd);
 			if (!qp)
 				continue;
@@ -1326,6 +1410,7 @@ static void *agent_main(void *arg)
 					handle(ctx, qp, (struct sd_frame *)ag->buf, (size_t)got);
 		}
 		retry_held(ctx);
+		expire_held(ctx);
 		blocked = pump(ctx);
 		pthread_mutex_unlock(&ctx->lock);
 	}
@@ -1363,14 +1448,18 @@ int sd_agent_start(struct sd_context *ctx)
 	}
 	ag->epfd = epoll_create1(EPOLL_CLOEXEC);
 	ag->wakefd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+	ag->rnr_timer = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
 	ev.data.fd = ag->wakefd;
-	if (ag->epfd < 0 || ag->wakefd < 0 || epoll_ctl(ag->epfd, EPOLL_CTL_ADD, ag->wakefd, &ev)) {
+	if (ag->epfd < 0 || ag->wakefd < 0 || ag->rnr_timer < 0 || epoll_ctl(ag->epfd, EPOLL_CTL_ADD, ag->wakefd, &ev) ||
+	    (ev.data.fd = ag->rnr_timer, epoll_ctl(ag->epfd, EPOLL_CTL_ADD, ag->rnr_timer, &ev))) {
 		int err = errno;
 
 		if (ag->epfd >= 0)
 			close(ag->epfd);
 		if (ag->wakefd >= 0)
 			close(ag->wakefd);
+		if (ag->rnr_timer >= 0)
+			close(ag->rnr_timer);
 		free(ag);
 		errno = err;
 		return -1;
@@ -1385,6 +1474,7 @@ int sd_agent_start(struct sd_context *ctx)
 	if (pthread_create(&ag->thread, NULL, agent_main, ctx)) {
 		close(ag->epfd);
 		close(ag->wakefd);
+		close(ag->rnr_timer);
 		free(ag);
 		ctx->agent = NULL;
 		errno = EAGAIN;
@@ -1408,11 +1498,11 @@ void sd_agent_stop(struct sd_context *ctx)
 
 		if (f) {
 			fprintf(f, "pid %d mode %s seed %llu frames %llu reordered %llu chunks_reordered %llu "
-				"gpu_out %llu gpu_in %llu\n",
+				"gpu_out %llu gpu_in %llu rnr %llu\n",
 				(int)getpid(), ag->reorder ? "srd" : "inorder", (unsigned long long)ag->seed,
 				(unsigned long long)ag->frames, (unsigned long long)ag->reordered,
 				(unsigned long long)ag->chunks_reordered, (unsigned long long)ag->gpu_out,
-				(unsigned long long)ag->gpu_in);
+				(unsigned long long)ag->gpu_in, (unsigned long long)ag->rnr);
 			fclose(f);
 		}
 	}
@@ -1441,6 +1531,7 @@ void sd_agent_stop(struct sd_context *ctx)
 	}
 	close(ag->epfd);
 	close(ag->wakefd);
+	close(ag->rnr_timer);
 	free(ag);
 	ctx->agent = NULL;
 }

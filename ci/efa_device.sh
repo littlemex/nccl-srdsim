@@ -11,7 +11,7 @@ set -uo pipefail
 CI="$(cd "$(dirname "$0")" && pwd)"
 "$CI/efa_build.sh" "$1" "$2" || { echo "FAIL the build; no suite was run"; exit 1; }
 failed=()
-for s in "efa_fabtests.sh $2" "device_order.sh $1 $2" "device_trace.sh $2" "device_ack.sh $2" "device_monitor.sh $2" "device_peer_errors.sh $2" "device_isolation.sh $2" \
+for s in "efa_fabtests.sh $2" "device_order.sh $1 $2" "device_trace.sh $2" "device_ack.sh $2" "device_rnr.sh $2" "device_monitor.sh $2" "device_peer_errors.sh $2" "device_isolation.sh $2" \
     "fi_on_device.sh $2" "nixl_topology.sh $2/libfabric $2/nixl"; do
     # shellcheck disable=SC2086
     "$CI"/$s || failed+=("${s%% *}")

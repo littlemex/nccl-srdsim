@@ -32,8 +32,12 @@
  * between two QPs, and the chunks of one RDMA operation, arrive out of order
  * as SRD allows.
  *
- * Not modelled yet: RNR retry limits (a send that finds no receive waits for
- * one) and CQ overrun (an entry that does not fit is dropped and logged).
+ * A send or a write with immediate data that finds no receive is held; when
+ * the sender's rnr_retry is limited, only for SD_RNR_HOLD_US, then answered
+ * with RNR.
+ *
+ * Not modelled yet: CQ overrun (an entry that does not fit is dropped and
+ * logged).
  */
 #ifndef SRDSIM_QUEUE_H
 #define SRDSIM_QUEUE_H
@@ -150,6 +154,7 @@ struct sd_recv {
 struct sd_held {
 	struct sd_held *next;
 	size_t size;
+	uint64_t rnr_at_ns;	/* CLOCK_MONOTONIC time it is answered with RNR if still held; 0 is never */
 	unsigned char frame[];
 };
 
@@ -160,6 +165,8 @@ struct sd_qp {
 	uint32_t qkey;
 	bool sq_sig_all;
 	bool unsolicited_write_recv;
+	/* IBV_QP_RNR_RETRY: how often the device resends a message the target has no receive for, 7 without limit */
+	uint8_t rnr_retry;
 	struct ibv_qp_cap cap;
 	uint32_t sq_outstanding;	/* posted and not completed */
 	struct sd_op *batch, **batch_tail;	/* between wr_start and wr_complete */
