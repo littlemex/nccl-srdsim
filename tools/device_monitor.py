@@ -58,7 +58,10 @@ def check(events, require_ack=False, require_queued_destroy=False):
     bad = []
     accepted = {}                    # (pid, dev, op) -> (qpn, kind, index)
     ends = collections.defaultdict(list)
-    destroyed = {}                   # (pid, dev, qpn) -> index of its latest destroy
+    destroyed = {}                   # (pid, dev, qpn) -> index of the end of its latest destroy
+    destroying = {}                  # (pid, dev, qpn) -> index of the start of a destroy not yet ended
+    held = {}                        # (pid, dev, qpn, from, op) -> index: placed, waiting for a receive
+    lost = 0
     acked = set()                    # (pid, dev, qpn, from, op) whose acknowledgement left or was deferred
     last_seen = {}                   # (pid, dev, qpn) -> the last event at that QP
     visible = 0
@@ -79,18 +82,32 @@ def check(events, require_ack=False, require_queued_destroy=False):
                 bad.append(f"op {e['op']} of pid {pid} dev {e['dev']} ended but was never accepted")
             elif e.get("how") == "completed":
                 qp = (pid, e["dev"], accepted[key][0])
-                if qp in destroyed and accepted[key][2] < destroyed[qp] < i:
+                if qp in destroyed and accepted[key][2] < destroyed[qp] < i and qp not in destroying:
                     bad.append(f"op {e['op']} of pid {pid} completed at QP {e['dev']}:{accepted[key][0]} "
                                "after that QP's destroy")
             elif e.get("how") != "dropped" or not e.get("why"):
                 bad.append(f"op {e['op']} of pid {pid} ended neither completed nor dropped for a reason: {e}")
         elif ev == "destroy":
+            destroying[(pid, e["dev"], e["qpn"])] = i
+            # a log without "destroyed" events: the destroy counts as ended where it began
             destroyed[(pid, e["dev"], e["qpn"])] = i
             queued_at_destroy += e.get("queued", 0)
+        elif ev == "destroyed":
+            destroying.pop((pid, e["dev"], e["qpn"]), None)
+            destroyed[(pid, e["dev"], e["qpn"])] = i
+        elif ev == "held":
+            held[(pid, e["dev"], e["qpn"], e["from"], e["op"])] = i
+        elif ev == "refused":
+            held.pop((pid, e["dev"], e["qpn"], e["from"], e["op"]), None)
+        elif ev == "lost":
+            lost += 1
+            bad.append(f"QP {e['dev']}:{e['qpn']} of pid {pid} acknowledged op {e['op']} from {e['from']} as placed, "
+                       f"but its receive completion was lost ({e.get('why')}): the host never sees it")
         elif ev == "ack":
             acked.add((pid, e["dev"], e["qpn"], e["from"], e["op"]))
         elif ev == "visible":
             visible += 1
+            held.pop((pid, e["dev"], e["qpn"], e["from"], e["op"]), None)
             if (pid, e["dev"], e["qpn"], e["from"], e["op"]) not in acked:
                 bad.append(f"QP {e['dev']}:{e['qpn']} of pid {pid} pushed the receive completion of op {e['op']} "
                            f"from {e['from']} before it acknowledged it")
@@ -105,6 +122,11 @@ def check(events, require_ack=False, require_queued_destroy=False):
                    + json.dumps(last, separators=(",", ":")))
     if len(open_ops) > 20:
         bad.append(f"... and {len(open_ops) - 20} more ops that never ended")
+    for (pid, dev, qpn, frm, op), _ in list(held.items())[:20]:
+        bad.append(f"op {op} from {frm} is held at QP {dev}:{qpn} of pid {pid} for want of a receive, and was "
+                   "neither delivered nor refused")
+    if len(held) > 20:
+        bad.append(f"... and {len(held) - 20} more held frames")
     if not accepted:
         bad.append("no operation was accepted: the log proves nothing")
     if require_ack and not visible:
@@ -113,7 +135,7 @@ def check(events, require_ack=False, require_queued_destroy=False):
         bad.append("no QP was destroyed with ops still queued, so the rule at a destroy was not exercised")
     whys = collections.Counter(es[0].get("why") or "completed" for es in ends.values())
     summary = (f"{len(accepted)} ops from {len({k[0] for k in accepted})} processes, "
-               f"{visible} receive completions, {queued_at_destroy} ops queued at a destroy; ends: "
+               f"{visible} receive completions, {queued_at_destroy} ops queued at a destroy, {lost} receive completions lost, {len(held)} frames still held; ends: "
                + ", ".join(f"{n} {w}" for w, n in sorted(whys.items())))
     return bad, summary
 

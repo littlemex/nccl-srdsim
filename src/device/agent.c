@@ -345,6 +345,8 @@ static void refuse(struct sd_context *ctx, struct sd_qp *qp, const struct sd_fra
 	r->ops[r->n].qpn = req->src_qpn;
 	r->ops[r->n].op_id = req->op_id;
 	r->n++;
+	dev_event("\"ev\":\"refused\",\"dev\":%d,\"qpn\":%u,\"from\":\"%u:%u\",\"op\":%llu", ctx->device->index,
+		  qp->ex.qp_base.qp_num, req->src_dev, req->src_qpn, (unsigned long long)req->op_id);
 	if (req->type != SD_F_READ_REQ)
 		trace("ack %u:%u %d:%u %llu %d", req->src_dev, req->src_qpn, ctx->device->index, qp->ex.qp_base.qp_num,
 		      (unsigned long long)req->op_id, SD_ST_REMOTE_BAD_DEST_QPN);
@@ -503,6 +505,7 @@ void tx_forget_qp(struct sd_context *ctx, struct sd_qp *qp)
 			w = &(*w)->next;
 		}
 	}
+	dev_event("\"ev\":\"destroyed\",\"dev\":%d,\"qpn\":%u", ctx->device->index, qp->ex.qp_base.qp_num);
 }
 
 /*
@@ -961,8 +964,11 @@ static bool recv_cqe(struct sd_context *ctx, struct sd_qp *qp, const struct sd_f
 #endif
 	sd_gid_of((int)f->src_dev, &e.sgid);
 	e.slid = sd_ahn_of(ctx, qp->ex.qp_base.pd, &e.sgid);
-	if (!cq_push(qp->ex.qp_base.recv_cq, &e))
+	if (!cq_push(qp->ex.qp_base.recv_cq, &e)) {
+		dev_event("\"ev\":\"lost\",\"dev\":%d,\"qpn\":%u,\"from\":\"%u:%u\",\"op\":%llu,\"why\":\"recv CQ overrun\"",
+			  ctx->device->index, qp->ex.qp_base.qp_num, f->src_dev, f->src_qpn, (unsigned long long)f->op_id);
 		return false;
+	}
 	dev_event("\"ev\":\"visible\",\"dev\":%d,\"qpn\":%u,\"from\":\"%u:%u\",\"op\":%llu", ctx->device->index,
 		  qp->ex.qp_base.qp_num, f->src_dev, f->src_qpn, (unsigned long long)f->op_id);
 	return true;
@@ -1003,6 +1009,9 @@ static void hold(struct sd_qp *qp, const struct sd_frame *f, size_t size, uint8_
 {
 	struct sd_held *h = xcalloc(1, sizeof(*h) + size);
 
+	dev_event("\"ev\":\"held\",\"dev\":%d,\"qpn\":%u,\"from\":\"%u:%u\",\"op\":%llu",
+		  sd_ctx(qp->ex.qp_base.context)->device->index, qp->ex.qp_base.qp_num, f->src_dev, f->src_qpn,
+		  (unsigned long long)f->op_id);
 	h->next = NULL;
 	h->size = size;
 	memcpy(h->frame, f, size);
