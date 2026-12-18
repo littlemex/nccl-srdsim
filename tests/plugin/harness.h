@@ -160,6 +160,8 @@ inline std::mutex g_log_mu;
 inline std::string g_init_line;
 inline std::string g_poison_line;
 inline std::string g_progress_line;   // the last SRDSIM_PROGRESS_MS line
+inline std::string g_fastest_progress_line;   // the SRDSIM_PROGRESS_MS line with the highest placement rate
+inline double g_fastest_placement_rate = -1;
 inline std::string g_unclean_line;    // the plugin logged a link that closed without a shutdown     // the plugin reported a CUDA error or stopped asynchronous delivery
 inline void plugin_log(ncclDebugLogLevel level, unsigned long, const char*, int, const char* fmt, ...) {
     char buf[512];
@@ -169,7 +171,15 @@ inline void plugin_log(ncclDebugLogLevel level, unsigned long, const char*, int,
     va_end(ap);
     std::lock_guard<std::mutex> g(g_log_mu);
     if (std::strncmp(buf, "SRD simulator: ", 15) == 0) g_init_line = buf;
-    if (std::strncmp(buf, "progress at ", 12) == 0) g_progress_line = buf;
+    if (std::strncmp(buf, "progress at ", 12) == 0) {
+        g_progress_line = buf;
+        const char* applied = std::strstr(buf, " applied, ");
+        double rate = 0;
+        if (applied and std::sscanf(applied, " applied, %lf", &rate) == 1 and rate > g_fastest_placement_rate) {
+            g_fastest_placement_rate = rate;
+            g_fastest_progress_line = buf;
+        }
+    }
     if (g_unclean_line.empty() and std::strstr(buf, "closed without a shutdown")) g_unclean_line = buf;
     if (g_poison_line.empty() and (std::strstr(buf, "FIRST CUDA ERROR") or std::strstr(buf, "asynchronous delivery stopped") or
                                    std::strstr(buf, "outbox room still reserved")))
@@ -399,6 +409,15 @@ struct Rank {
     // NCCL's order: the progress thread stops, then the context, the windows and the connection go. Without
     // `meet_peers` (a case whose peer is gone), the same calls and checks without the barriers.
     void teardown(bool meet_peers = true) {
+        close_comm(meet_peers);
+        check(rma.finalize(ctx), "finalize");
+    }
+
+    // The teardown up to the connection, leaving the plugin initialised, for a case that looks at what the plugin
+    // does after a communicator is gone. Once only; teardown then finalizes alone.
+    void close_comm(bool meet_peers = true) {
+        if (closed_) return;
+        closed_ = true;
         // Every operation a case issued must have retired: one that never completes is a failure of the
         // case, not something for teardown to absorb.
         resume();
@@ -414,7 +433,6 @@ struct Rank {
         check(rma.deregMrSym(coll, signalMh), "deregMrSym signals");
         check(rma.deregMrSym(coll, dataMh), "deregMrSym data");
         check(rma.closeColl(coll), "closeColl");
-        check(rma.finalize(ctx), "finalize");
     }
 
     // The case passed on this rank. Under AddressSanitizer, what teardown left allocated is a finding.
@@ -444,6 +462,7 @@ private:
     std::deque<Ticket*> queue_[kContexts][kMaxRanks];
     std::thread proxy_;
     std::atomic<bool> stop_{false};
+    bool closed_ = false;   // close_comm ran
     std::mutex step_mu_;                            // held for one iteration
     std::atomic<long> budget_{-1};                  // iterations left: -1 without limit
     // Proxy thread only.

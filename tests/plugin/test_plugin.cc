@@ -398,6 +398,52 @@ void progress_line(Rank& R) {
     }
 }
 
+// The progress line's rate is what the communicators alive at a line applied since the one before. A communicator
+// closed between two lines takes its count with it; the rate must not be a difference of totals that then wraps.
+// Every line, before and after the close, has a rate no higher than the case could have applied.
+void progress_rate_after_close(Rank& R) {
+    constexpr size_t n = 4 * 8192, src = 4099, dst = (1 << 20) + kGuard;
+    constexpr int kPuts = 8;
+    if (g_rank == 0) {
+        fill(R.at(src), n, 0, 37);
+        for (int i = 0; i < kPuts; ++ i) {
+            Op o = put_signal(0, 1, src, n, dst, 13, false);
+            o.keep_source = true;
+            R.wait_retired(R.issue(o), "put-with-signal");
+        }
+        set_flag(0);
+    } else {
+        wait_flag(0, "sender-done");
+        // A put retires at the sender before it lands here; its signal arrives after its data.
+        R.wait_peer([&] { return R.signal_word(13) == kPuts; }, "signals");
+        if (size_t bad = mismatches(R.at(dst), n, 0, 37)) fail("assert", "data", "%zu bytes", bad);
+        // a line that counts the placements, so the close below removes a count the monitor has seen
+        std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+    }
+    R.close_comm();
+    if (g_rank == 1) {
+        std::string before;
+        {
+            std::lock_guard<std::mutex> g(g_log_mu);
+            before = g_progress_line;
+        }
+        unsigned long long secs = 0, placements = 0;
+        if (std::sscanf(before.c_str(), "progress at %llu s: %llu placement(s)", &secs, &placements) != 2 or
+            placements == 0)
+            fail("inconclusive", "no-count-before-close", "the last line before the close was '%s'", before.c_str());
+        // lines after the close, when the total has fallen to zero
+        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+        std::lock_guard<std::mutex> g(g_log_mu);
+        if (g_progress_line == before)
+            fail("inconclusive", "no-line-after-close", "the last line is still '%s'", before.c_str());
+        // The case applies 32 placements; a wrapped difference is near 2^64 per interval.
+        constexpr double kMax = 1e6;
+        if (g_fastest_placement_rate > kMax)
+            fail("assert", "rate-wrapped", "%.0f placements per second in '%s'", g_fastest_placement_rate,
+                 g_fastest_progress_line.c_str());
+    }
+}
+
 // Under SRDSIM_DRY_RUN=1 every operation completes without moving data. Two puts, the second waited for
 // first, tell "the first request never completes" apart from "no dry-run request completes".
 void dry_run(Rank& R) {
@@ -899,6 +945,8 @@ const std::vector<Scenario>& scenarios() {
         {"get_owner_dies", get_owner_dies, 2, {"srd"}, {1}, nullptr},
         {"dry_run", dry_run, 2, {"srd"}, {1}, "SRDSIM_DRY_RUN=1"},
         {"progress_line", progress_line, 2, {"srd"}, {1}, "SRDSIM_PROGRESS_MS=200 SRDSIM_CHUNK_BYTES=8192"},
+        {"progress_rate_after_close", progress_rate_after_close, 2, {"srd"}, {1},
+         "SRDSIM_PROGRESS_MS=200 SRDSIM_CHUNK_BYTES=8192"},
         {"bench_put_signal", bench_put_signal, 2, {"srd"}, {1}, nullptr},
     };
     return s;
