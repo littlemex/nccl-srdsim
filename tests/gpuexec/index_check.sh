@@ -87,13 +87,16 @@ __global__ void kern(int *p, int which)
     p[threadIdx.x] = far(twice(dyn[threadIdx.x]));
     table[which](p);
 }
+__global__ void other(int *p) { p[0] = 3; }
 #include <cstdio>
 int main()
 {
     kern<<<1, 32, 32 * sizeof(int)>>>(nullptr, 0);
     cudaError_t e = cudaGetLastError();
-    std::printf("launch %s\n", cudaGetErrorName(e));
-    return e == cudaErrorNotSupported && cudaGetLastError() == cudaSuccess ? 0 : 1;
+    other<<<1, 1>>>(nullptr);
+    cudaError_t f = cudaGetLastError();
+    std::printf("launch %s %s\n", cudaGetErrorName(e), cudaGetErrorName(f));
+    return e == cudaErrorNotSupported && f == cudaErrorNotSupported && cudaGetLastError() == cudaSuccess ? 0 : 1;
 }
 CU
 cat > "$W/b.cu" <<'CU'
@@ -130,14 +133,16 @@ if ! readelf -d "$W/prog" | grep -q 'NEEDED.*libcudart.so'; then
     fail "prog does not link the shared CUDA runtime"
 elif SRDSIM_GPU_REGISTRATIONS="$W/prog.reg" LD_LIBRARY_PATH="$W/gpu" "$W/prog" > "$W/prog.stdout" 2> "$W/prog.stderr"; then
     if cmp -s <(awk '/^module / { print $3, $4 }' "$W/prog.reg") <(awk '/^module / { print $3, $4 }' "$W/prog.modules") &&
-       grep -q '^fatbin [0-9]* pid [0-9]* version 2 .* modules 2 functions 1 ' "$W/prog.reg"; then
+       grep -q '^fatbin [0-9]* pid [0-9]* version 2 .* modules 2 functions 2 ' "$W/prog.reg" &&
+       grep -qx 'function _Z4kernPii' "$W/prog.reg" && grep -qx 'function _Z5otherPi' "$W/prog.reg"; then
         pass "prog: the version-2 registration lists the modules gx-index read from the file, bytes and order"
     else
         fail "prog: the registration and the file disagree"; cat "$W/prog.reg" "$W/prog.modules"
     fi
-    if grep -qx 'launch cudaErrorNotSupported' "$W/prog.stdout" &&
-       grep -q '__cudaLaunchKernel _Z4kernPii: running a kernel needs the execution engine' "$W/prog.stderr"; then
-        pass "prog: its launch is refused, naming the kernel, and cudaGetLastError returns cudaErrorNotSupported once"
+    if grep -qx 'launch cudaErrorNotSupported cudaErrorNotSupported' "$W/prog.stdout" &&
+       grep -q '__cudaLaunchKernel _Z4kernPii: running a kernel needs the execution engine' "$W/prog.stderr" &&
+       grep -q '__cudaLaunchKernel _Z5otherPi: running a kernel needs the execution engine' "$W/prog.stderr"; then
+        pass "prog: each of its two launches is refused, naming its kernel, and cudaGetLastError returns cudaErrorNotSupported once for each"
     else
         fail "prog: the launch was not refused as expected"; cat "$W/prog.stdout" "$W/prog.stderr"
     fi
@@ -168,7 +173,7 @@ for lib in "$@"; do
     same_census "$t, every function of the table" "$W/$t.ours" "$W/$t.all"
     # The pinned census: the index's summary, the closure kept to NCCL_FUNCS in full, and the summary of the
     # closure of every table function.
-    { head -1 "$W/$t.closure"; census_of "$W/$t.closure"; grep '^closure ' "$W/$t.all" | sed 's/^/every-table-function /'; } > "$W/$t.census"
+    { head -1 "$W/$t.closure"; census_of "$W/$t.closure"; grep '^closure ' "$W/$t.all" | sed 's/^/every-table-function /' || true; } > "$W/$t.census"
     if [ "$first" = 1 ] && [ -n "${NCCL_CENSUS:-}" ]; then
         if cmp -s "$NCCL_CENSUS" "$W/$t.census"; then
             pass "$t: the closure and census equal $(basename "$NCCL_CENSUS")"

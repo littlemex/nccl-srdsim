@@ -314,8 +314,8 @@ EXPORT int __cudaLaunchKernel(void *kernel, struct sg_dim3 grid, struct sg_dim3 
 
 	(void)grid; (void)block; (void)args; (void)shmem; (void)stream;
 	pthread_mutex_lock(&mu);
-	if (kernel && r < nregs && f < regs[r].nfunctions)
-		name = regs[r].functions[f];
+	if (kernel && r < nregs && !regs[r].unregistered && f < regs[r].nfunctions)
+		name = regs[r].functions[f];	/* owned by the registration */
 	fprintf(stderr, "srdsim gpu: __cudaLaunchKernel %s: running a kernel needs the execution engine, not loaded\n",
 		name);
 	pthread_mutex_unlock(&mu);

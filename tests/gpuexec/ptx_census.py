@@ -50,6 +50,8 @@ def bodies(text):
             depth += 1 if b.group() == "{" else -1
             if not depth:
                 break
+        else:
+            sys.exit(f"ptx_census: the body of {name} has no closing brace")
         out[name] = text[start:b.start()]
     return out
 
