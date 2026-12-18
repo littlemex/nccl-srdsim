@@ -47,8 +47,10 @@
 #define SD_CHUNK 32768u			/* bytes of RDMA data per frame */
 #define SD_MAX_SGE_ANY 8
 
-/* The trace (trace.c). */
+/* The trace and the event log (trace.c). */
 void trace(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+bool dev_events_on(void);
+void dev_event(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 /* ---- completion queues (cq.c) ---- */
 

@@ -120,6 +120,7 @@ device stand-in (`libibverbs.so.1` と `libefa.so.1`。[その文書](device-sta
 | `SRDSIM_DEVICE_STATS` | パス | 無し | デバイスの context を閉じるときに、このファイルへ 1 行追記する: 扱ったフレームの数、同じ QP から同じ宛先への先の操作を追い越したフレームの数、順番を入れ替えて選んだ塊の数、GPU の代役のメモリから読んだバイト数 (`gpu_out`) とそこへ置いたバイト数 (`gpu_in`) |
 | `SRDSIM_DEVICE_DMABUF` | フラグ | 無し | `ibv_reg_dmabuf_mr` で GPU の代役の DMA-BUF を登録できるようにする。無ければこの呼び出しは `EOPNOTSUPP` で失敗する |
 | `SRDSIM_DEVICE_TRACE` | フラグ | 無し | `tools/trace_check.py` がデバイスのモデルと照らし合わせる軌跡を書き出す |
+| `SRDSIM_DEVICE_EVENTS` | パス | 無し | `tools/device_monitor.py` がデバイスの約束を確かめるイベントの記録を追記する。受け付け、終わり、ack、完了の反映、QP の破棄ごとに 1 行の JSON |
 
 ## GPU の代役
 

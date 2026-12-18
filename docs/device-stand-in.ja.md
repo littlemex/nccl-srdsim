@@ -33,6 +33,7 @@ CI は `versions.env` が固定する libfabric のリリースでだけ動か�
 | `SRDSIM_DEVICE_LOG` | 無し | オブジェクトを作る、変える、消す verbs の呼び出しと、すべてのフレームを stderr に記録する |
 | `SRDSIM_DEVICE_STATS` | 無し | デバイスの context を閉じるときに 1 行追記する。扱ったフレームの数、同じ QP から同じ宛先への先の操作を追い越したフレームの数、順番を入れ替えて選んだ塊の数、GPU の代役のメモリから読んだバイト数 (`gpu_out`) とそこへ置いたバイト数 (`gpu_in`) |
 | `SRDSIM_DEVICE_TRACE` | 無し | `tools/trace_check.py` がデバイスのモデルと照らし合わせる軌跡を書き出す |
+| `SRDSIM_DEVICE_EVENTS` | 無し | `tools/device_monitor.py` がデバイスの約束を確かめるイベントの記録を追記する |
 
 `profiles/` にある機種のデバイスを、その機種のアドレスと名前に置く値は、`tools/hwloc_xml.py --device-pci PROFILE` と `--device-names PROFILE` で得られる。
 
@@ -68,6 +69,7 @@ CI は `versions.env` が固定する libfabric のリリースでだけ動か�
 | `ci/device_order.sh`: `srd` での 1 MiB の write | 代役のカウンターが塊を入れ替えて選んだと示す中で、1 MiB の write が `-v` の確認を通る | 各塊を「順番どおりなら次が来る場所」に置く相手側は、`srd` では失敗し、`inorder` では通る |
 | `ci/device_trace.sh`: 軌跡の検査 (`tools/trace_check.py`) | send と write について代役が起こした出来事の順番が `models/device/SrdDevice.tla` の振る舞いであり、確かめた操作がすべて完了まで届いている | write 1 つの ack を最後の place より前に動かした軌跡と、write を早く ack する代役は、ack の所で拒否される |
 | `ci/device_ack.sh`: `tests/device/ack_first.c` | 受け手の CQ に receive の完了が届くのが遅くても、send は完了する。デバイスはメッセージを置いた時点で、receive の完了を入れる前に ack を返すので、完了を入れたことで起きたスレッドが ack を止めることはない | ack を完了の後ろに並べる代役は失敗する |
+| `ci/device_monitor.sh`: `tests/device/msg_order.c` と `tests/device/destroy_queued.c` に `tools/device_monitor.py` | 代役が `SRDSIM_DEVICE_EVENTS` に書くイベントの記録で、デバイスの約束を確かめる。受け付けた操作はどれもちょうど 1 回で終わる (完了するか、理由を書いて捨てる)。受け手は receive の完了を入れる前に ack を返す。QP を壊した後に、その QP で完了するものは無い。`destroy_queued` は受け手を止めるので、壊すときには必ず書き込みがキューに残っており、monitor はそれが起きたことを求める | 完了の後に ack を返す代役、壊すときにキューの書き込みを捨てる代役、空の記録は、どれも毎回失敗する |
 | `ci/device_isolation.sh` | 別のユーザーとして動かした client は、このユーザーの QP のディレクトリを使えず、転送は終わらない。パスワード無しの sudo があるときだけ動く | |
 | `ci/nixl_topology.sh` | `versions.env` が挙げる NIXL のコミットで、`profiles/` の機種の配置の上で NIXL が GPU ごとに選ぶ EFA デバイスと、rail manager が作る rail を、libfabric が NIXL のヒントに対して出すものと突き合わせる。ここでは NIXL を通るデータは動かない | EFA デバイスの NUMA ノードを入れ替えると、選び方もそれに従わなければならない |
 | `ci/models.sh` | デバイスのモデルで、禁止の不変条件が成り立ち、許可の証人に到達できる。プロバイダの並べ替えバッファのモデルが、順番どおりに渡し、取り残しを出さない | 守りを 1 つずつわざと外すと、それが守る性質だけを確かめたときにその性質が破れる |

@@ -251,6 +251,9 @@ void tx_append(struct sd_context *ctx, struct sd_op *op)
 
 		op->next = NULL;
 		op->id = ++ag->next_op_id;
+		dev_event("\"ev\":\"accept\",\"dev\":%d,\"qpn\":%u,\"op\":%llu,\"kind\":\"%s\"", ctx->device->index,
+			  op->qp->ex.qp_base.qp_num, (unsigned long long)op->id,
+			  op->kind == SD_OP_SEND ? "send" : op->kind == SD_OP_WRITE ? "write" : "read");
 		if (op->has_ah)
 			trace("post %d:%u %d:%u %llu %s %llu %d", ctx->device->index, op->qp->ex.qp_base.qp_num,
 			      op->dst_dev, op->dst_qpn, (unsigned long long)op->id,
@@ -263,6 +266,19 @@ void tx_append(struct sd_context *ctx, struct sd_op *op)
 		tx_push(ag, t);
 		op = next;
 	}
+}
+
+/* The event of op's end (SRDSIM_DEVICE_EVENTS): with its completion (why NULL), or dropped without one, for why. */
+static void op_end(const struct sd_op *op, const char *why, enum sd_status st)
+{
+	int dev = sd_ctx(op->qp->ex.qp_base.context)->device->index;
+
+	if (why)
+		dev_event("\"ev\":\"end\",\"dev\":%d,\"qpn\":%u,\"op\":%llu,\"how\":\"dropped\",\"why\":\"%s\"", dev,
+			  op->qp->ex.qp_base.qp_num, (unsigned long long)op->id, why);
+	else
+		dev_event("\"ev\":\"end\",\"dev\":%d,\"qpn\":%u,\"op\":%llu,\"how\":\"completed\",\"st\":%d", dev,
+			  op->qp->ex.qp_base.qp_num, (unsigned long long)op->id, (int)st);
 }
 
 static void complete_op(struct sd_op *op, enum sd_status st)
@@ -278,14 +294,19 @@ static void complete_op(struct sd_op *op, enum sd_status st)
 	};
 
 	if (op->orphaned) {
+		op_end(op, "qp destroyed", st);
 		free_op(op);
 		return;
 	}
 	/* traced only once the provider can read it: an overrun CQ loses the completion, and the trace with it */
-	if (cq_push(op->qp->ex.qp_base.send_cq, &e) && op->has_ah)
-		trace("tx %d:%u %d:%u %llu %d", sd_ctx(op->qp->ex.qp_base.context)->device->index,
-		      op->qp->ex.qp_base.qp_num, op->dst_dev, op->dst_qpn,
-		      (unsigned long long)op->id, st);
+	if (cq_push(op->qp->ex.qp_base.send_cq, &e)) {
+		op_end(op, NULL, st);
+		if (op->has_ah)
+			trace("tx %d:%u %d:%u %llu %d", sd_ctx(op->qp->ex.qp_base.context)->device->index,
+			      op->qp->ex.qp_base.qp_num, op->dst_dev, op->dst_qpn, (unsigned long long)op->id, st);
+	} else {
+		op_end(op, "send CQ overrun", st);
+	}
 	op->qp->sq_outstanding--;
 	free_op(op);
 }
@@ -296,6 +317,8 @@ static void frame_init(struct sd_frame *f, struct sd_context *ctx, struct sd_qp 
 static ssize_t recv_frame(int fd, void *buf, size_t len);
 static void handle(struct sd_context *ctx, struct sd_qp *qp, struct sd_frame *f, size_t size);
 static int pump_reply(struct sd_context *ctx, struct sd_tx *t);
+static void ack_event(struct sd_context *ctx, struct sd_qp *from, uint32_t src_dev, uint32_t src_qpn, uint64_t op_id,
+		      bool deferred);
 static int pump_op(struct sd_context *ctx, struct sd_op *op);
 
 /* The operations a QP being destroyed has refused, so that each requester is told once. */
@@ -344,6 +367,16 @@ void tx_forget_qp(struct sd_context *ctx, struct sd_qp *qp)
 	struct sd_rxw **w = &ag->rxw;
 	ssize_t got;
 
+	if (dev_events_on()) {
+		/* How many of the QP's ops have not left the device: the witness that a destroy met queued work. */
+		unsigned queued = 0;
+
+		for (struct sd_tx *x = ag->tx; x; x = x->next)
+			queued += x->from == qp && x->kind == SD_TX_OP && x->op;
+		dev_event("\"ev\":\"destroy\",\"dev\":%d,\"qpn\":%u,\"queued\":%u", ctx->device->index,
+			  qp->ex.qp_base.qp_num, queued);
+	}
+
 	/*
 	 * Frames already queued on the socket had reached the device, which takes a packet as it arrives: they
 	 * are handled as the agent would have, and the answers they make are sent now, while the socket is open.
@@ -370,6 +403,15 @@ void tx_forget_qp(struct sd_context *ctx, struct sd_qp *qp)
 		bool gave_up = false;
 
 		clock_gettime(CLOCK_MONOTONIC, &start);
+#ifdef SD_MUTATION_DROP_ON_DESTROY
+		/* Wrong on purpose, for ci/device_monitor.sh's control: the ops still queued are thrown away, unsent
+		 * and unaccounted for, as the stand-in did before it sent them on at a destroy. */
+		for (struct sd_tx *x = ag->tx; x; x = x->next)
+			if (x->from == qp && x->kind == SD_TX_OP && x->op) {
+				free_op(x->op);
+				x->op = NULL;
+			}
+#endif
 		for (struct sd_tx *x = ag->tx; x; x = x->next)
 			if (x->from == qp && x->kind == SD_TX_OP && x->op) {
 				int r;
@@ -398,8 +440,11 @@ void tx_forget_qp(struct sd_context *ctx, struct sd_qp *qp)
 			struct sd_tx *x = *t;
 
 			*t = x->next;
-			if (x->op)
+			if (x->op) {
+				/* an op a full destination kept from going out before the destroy gave up on it */
+				op_end(x->op, "qp destroyed before it was sent", SD_ST_OK);
 				free_op(x->op);
+			}
 			tx_free(x);
 		} else {
 			t = &(*t)->next;
@@ -441,6 +486,7 @@ void tx_forget_qp(struct sd_context *ctx, struct sd_qp *qp)
 			struct sd_op *x = *o;
 
 			*o = x->next;
+			op_end(x, "qp destroyed", SD_ST_OK);
 			free_op(x);
 		} else {
 			o = &(*o)->next;
@@ -704,6 +750,8 @@ static int pump_reply(struct sd_context *ctx, struct sd_tx *t)
 	st = send_frame(t->from, t->dev, t->dst_qpn, f, sizeof(*f) + n);
 	if (st == EAGAIN)
 		return EAGAIN;
+	if (t->kind == SD_TX_ACK)
+		ack_event(ctx, t->from, (uint32_t)t->dev, t->dst_qpn, t->op_id, false);
 	if (st)
 		return 0;	/* the requester is gone; nothing waits for this answer */
 	if (t->kind == SD_TX_RESP && !t->status) {
@@ -779,6 +827,14 @@ static bool pump(struct sd_context *ctx)
 	return false;
 }
 
+/* The event of an acknowledgement of req leaving from, or, deferred, queued because its destination is full. */
+static void ack_event(struct sd_context *ctx, struct sd_qp *from, uint32_t src_dev, uint32_t src_qpn, uint64_t op_id,
+		      bool deferred)
+{
+	dev_event("\"ev\":\"ack\",\"dev\":%d,\"qpn\":%u,\"from\":\"%u:%u\",\"op\":%llu%s", ctx->device->index,
+		  from->ex.qp_base.qp_num, src_dev, src_qpn, (unsigned long long)op_id, deferred ? ",\"deferred\":true" : "");
+}
+
 static void trace_ack(struct sd_context *ctx, struct sd_qp *from, const struct sd_frame *req, enum sd_status st)
 {
 	trace("ack %u:%u %d:%u %llu %d", req->src_dev, req->src_qpn, ctx->device->index, from->ex.qp_base.qp_num,
@@ -839,6 +895,7 @@ static void ack_now(struct sd_context *ctx, struct sd_qp *from, const struct sd_
 	frame_init(&f, ctx, from, SD_F_ACK, req->src_qpn, req->op_id);
 	f.status = (uint16_t)st;
 	r = send_frame(from, (int)req->src_dev, req->src_qpn, &f, sizeof(f));
+	ack_event(ctx, from, req->src_dev, req->src_qpn, req->op_id, r == EAGAIN);
 	if (r == EAGAIN)
 		queue_answer(ctx, from, req, SD_TX_ACK, st);
 	else if (!r)
@@ -904,7 +961,11 @@ static bool recv_cqe(struct sd_context *ctx, struct sd_qp *qp, const struct sd_f
 #endif
 	sd_gid_of((int)f->src_dev, &e.sgid);
 	e.slid = sd_ahn_of(ctx, qp->ex.qp_base.pd, &e.sgid);
-	return cq_push(qp->ex.qp_base.recv_cq, &e);
+	if (!cq_push(qp->ex.qp_base.recv_cq, &e))
+		return false;
+	dev_event("\"ev\":\"visible\",\"dev\":%d,\"qpn\":%u,\"from\":\"%u:%u\",\"op\":%llu", ctx->device->index,
+		  qp->ex.qp_base.qp_num, f->src_dev, f->src_qpn, (unsigned long long)f->op_id);
+	return true;
 }
 
 static void deliver_send(struct sd_context *ctx, struct sd_qp *qp, const struct sd_frame *f, struct sd_recv *r)
@@ -1336,14 +1397,17 @@ void sd_agent_stop(struct sd_context *ctx)
 		struct sd_tx *t = ag->tx;
 
 		ag->tx = t->next;
-		if (t->op)
+		if (t->op) {
+			op_end(t->op, "context closed", SD_ST_OK);
 			free_op(t->op);
+		}
 		tx_free(t);
 	}
 	while (ag->inflight) {
 		struct sd_op *op = ag->inflight;
 
 		ag->inflight = op->next;
+		op_end(op, "context closed", SD_ST_OK);
 		free_op(op);
 	}
 	while (ag->rxw) {

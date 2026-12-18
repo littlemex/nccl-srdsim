@@ -120,6 +120,7 @@ Read by the device stand-in (`libibverbs.so.1` and `libefa.so.1`, see [its docum
 | `SRDSIM_DEVICE_STATS` | path | unset | Appends one line per device context at close to this file: frames handled, frames that overtook an earlier operation of the same QP to the same destination, chunks drawn out of order, and payload bytes read from (`gpu_out`) and placed into (`gpu_in`) GPU memory of the GPU stand-in |
 | `SRDSIM_DEVICE_DMABUF` | flag | unset | Lets `ibv_reg_dmabuf_mr` register DMA-BUFs of the GPU stand-in; without it, the call fails with `EOPNOTSUPP` |
 | `SRDSIM_DEVICE_TRACE` | flag | unset | Writes the trace `tools/trace_check.py` checks against the device model |
+| `SRDSIM_DEVICE_EVENTS` | path | unset | Appends the event log `tools/device_monitor.py` checks the device contract on: one JSON object per line for each operation accepted, ended, acknowledged and made visible, and each QP destroyed |
 
 ## GPU stand-in
 
