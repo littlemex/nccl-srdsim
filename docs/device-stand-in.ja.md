@@ -33,6 +33,7 @@ CI は `versions.env` が固定する libfabric のリリースでだけ動か�
 | `SRDSIM_DEVICE_LOG` | 無し | オブジェクトを作る、変える、消す verbs の呼び出しと、すべてのフレームを stderr に記録する |
 | `SRDSIM_DEVICE_STATS` | 無し | デバイスの context を閉じるときに 1 行追記する。扱ったフレームの数、同じ QP から同じ宛先への先の操作を追い越したフレームの数、順番を入れ替えて選んだ塊の数、GPU の代役のメモリから読んだバイト数 (`gpu_out`) とそこへ置いたバイト数 (`gpu_in`) |
 | `SRDSIM_DEVICE_TRACE` | 無し | `tools/trace_check.py` がデバイスのモデルと照らし合わせる軌跡を書き出す |
+| `SRDSIM_DEVICE_EVENTS` | 無し | `tools/device_monitor.py` がデバイスの約束を確かめるイベントの記録を追記する |
 
 `profiles/` にある機種のデバイスを、その機種のアドレスと名前に置く値は、`tools/hwloc_xml.py --device-pci PROFILE` と `--device-names PROFILE` で得られる。
 

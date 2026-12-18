@@ -33,6 +33,7 @@ CI runs it under the libfabric release `versions.env` pins, and only that one.
 | `SRDSIM_DEVICE_LOG` | unset | Log the verbs calls that create, change or destroy objects, and every frame, to stderr |
 | `SRDSIM_DEVICE_STATS` | unset | Append one line per device context at close: frames handled, frames that overtook an earlier operation of the same QP to the same destination, chunks drawn out of order, and payload bytes read from (`gpu_out`) and placed into (`gpu_in`) GPU memory of the GPU stand-in |
 | `SRDSIM_DEVICE_TRACE` | unset | Write the trace that `tools/trace_check.py` checks against the device model |
+| `SRDSIM_DEVICE_EVENTS` | unset | Append the event log that `tools/device_monitor.py` checks the device contract on |
 
 `tools/hwloc_xml.py --device-pci PROFILE` and `--device-names PROFILE` give the values that put the devices of a machine in `profiles/` at that machine's addresses and names.
 
