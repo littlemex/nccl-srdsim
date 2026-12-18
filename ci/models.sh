@@ -7,6 +7,10 @@
 # violate the property each break should, checked alone so that no other property can take the credit: a
 # property that a broken model still satisfies checks nothing.
 #
+# A directory with one MC_*.tla needs nothing more. A directory with several (several base modules sharing it,
+# such as models/device/'s SrdDevice and SrdDeviceDestroy) names its module on each .cfg's second line,
+# "\* module: MC_Name"; every .cfg in such a directory must have one, or module lookup is ambiguous.
+#
 #   ci/models.sh [CACHE_DIR]
 #
 # tla2tools.jar is fetched once into CACHE_DIR (default ~/.cache/srdsim) at the version and checksum
@@ -15,14 +19,28 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 JAR=$("$ROOT/ci/tla2tools.sh" "${1:-$HOME/.cache/srdsim}")
 fail=0
+# cfg_module DIR CFG: the MC_*.tla module (without .tla) that CFG is checked against, from its own
+# "\* module: " second line, or DIR's single MC_*.tla when it does not have one and there is only one to pick:
+# with several and no "\* module: " line, which one CFG means is ambiguous, and this fails rather than guessing.
+cfg_module() {
+    local dir=$1 cfg=$2 named; local -a mcs
+    named=$(sed -n '2s/^\\\* module: //p' "$cfg")
+    if [ -z "$named" ]; then
+        mcs=("$dir"/MC_*.tla)
+        [ "${#mcs[@]}" -eq 1 ] || { echo "$cfg: ${#mcs[@]} MC_*.tla in $dir; its second line must be '\\* module: MC_Name'" >&2; return 1; }
+        named=$(basename "${mcs[0]}" .tla)
+    fi
+    [ -f "$dir/$named.tla" ] || { echo "$cfg: no $dir/$named.tla" >&2; return 1; }
+    echo "$named"
+}
 for cfg in "$ROOT"/models/*/*.cfg; do
     dir=$(dirname "$cfg")
     expect=$(sed -n '1s/^\\\* expect: //p' "$cfg")
     case "$expect" in holds|violated) ;; *) echo "$cfg: the first line must be '\\* expect: holds' or '\\* expect: violated'"; fail=1; continue ;; esac
-    module=$(ls "$dir"/MC_*.tla)
+    module=$(cfg_module "$dir" "$cfg") || { fail=1; continue; }
     log=$(mktemp)
     (cd "$dir" && java -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -workers auto -deadlock -metadir "$(mktemp -d)" \
-        -config "$(basename "$cfg")" "$(basename "$module" .tla)") > "$log" 2>&1 || true
+        -config "$(basename "$cfg")" "$module") > "$log" 2>&1 || true
     invariants=$(sed -n 's/^INVARIANT //p' "$cfg")
     if grep -q 'Model checking completed. No error has been found.' "$log"; then got=holds
     elif [ "$expect" = violated ] && [ "$(wc -w <<< "$invariants")" -eq 1 ] \
@@ -56,7 +74,7 @@ mutate() {
     else
         echo "FAIL $cfg does not check $prop"; fail=1; rm -rf "$tmp"; return
     fi
-    mc=$(basename "$(ls "$tmp"/MC_*.tla)" .tla)
+    mc=$(cfg_module "$ROOT/models/$dir" "$ROOT/models/$dir/$cfg") || { fail=1; rm -rf "$tmp"; return; }
     log="$tmp/log"
     (cd "$tmp" && java -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -workers 1 -deadlock -metadir "$tmp/meta" \
         -config "$cfg" "$mc") > "$log" 2>&1 || true
@@ -73,6 +91,16 @@ mutate device forbids.cfg AckAfterPlaced '/^Ack(o) ==/,/^$/{/AllPlaced(o)/d}' \
     "the target may acknowledge an operation before it took the whole of it in"
 mutate device forbids.cfg EFA_RMA_002 '/^Ack(o) ==/,/^$/{/AllPlaced(o)/d}' \
     "the target may acknowledge an operation before it took the whole of it in, so a later one can land first"
+mutate device destroy.cfg NoSilentDrop 's/^RecordDestroyedOps == TRUE$/RecordDestroyedOps == FALSE/' \
+    "a destroy no longer records the operations it meets, so they vanish with no terminal record at all"
+mutate device destroy.cfg Accounted 's/^RecordDestroyedOps == TRUE$/RecordDestroyedOps == FALSE/' \
+    "the same drop also breaks Accounted's per-state bookkeeping (pending xor terminal)"
+mutate device destroy.cfg Accounted 's/^ClearsPendingOnComplete == TRUE$/ClearsPendingOnComplete == FALSE/' \
+    "a normal completion no longer clears its operation from pending, so it is pending and terminal at once the instant it completes"
+mutate device destroy.cfg OneTerminal 's/^ClearsPendingOnComplete == TRUE$/ClearsPendingOnComplete == FALSE/' \
+    "a normal completion left in pending is later swept into txerr by a destroy too, recording it twice"
+mutate device destroy.cfg OneTerminal 's/THEN pending ELSE/THEN (1..posted) ELSE/' \
+    "a destroy also records every operation that had already completed normally, not only the ones still pending"
 mutate provider small.cfg EFA_MSG_001 's/^        IF id = exp THEN$/        IF TRUE THEN/' \
     "the receiver hands a message up as soon as it arrives"
 mutate provider small.cfg AllDelivered 's/^    IF e % W = 0 THEN/    IF FALSE THEN/' \
