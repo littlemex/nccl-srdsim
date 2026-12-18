@@ -1041,37 +1041,52 @@ private:
     size_t cap_ = 0, len_ = 0;
 };
 
-// Buffers the outboxes have finished with, for the next payload. Bounded, so a burst does not keep its peak
-// in memory for the rest of the run; a buffer that does not fit is freed.
+// Buffers the outboxes have finished with, for the next payload. Sizes are rounded up to a power of two and kept
+// in one free list per size, so that a steady stream of payloads reuses the same buffers and the GIN thread does not
+// allocate (and fault in fresh pages) per placement. Bounded in bytes, so a burst does not keep its peak in memory
+// for the rest of the run; a buffer that does not fit is freed.
 class PayloadPool {
 public:
     static PayloadPool& instance() { static PayloadPool p; return p; }
+    // Bytes of buffers waiting for reuse.
+    size_t held_bytes() { std::lock_guard<std::mutex> g(mu_); return held_; }
     Payload take(size_t n) {
+        const size_t c = klass(n);
         {
             std::lock_guard<std::mutex> g(mu_);
-            for (size_t i = free_.size(); i-- > 0;)
-                if (free_[i].capacity() >= n) {
-                    Payload b = std::move(free_[i]);
-                    free_.erase(free_.begin() + static_cast<long>(i));
-                    held_ -= b.capacity();
-                    b.resize(n);
-                    return b;
-                }
+            auto& f = free_[c];
+            if (not f.empty()) {
+                Payload b = std::move(f.back());
+                f.pop_back();
+                held_ -= b.capacity();
+                b.resize(n);
+                return b;
+            }
         }
-        return Payload(n);
+        Payload b(size_t(1) << (c + kMinShift));
+        b.resize(n);
+        return b;
     }
     void give(Payload&& b) {
         if (not b) return;
+        const size_t c = klass(b.capacity());
+        if ((size_t(1) << (c + kMinShift)) != b.capacity()) return;   // not one of ours: freed
         std::lock_guard<std::mutex> g(mu_);
-        if (free_.size() >= kMaxBuffers or held_ + b.capacity() > kMaxBytes) return;
+        if (held_ + b.capacity() > kMaxBytes) return;
         held_ += b.capacity();
-        free_.push_back(std::move(b));
+        free_[c].push_back(std::move(b));
     }
 private:
-    static constexpr size_t kMaxBuffers = 256;
-    static constexpr size_t kMaxBytes = size_t(256) << 20;
+    static constexpr size_t kMinShift = 12;                 // 4 KiB, the smallest buffer
+    static constexpr size_t kClasses = 40;
+    static constexpr size_t kMaxBytes = size_t(1) << 30;    // 1 GiB kept at most
+    static size_t klass(size_t n) {
+        size_t c = 0;
+        while ((size_t(1) << (c + kMinShift)) < n and c + 1 < kClasses) ++ c;
+        return c;
+    }
     std::mutex mu_;
-    std::vector<Payload> free_;
+    std::vector<Payload> free_[kClasses];
     size_t held_ = 0;
 };
 
