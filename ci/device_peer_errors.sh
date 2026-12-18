@@ -25,8 +25,7 @@ build device-peer-errors ""
 build device-peer-errors-any-sender -DSD_MUTATION_ANY_SENDER
 
 # FABRIC WHAT PEER, then the outcome of the write before the close and of each write after it: ok, or err/prov_errno.
-# Real EFA (libfabric 2.7.0amzn4.0, EFA installer 1.52.0, two processes on one host) gave these.
-# PENDING-HARDWARE: the efa-direct known rows and the efa unknown rows have not been run on real EFA yet.
+# Real EFA gave these (libfabric 2.7.0amzn4.0 from EFA installer 1.52.0, two processes on one host; two hosts gave the same).
 cases=(
     "efa ep known ok 107/9"
     "efa mr known ok 22/7"
