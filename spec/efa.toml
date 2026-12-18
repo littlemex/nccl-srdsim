@@ -263,7 +263,7 @@ statement = "On the efa and efa-direct fabrics, an RMA operation whose remote ke
 scope = { fabric = ["efa", "efa-direct"], operations = ["write", "read"] }
 layer = "efa-provider"
 basis = "read-from-source"
-basis_note = "The device's status for this case is named in efa_errno.h; that the device reports exactly this status for a wrong key is not yet seen on hardware (#81)."
+basis_note = "The device's status for this case is named in efa_errno.h. Seen on hardware for a write to a region its target had deregistered (libfabric 2.7.0amzn4.0, efa fabric): FI_EINVAL with prov_errno 7. A wrong key itself is not yet seen on hardware (#81)."
 sources = [
   { source = "efa_errno", quote = "REMOTE_ERROR_BAD_ADDRESS,	Remote memory registration is invalid, has insufficient access flags or does not match IOVA" },
   { source = "efa_errno", quote = "case EFA_IO_COMP_STATUS_REMOTE_ERROR_BAD_ADDRESS:" },
@@ -279,12 +279,14 @@ statement = "On the efa-direct fabric, and on the efa fabric with FI_OPT_EFA_HOM
 scope = { fabric = ["efa-direct", "efa"], operations = ["write", "read"], when = ["efa-direct, or efa with FI_OPT_EFA_HOMOGENEOUS_PEERS true"] }
 layer = "device"
 basis = "documented"
+basis_note = "Seen on hardware (libfabric 2.7.0amzn4.0): on efa-direct, a write to a live endpoint that had not inserted the initiator completed with FI_ENOTCONN and prov_errno 14, which efa_errno.h names REMOTE_ERROR_UNKNOWN_PEER, \"No valid address handle at remote side (required for RDMA operations)\"."
 sources = [
+  { source = "efa_errno", quote = "REMOTE_ERROR_UNKNOWN_PEER,	No valid address handle at remote side (required for RDMA operations)" },
   { source = "fi_efa", quote = "For the `efa-direct` fabric, the target side of RMA operation must insert the initiator side's address into AV before the RMA operation is kicked off, due to a current device limitation. The same limitation applies to the `efa` fabric when the `FI_OPT_EFA_HOMOGENEOUS_PEERS` option is set as `true`." },
 ]
 checked_by = []
-unchecked = "No test posts RMA to a target that has not inserted the initiator."
-srdsim = { status = "hides-bugs", note = "The target applies RMA from any connected peer, whatever is in its address vector and whatever FI_OPT_EFA_HOMOGENEOUS_PEERS says, so code that forgets the insertion passes here." }
+unchecked = "ci/device_peer_errors.sh checks it on the stand-in against what real EFA returned for tests/device/write_to_closed.c; no test registered with CMake asserts it yet."
+srdsim = { status = "conforms", note = "An RDMA write or read lands only at a target whose PD has an address handle for the sender; otherwise the initiator's operation ends with device status 14, as on hardware. A send needs none. On the efa fabric the provider's handshake creates the handle, so only FI_OPT_EFA_HOMOGENEOUS_PEERS true, which skips the handshake, leaves code that forgets the insertion to fail here." }
 
 [[guarantee]]
 id = "EFA-DIR-001"

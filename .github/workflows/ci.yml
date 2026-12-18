@@ -695,6 +695,9 @@ jobs:
       - name: Device contract monitor
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: ./ci/device_monitor.sh "$WORK"
+      - name: Writes to a closed peer and from an unknown sender, against real EFA
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: ./ci/device_peer_errors.sh "$WORK"
       - name: Isolation between users
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: ./ci/device_isolation.sh "$WORK"
