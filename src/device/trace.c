@@ -80,8 +80,10 @@ void trace(const char *fmt, ...)
  *   end     dev qpn op how [st|why] op ended: how "completed" with device status st, its completion in the
  *                                   send CQ; or how "dropped", for the reason why, with no completion
  *   destroy dev qpn queued          dev:qpn is being destroyed with queued of its ops not yet sent
- *   ack     dev qpn from op [deferred]  the target dev:qpn sent its acknowledgement of op from the QP
- *                                   from; deferred when the destination was full and it is queued instead
+ *   ack     dev qpn from op [st] [deferred]  the target dev:qpn sent its acknowledgement of op from the QP
+ *                                   from; st, when present, is its non-zero device status (an RNR answer,
+ *                                   which did not place op); deferred when the destination was full and it
+ *                                   is queued instead
  *   visible dev qpn from op         the target pushed the receive completion of op from from into its CQ
  */
 static int events_fd = -1;

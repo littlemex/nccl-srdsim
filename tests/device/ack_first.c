@@ -87,6 +87,19 @@ static double wait_one(struct fid_cq *cq, double start, double limit)
 	}
 }
 
+/* Polls both sides in turn until each has one completion, for at most limit ms from start: their times since
+ * start in *sent and *got, -1 for a side that had none. */
+static void both(struct side *a, struct side *b, double start, double limit, double *sent, double *got)
+{
+	*sent = *got = -1;
+	while ((*sent < 0 || *got < 0) && now_ms() - start <= limit) {
+		if (*sent < 0)
+			*sent = wait_one(a->cq, start, now_ms() - start);
+		if (*got < 0)
+			*got = wait_one(b->cq, start, now_ms() - start);
+	}
+}
+
 /* Polls both sides for ms, so that whatever the provider still has to send or take in goes. */
 static void settle(struct side *a, struct side *b, double ms)
 {
@@ -156,9 +169,10 @@ int main(int argc, char **argv)
 			fi_cq_read(a.cq, NULL, 0);
 		CHECK(r);
 		if (round == 1) {
-			/* setting the peers up may need the receiver polled first, so this round waits on both */
-			got = wait_one(b.cq, start, 8 * delay);
-			sent = wait_one(a.cq, start, 8 * delay);
+			/* setting the peers up needs both sides polled: the receiver posts its first receive buffers
+			 * only when it is first polled, so the first message may meet none and be answered with RNR,
+			 * which the sender resends only when it is polled in turn */
+			both(&a, &b, start, 8 * delay, &sent, &got);
 		} else {
 			/* the sender alone: nothing here drives the receiver's side of the provider */
 			sent = wait_one(a.cq, start, 4 * delay);

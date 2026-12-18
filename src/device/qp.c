@@ -424,6 +424,7 @@ static struct ibv_qp *create_qp(struct ibv_context *c, struct ibv_qp_init_attr_e
 	qp->cap = attr->cap;
 	qp->sq_sig_all = attr->sq_sig_all;
 	qp->unsolicited_write_recv = unsolicited;
+	qp->rnr_retry = SD_RNR_RETRY_INFINITE;	/* assumed: until the provider sets IBV_QP_RNR_RETRY */
 	qp->rq_tail = &qp->rq;
 	qp->held_tail = &qp->held;
 	qp->ex.qp_base.context = c;
@@ -568,8 +569,11 @@ EXPORT int ibv_modify_qp(struct ibv_qp *ibqp, struct ibv_qp_attr *attr, int mask
 		qp->qkey = attr->qkey;
 	if (mask & IBV_QP_STATE)
 		ibqp->state = attr->qp_state;
+	if (mask & IBV_QP_RNR_RETRY)
+		qp->rnr_retry = attr->rnr_retry > SD_RNR_RETRY_INFINITE ? SD_RNR_RETRY_INFINITE : attr->rnr_retry;
 	pthread_mutex_unlock(&ctx->lock);
-	dlog("modify_qp qpn %u mask 0x%x state %d qkey 0x%x", ibqp->qp_num, mask, ibqp->state, qp->qkey);
+	dlog("modify_qp qpn %u mask 0x%x state %d qkey 0x%x rnr_retry %u", ibqp->qp_num, mask, ibqp->state, qp->qkey,
+	     qp->rnr_retry);
 	return 0;
 }
 

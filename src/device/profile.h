@@ -41,4 +41,15 @@
  */
 #define SD_EFA_DEVICE_CAPS	0x1fu		/* assumed */
 
+/*
+ * IBV_QP_RNR_RETRY of 7 resends a message that finds no posted receive without limit; below 7 the requester's
+ * send completes with REMOTE_ERROR_RNR (10) once its resends are used up. The stand-in does not resend; it holds
+ * a message from a limited requester for as long as those resends take, SD_RNR_HOLD_US, delivers it if a receive
+ * is posted meanwhile, and answers RNR otherwise. Recorded on p6-b200 (EFA installer 1.52.0, tests/device/
+ * rnr_time.c, #81): after the first send to a peer, the send completes with RNR in a median of 0.084 to 0.113 ms
+ * for rnr_retry 0 to 6, growing by about 5 us per resend, so the hold does not depend on rnr_retry here.
+ */
+#define SD_RNR_RETRY_INFINITE	7
+#define SD_RNR_HOLD_US		80
+
 #endif
