@@ -2025,9 +2025,9 @@ bool read_device(void* host, const void* src, size_t bytes) {
 #endif
 
 // `staged`: a placement's device source already read into host memory by this call (`stage_device_sources`), or
-// null to read it here.
+// null or empty to read it here. It is handed to the outbox whole, not copied.
 bool send_unit(CollComm* cc, const srdsim::Unit& u, [[maybe_unused]] RmaCtx* owner,
-               [[maybe_unused]] const void* staged = nullptr) {
+               [[maybe_unused]] srdsim::Payload* staged = nullptr) {
 #ifdef SRDSIM_WITH_CUDA
     // Asynchronous only with a reserved pool; without one, the synchronous path below stages as before.
     if (delivery_async() and g_pinned.reserved()) return send_unit_async(u, owner);
@@ -2050,9 +2050,21 @@ bool send_unit(CollComm* cc, const srdsim::Unit& u, [[maybe_unused]] RmaCtx* own
         // inside the branch would be freed before the bytes were written -- the fallback path would
         // send freed memory, which is worse than the deadlock it exists to avoid.
         std::vector<char> pageable;
-        if (u.src_is_device and staged != nullptr) {
-            src = staged;
-            if (snapshot_source()) apply_snapshot(owner, u, const_cast<void*>(staged));
+        // A source read into a buffer of the transport's pool, which the outbox then takes without a copy.
+        srdsim::Payload own;
+        if (u.src_is_device and staged != nullptr and *staged) {
+            own = std::move(*staged);
+        }
+#ifdef SRDSIM_WITH_GDRCOPY
+        else if (u.src_is_device) {
+            srdsim::Payload b = srdsim::PayloadPool::instance().take(u.bytes);
+            if (g_gdr.read(b.data(), u.src, u.bytes)) own = std::move(b);
+            else srdsim::PayloadPool::instance().give(std::move(b));
+        }
+#endif
+        if (own) {
+            src = own.data();
+            if (snapshot_source()) apply_snapshot(owner, u, own.data());
         } else if (u.src_is_device) {
             // The sending side needs a context for exactly the same reason the receiving side does:
             // this runs on an NCCL proxy thread, which has none of its own. Without it every copy
@@ -2108,6 +2120,15 @@ bool send_unit(CollComm* cc, const srdsim::Unit& u, [[maybe_unused]] RmaCtx* own
 #endif
         Mark wire_mark("send_unit: writing a placement to the wire");
         probe_records(static_cast<const char*>(src), u.bytes, "sender, on the wire", u.peer, u.op_id);
+#ifdef SRDSIM_WITH_CUDA
+        if (own) {
+            if (u.is_get_response)
+                return cc->links.send_placement(u.peer, u.window, u.window_offset, std::move(own),
+                                                 u.get_response_token, srdsim::WireKind::GetResponse, /*reserved=*/true);
+            return cc->links.send_placement(u.peer, u.window, u.window_offset, std::move(own), u.op_id,
+                                            srdsim::WireKind::Placement, /*reserved=*/true);
+        }
+#endif
         if (u.is_get_response)
             return cc->links.send_placement(u.peer, u.window, u.window_offset, src, u.bytes,
                                              u.get_response_token, srdsim::WireKind::GetResponse, /*reserved=*/true);
@@ -4299,7 +4320,7 @@ void release_reservation(CollComm* cc, const srdsim::Unit& u) {
     cc->links.unreserve(u.peer, sizeof(srdsim::WireHeader) + (u.kind == srdsim::Unit::Kind::Placement ? u.bytes : 0));
 }
 
-bool send_unit(CollComm* cc, const srdsim::Unit& u, RmaCtx* owner, const void* staged);
+bool send_unit(CollComm* cc, const srdsim::Unit& u, RmaCtx* owner, srdsim::Payload* staged);
 
 // Whether this communicator holds units back at all: a delay, a burst, a signal lag or a frozen link is set.
 bool parks(const CollComm* cc) {
@@ -4481,32 +4502,27 @@ size_t release_bytes_per_call() {
 // reads it when it is sent, as a parked unit's source is read then; so is a unit whose read failed, which then
 // takes the path it always took.
 void stage_device_sources(const std::vector<srdsim::Unit>& batch, const std::vector<RmaCtx*>& owners,
-                          std::vector<const void*>* staged) {
+                          std::vector<srdsim::Payload>* staged) {
     if (ParallelReads::threads() <= 1 or not g_gdr.ready()) return;
-    constexpr size_t kAlign = 64;
     std::vector<size_t> pick;
-    size_t total = 0;
     for (size_t i = 0; i < batch.size(); ++ i) {
         const srdsim::Unit& u = batch[i];
         if (u.kind != srdsim::Unit::Kind::Placement or not u.src_is_device or u.bytes == 0) continue;
         if (CollComm* oc = owners[i]->coll; oc and parks(oc)) continue;
         pick.push_back(i);
-        total += (u.bytes + kAlign - 1) & ~(kAlign - 1);
     }
     if (pick.size() < 2) return;
-    // Grows to the largest call seen and is kept: the next call reuses it, and nothing here is pinned.
-    static thread_local std::vector<char> arena;
-    if (arena.size() < total + kAlign) arena.resize(total + kAlign);
-    char* at = reinterpret_cast<char*>((reinterpret_cast<uintptr_t>(arena.data()) + kAlign - 1) & ~(kAlign - 1));
+    // Each source is read into its own buffer of the transport's pool, which the outbox later takes whole: the
+    // bytes are copied once, out of the mapping, and not again into the outbox.
     std::vector<ParallelReads::Job> jobs;
     jobs.reserve(pick.size());
     for (size_t i : pick) {
-        jobs.push_back({at, batch[i].src, batch[i].bytes, false});
-        at += (batch[i].bytes + kAlign - 1) & ~(kAlign - 1);
+        (*staged)[i] = srdsim::PayloadPool::instance().take(batch[i].bytes);
+        jobs.push_back({(*staged)[i].data(), batch[i].src, batch[i].bytes, false});
     }
     g_reads.run(jobs);
     for (size_t k = 0; k < pick.size(); ++ k)
-        if (jobs[k].ok) (*staged)[pick[k]] = jobs[k].dst;
+        if (not jobs[k].ok) srdsim::PayloadPool::instance().give(std::move((*staged)[pick[k]]));
 }
 #endif
 
@@ -4656,7 +4672,7 @@ ncclResult_t srdsim_progress(void* rmaCtx) {
     // reported as a failed send, as each would have been had it been pushed at once.
     std::vector<bool> noted(batch.size(), false);
     std::vector<std::pair<srdsim::SendLinks*, int>> broken;
-    std::vector<const void*> staged(batch.size(), nullptr);
+    std::vector<srdsim::Payload> staged(batch.size());
 #ifdef SRDSIM_WITH_GDRCOPY
     stage_device_sources(batch, owners, &staged);
 #endif
@@ -4684,7 +4700,7 @@ ncclResult_t srdsim_progress(void* rmaCtx) {
             }
             if (CollComm* oc = owners[i]->coll; oc and parks(oc) and park_if_delayed(oc, u, owners[i]))
                 continue;   // sent by a later call, once due
-            if (send_unit(owners[i]->coll, u, owners[i], staged[i])) {
+            if (send_unit(owners[i]->coll, u, owners[i], &staged[i])) {
                 if (owners[i]->coll) note_sent_for_freeze(owners[i]->coll, u.peer);
                 continue;
             }
@@ -4695,6 +4711,8 @@ ncclResult_t srdsim_progress(void* rmaCtx) {
         }
         broken = defer.finish();
     }
+    // Sources staged for units that were held back instead of sent.
+    for (srdsim::Payload& b : staged) srdsim::PayloadPool::instance().give(std::move(b));
     for (const auto& b : broken)
         for (size_t i = 0; i < batch.size(); ++ i)
             if (not noted[i] and &owners[i]->coll->links == b.first and batch[i].peer == b.second) {
