@@ -138,6 +138,10 @@ EXPORT void **__cudaRegisterFatBinary(void *fatCubin)
 
 			while (n < SG_MAX_MODULES && a[n])
 				n++;
+			if (n == SG_MAX_MODULES && a[n])
+				fprintf(stderr, "srdsim gpu: __cudaRegisterFatBinary: more than %u relocatable fatbinaries; "
+					"the array is taken as malformed and only the first %u are recorded\n",
+					SG_MAX_MODULES, SG_MAX_MODULES);
 			r->modules = calloc(n ? n : 1, sizeof(*r->modules));
 			r->module_size = calloc(n ? n : 1, sizeof(*r->module_size));
 			if (!r->modules || !r->module_size)
@@ -154,10 +158,10 @@ EXPORT void **__cudaRegisterFatBinary(void *fatCubin)
 	}
 	memcpy(&regs[nregs], r, sizeof(*r));
 	free(r);
-	r = &regs[nregs++];
+	n = ++nregs;
 	pthread_mutex_unlock(&mu);
-	/* The handle is the registration's index, stable when the array grows. */
-	return (void **)(uintptr_t)(r->index + 1);
+	/* The handle is the registration's index plus one, stable when the array grows. */
+	return (void **)(uintptr_t)n;
 }
 
 /* The registration a handle names; called with mu held. */
@@ -305,8 +309,16 @@ EXPORT char __cudaInitModule(void **h)
 EXPORT int __cudaLaunchKernel(void *kernel, struct sg_dim3 grid, struct sg_dim3 block, void **args, size_t shmem,
 			      void *stream)
 {
-	(void)kernel; (void)grid; (void)block; (void)args; (void)shmem; (void)stream;
-	fprintf(stderr, "srdsim gpu: __cudaLaunchKernel: running a kernel needs the execution engine, not loaded\n");
+	uintptr_t token = (uintptr_t)kernel - 1, r = token >> 20, f = token & ((1u << 20) - 1);
+	const char *name = "an unregistered kernel";
+
+	(void)grid; (void)block; (void)args; (void)shmem; (void)stream;
+	pthread_mutex_lock(&mu);
+	if (kernel && r < nregs && f < regs[r].nfunctions)
+		name = regs[r].functions[f];
+	fprintf(stderr, "srdsim gpu: __cudaLaunchKernel %s: running a kernel needs the execution engine, not loaded\n",
+		name);
+	pthread_mutex_unlock(&mu);
 	sg_rt_set_last_error(SG_ERROR_NOT_SUPPORTED);
 	return SG_ERROR_NOT_SUPPORTED;
 }

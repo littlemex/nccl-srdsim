@@ -1,3 +1,4 @@
+modules 129 arch 120 version 9.5 target sm_120 symbols 2914 defined 1833 entry 59 func 1473 global 1130 shared 252 const 0 local 0
 closure functions 3 variables 6 instructions 8978 forms 154 direct-calls 1 indirect-calls 1 table-entries 673 table-kept 2 builtins 1 unresolved 0
 function entry module 35 _Z32ncclDevKernel_AllReduce_f32_RING24ncclDevKernelArgsStorageILm4096EE
 function func module 35 _Z37ncclDevFunc_AllReduce_Sum_f32_RING_LLv
@@ -167,3 +168,4 @@ special %globaltimer
 special %ntid.x
 special %tid.x
 builtin __assertfail
+every-table-function closure functions 674 variables 879 instructions 4642405 forms 286 direct-calls 820 indirect-calls 1 table-entries 673 table-kept 673 builtins 1 unresolved 0

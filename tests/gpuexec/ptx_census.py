@@ -17,6 +17,7 @@ import sys
 
 HEAD = re.compile(r"^[ \t]*(?:\.(?:visible|weak|extern)[ \t]+)?\.(entry|func)\b", re.M)
 LABEL = re.compile(r"^[ \t\n]*[A-Za-z_$%][\w$]*[ \t]*:(?!:)")
+BRACE = re.compile(r"[{}]")
 GUARD = re.compile(r"^@!?%?[\w$]+\s+")
 
 
@@ -45,11 +46,11 @@ def bodies(text):
         if text[i] == ";":
             continue
         start, depth = i + 1, 1
-        i += 1
-        while depth:
-            depth += {"{": 1, "}": -1}.get(text[i], 0)
-            i += 1
-        out[name] = text[start:i - 1]
+        for b in BRACE.finditer(text, start):
+            depth += 1 if b.group() == "{" else -1
+            if not depth:
+                break
+        out[name] = text[start:b.start()]
     return out
 
 

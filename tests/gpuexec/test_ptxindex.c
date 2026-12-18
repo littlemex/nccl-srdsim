@@ -82,7 +82,10 @@ static const char *D =
 	".visible .func kept2()\n{\n\tret;\n}\n"
 	".visible .func kept3()\n{\n\tret;\n}\n"
 	".visible .func h()\n{\n\t.reg .b64 %rd<2>;\nFtgt: .calltargets kept2;\n\tcall %rd1, (), Ftgt;\n\tret;\n}\n"
-	".visible .func i()\n{\n\t.global .align 8 .u64 tab[1] = {generic(kept3)};\n\tret;\n}\n"
+	".visible .func i()\n{\n\t.global .align 8 .u64 tab[2] = {generic(kept3), generic};\n\tret;\n}\n"
+	".visible .global .align 4 .u32 generic;\n.visible .global .align 4 .u32 mask;\n"
+	".visible .global .align 8 .u64 refs[2] = {generic(mask), generic};\n"
+	".visible .func j()\n{\n\t.reg .b64 %rd<2>;\n\tld.global.u64 %rd1, [refs];\n\tret;\n}\n"
 	".visible .func g()\n{\n\t.maxnreg 4;\n\tret;\n}\n";
 static const char *E_ =
 	".version 9.0\n.target sm_90\n.address_size 64\n"
@@ -230,9 +233,17 @@ int main(void)
 				       "a body declaration's initializer names what it uses; its own name is the body's");
 				gx_closure_free(&c);
 			}
+			root = gx_ptx_resolve(ix, 0, "j", 1);
+			expect(root >= 0 && !gx_ptx_closure(ix, &root, 1, NULL, NULL, NULL, &c, &why), "j's closure");
+			if (root >= 0 && c.nfuncs) {
+				expect(reached(ix, &c, "mask", 0) && reached(ix, &c, "generic", 0) && c.nunresolved == 0,
+				       "in an initializer, generic is an operator only before '(': variables named mask "
+				       "and generic are followed");
+				gx_closure_free(&c);
+			}
 			root = gx_ptx_resolve(ix, 0, "g", 1);
 			expect(root >= 0 && gx_ptx_closure(ix, &root, 1, NULL, NULL, NULL, &c, &why) &&
-			       strstr(why, "does not know") && strstr(why, "line 27") && strstr(why, ".maxnreg"),
+			       strstr(why, "does not know") && strstr(why, "line 36") && strstr(why, ".maxnreg"),
 			       "a directive a body may not hold is refused with its line, not skipped");
 			gx_ptx_index_free(ix);
 		}

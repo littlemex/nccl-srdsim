@@ -222,10 +222,14 @@ static void declare(const char *name, size_t n, void *arg)
 	bag_add(arg, name, n, 1);
 }
 
-/* The operators of an initializer (generic(f), mask(v, n)), which are not names. */
+/* generic(f), the one operator an initializer applies to a name: the word generic directly before '('. */
 static int init_operator(const struct gx_lex *l)
 {
-	return gx_is(l, "generic") || gx_is(l, "mask");
+	size_t p = l->at + l->n;
+
+	while (p < l->end && (l->s[p] == ' ' || l->s[p] == '\t' || l->s[p] == '\n' || l->s[p] == '\r'))
+		p++;
+	return gx_is(l, "generic") && p < l->end && l->s[p] == '(';
 }
 
 /*

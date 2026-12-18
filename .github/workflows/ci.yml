@@ -444,7 +444,8 @@ jobs:
           lib=$(find "$RUNNER_TEMP/w/x" -name 'libnccl.so*' -type f | head -1)
           make -s -C src/gpuexec OUT="$RUNNER_TEMP/asan" CFLAGS="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all" all "$RUNNER_TEMP/asan/test-ptxindex"
           "$RUNNER_TEMP/asan/test-ptxindex"
-          "$RUNNER_TEMP/asan/gx-index" -e ncclDevKernel_AllReduce_f32_RING -t ncclDevFuncTable -f . "$lib" | head -1
+          "$RUNNER_TEMP/asan/gx-index" -e ncclDevKernel_AllReduce_f32_RING -t ncclDevFuncTable -f . "$lib" > "$RUNNER_TEMP/asan.all"
+          grep '^closure ' "$RUNNER_TEMP/asan.all"
           NCCL_CENSUS="tests/gpuexec/census/nccl-cu13-$NCCL_WHEEL.txt" \
             tests/gpuexec/index_check.sh "$RUNNER_TEMP/gi" "/usr/local/cuda-${CUDA_PKG/-/.}/include" "$lib"
 

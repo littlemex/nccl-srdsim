@@ -24,8 +24,9 @@
 #
 # Needs nvcc, cuobjdump, objcopy, python3, sha256sum and the headers of liblz4 and libzstd.
 # NCCL_ENTRY and NCCL_FUNCS (an extended regular expression) select the closure checked in each LIBRARY;
-# NCCL_CENSUS, when set, is the expected closure of the first LIBRARY (its closure, function, variable, form,
-# special and builtin lines), and WORKDIR/<library>.census is what was found.
+# NCCL_CENSUS, when set, is the expected census of the first LIBRARY: its index summary (the modules line), the
+# closure kept to NCCL_FUNCS (closure, function, variable, form, special and builtin lines) and the closure line
+# of every table function; WORKDIR/<library>.census is what was found.
 set -euo pipefail
 W=${1:?usage: index_check.sh WORKDIR CUDA_INCLUDE [LIBRARY...]}; CUDA_INCLUDE=${2:?}; shift 2
 NCCL_ENTRY=${NCCL_ENTRY:-ncclDevKernel_AllReduce_f32_RING}
@@ -135,8 +136,8 @@ elif SRDSIM_GPU_REGISTRATIONS="$W/prog.reg" LD_LIBRARY_PATH="$W/gpu" "$W/prog" >
         fail "prog: the registration and the file disagree"; cat "$W/prog.reg" "$W/prog.modules"
     fi
     if grep -qx 'launch cudaErrorNotSupported' "$W/prog.stdout" &&
-       grep -q '__cudaLaunchKernel: running a kernel needs the execution engine' "$W/prog.stderr"; then
-        pass "prog: its launch is refused by name, and cudaGetLastError returns cudaErrorNotSupported once"
+       grep -q '__cudaLaunchKernel _Z4kernPii: running a kernel needs the execution engine' "$W/prog.stderr"; then
+        pass "prog: its launch is refused, naming the kernel, and cudaGetLastError returns cudaErrorNotSupported once"
     else
         fail "prog: the launch was not refused as expected"; cat "$W/prog.stdout" "$W/prog.stderr"
     fi
@@ -158,7 +159,16 @@ for lib in "$@"; do
         fail "$t: closure of $NCCL_ENTRY (exit $rc)"; head -3 "$W/$t.closure"; head -20 "$W/$t.err"
     fi
     same_census "$t" "$W/$t.ours" "$W/$t.closure"
-    census_of "$W/$t.closure" > "$W/$t.census"
+    rc=0; "$GX" -e "$NCCL_ENTRY" -t ncclDevFuncTable -f . "$lib" > "$W/$t.all" 2> "$W/$t.allerr" || rc=$?
+    if [ "$rc" -eq 0 ] && grep -q '^closure .* unresolved 0$' "$W/$t.all"; then
+        pass "$t: every function of the table: $(grep '^closure ' "$W/$t.all")"
+    else
+        fail "$t: every function of the table (exit $rc)"; head -20 "$W/$t.allerr"
+    fi
+    same_census "$t, every function of the table" "$W/$t.ours" "$W/$t.all"
+    # The pinned census: the index's summary, the closure kept to NCCL_FUNCS in full, and the summary of the
+    # closure of every table function.
+    { head -1 "$W/$t.closure"; census_of "$W/$t.closure"; grep '^closure ' "$W/$t.all" | sed 's/^/every-table-function /'; } > "$W/$t.census"
     if [ "$first" = 1 ] && [ -n "${NCCL_CENSUS:-}" ]; then
         if cmp -s "$NCCL_CENSUS" "$W/$t.census"; then
             pass "$t: the closure and census equal $(basename "$NCCL_CENSUS")"
@@ -167,12 +177,6 @@ for lib in "$@"; do
         fi
     fi
     first=0
-    rc=0; "$GX" -e "$NCCL_ENTRY" -t ncclDevFuncTable -f . "$lib" > "$W/$t.all" 2> "$W/$t.allerr" || rc=$?
-    if [ "$rc" -eq 0 ] && grep -q '^closure .* unresolved 0$' "$W/$t.all"; then
-        pass "$t: every function of the table: $(grep '^closure ' "$W/$t.all")"
-    else
-        fail "$t: every function of the table (exit $rc)"; head -20 "$W/$t.allerr"
-    fi
 done
 
 # 5. Controls.
