@@ -779,15 +779,18 @@ static bool pump(struct sd_context *ctx)
 	return false;
 }
 
-/* Queues an answer to req: an acknowledgement, or for a read that may go ahead, the memory it names. */
-static void reply(struct sd_context *ctx, struct sd_qp *from, const struct sd_frame *req, enum sd_tx_kind kind,
-		  enum sd_status st)
+static void trace_ack(struct sd_context *ctx, struct sd_qp *from, const struct sd_frame *req, enum sd_status st)
+{
+	trace("ack %u:%u %d:%u %llu %d", req->src_dev, req->src_qpn, ctx->device->index, from->ex.qp_base.qp_num,
+	      (unsigned long long)req->op_id, st);
+}
+
+/* Queues an answer to req, as reply() does, without tracing it. */
+static void queue_answer(struct sd_context *ctx, struct sd_qp *from, const struct sd_frame *req,
+			 enum sd_tx_kind kind, enum sd_status st)
 {
 	struct sd_tx *t = xcalloc(1, sizeof(*t));
 
-	if (kind == SD_TX_ACK)
-		trace("ack %u:%u %d:%u %llu %d", req->src_dev, req->src_qpn, ctx->device->index,
-		      from->ex.qp_base.qp_num, (unsigned long long)req->op_id, st);
 	t->kind = kind;
 	t->from = from;
 	t->dev = (int)req->src_dev;
@@ -801,6 +804,45 @@ static void reply(struct sd_context *ctx, struct sd_qp *from, const struct sd_fr
 		t->chunks = chunks_new(req->total);
 	}
 	tx_push(ctx->agent, t);
+}
+
+/* Queues an answer to req: an acknowledgement, or for a read that may go ahead, the memory it names. */
+static void reply(struct sd_context *ctx, struct sd_qp *from, const struct sd_frame *req, enum sd_tx_kind kind,
+		  enum sd_status st)
+{
+	if (kind == SD_TX_ACK)
+		trace_ack(ctx, from, req, st);
+	queue_answer(ctx, from, req, kind, st);
+}
+
+/*
+ * Acknowledges req at once, where reply() queues the acknowledgement for the end of the agent's turn. A device
+ * acknowledges a packet as it places it, whatever the host is doing; the delivery paths call this before they
+ * push the receive's completion, because pushing it can wake a thread of the process, which then runs in
+ * place of this one, and an acknowledgement queued behind it waits for as long as that thread keeps the CPU.
+ * A requester whose QP goes away in that time never gets its completion. f is a frame of its own, as req is
+ * usually the agent's receive buffer. A destination that is full gets the acknowledgement queued as before.
+ */
+static void ack_now(struct sd_context *ctx, struct sd_qp *from, const struct sd_frame *req, enum sd_status st)
+{
+	struct sd_frame f;
+	int r;
+
+#ifdef SD_MUTATION_ACK_AFTER_COMPLETION
+	/* Wrong on purpose, for ci/device_ack.sh's control: the acknowledgement is queued, as before this function,
+	 * and goes only once the agent's turn ends, after the receive's completion. */
+	reply(ctx, from, req, SD_TX_ACK, st);
+	return;
+#endif
+	/* traced before it is sent, as the requester traces its completion as soon as it has the frame */
+	trace_ack(ctx, from, req, st);
+	frame_init(&f, ctx, from, SD_F_ACK, req->src_qpn, req->op_id);
+	f.status = (uint16_t)st;
+	r = send_frame(from, (int)req->src_dev, req->src_qpn, &f, sizeof(f));
+	if (r == EAGAIN)
+		queue_answer(ctx, from, req, SD_TX_ACK, st);
+	else if (!r)
+		ctx->agent->frames++;
 }
 
 #define SD_FF_WRITE_DONE 2u	/* on a held frame: the write has landed and waits for a receive */
@@ -855,6 +897,11 @@ static bool recv_cqe(struct sd_context *ctx, struct sd_qp *qp, const struct sd_f
 		.src_qp = f->src_qpn,
 	};
 
+#ifdef SD_TEST_SLOW_RECEIVE_COMPLETION
+	/* For ci/device_ack.sh only: pushing the completion takes SD_TEST_SLOW_RECEIVE_COMPLETION ms, as it does
+	 * when the push wakes a thread of the process that then keeps the CPU from the agent. */
+	usleep(SD_TEST_SLOW_RECEIVE_COMPLETION * 1000);
+#endif
 	sd_gid_of((int)f->src_dev, &e.sgid);
 	e.slid = sd_ahn_of(ctx, qp->ex.qp_base.pd, &e.sgid);
 	return cq_push(qp->ex.qp_base.recv_cq, &e);
@@ -868,26 +915,26 @@ static void deliver_send(struct sd_context *ctx, struct sd_qp *qp, const struct 
 	for (i = 0; i < r->nsge; i++)
 		cap += r->sge[i].length;
 	if (f->len > cap) {
+		ack_now(ctx, qp, f, SD_ST_REMOTE_BAD_LENGTH);
 		recv_cqe(ctx, qp, f, r->wr_id, SD_ST_LOCAL_BAD_LENGTH, IBV_WC_RECV, f->len, false);
-		reply(ctx, qp, f, SD_TX_ACK, SD_ST_REMOTE_BAD_LENGTH);
 	} else if (!sge_copy(ctx, qp->ex.qp_base.pd, r->sge, r->nsge, 0, (void *)f->data, f->len, true)) {
+		ack_now(ctx, qp, f, SD_ST_REMOTE_ABORT);	/* assumed */
 		recv_cqe(ctx, qp, f, r->wr_id, SD_ST_LOCAL_INVALID_LKEY, IBV_WC_RECV, f->len, false);
-		reply(ctx, qp, f, SD_TX_ACK, SD_ST_REMOTE_ABORT);	/* assumed */
 	} else {
 		trace("match %u:%u %d:%u %llu", f->src_dev, f->src_qpn, ctx->device->index, qp->ex.qp_base.qp_num,
 		      (unsigned long long)f->op_id);
+		ack_now(ctx, qp, f, SD_ST_OK);
 		recv_cqe(ctx, qp, f, r->wr_id, SD_ST_OK, IBV_WC_RECV, f->len, false);
-		reply(ctx, qp, f, SD_TX_ACK, SD_ST_OK);
 	}
 	free(r);
 }
 
 static void deliver_write_imm(struct sd_context *ctx, struct sd_qp *qp, const struct sd_frame *f, struct sd_recv *r)
 {
+	ack_now(ctx, qp, f, SD_ST_OK);
 	if (recv_cqe(ctx, qp, f, r ? r->wr_id : 0, SD_ST_OK, IBV_WC_RECV_RDMA_WITH_IMM, (uint32_t)f->total, !r))
 		trace("rx %u:%u %d:%u %llu", f->src_dev, f->src_qpn, ctx->device->index, qp->ex.qp_base.qp_num,
 		      (unsigned long long)f->op_id);
-	reply(ctx, qp, f, SD_TX_ACK, SD_ST_OK);
 	free(r);
 }
 

@@ -689,6 +689,9 @@ jobs:
       - name: Trace validation
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: ./ci/device_trace.sh "$WORK"
+      - name: Acknowledgement before the receive's completion
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: ./ci/device_ack.sh "$WORK"
       - name: Isolation between users
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: ./ci/device_isolation.sh "$WORK"
