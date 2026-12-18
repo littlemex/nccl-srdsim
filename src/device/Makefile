@@ -37,12 +37,20 @@ all: $(OUT)/libibverbs.so.1 $(OUT)/libefa.so.1
 $(OUT):
 	mkdir -p $@
 
-$(OUT)/libibverbs.so.1: $(SOURCES) | $(OUT)
+# The flags the libraries in OUT were built with, rewritten as the Makefile is read and only when they differ:
+# building again into the same OUT with another MUTATION, CFLAGS or compiler rebuilds the libraries, instead of
+# keeping ones built with the old flags, and building with the same flags rebuilds nothing.
+ifeq ($(filter features,$(MAKECMDGOALS)),)
+BUILT_WITH := $(CC) $(ALL_CFLAGS)
+$(shell mkdir -p '$(OUT)' && { printf '%s\n' '$(BUILT_WITH)' | cmp -s - '$(OUT)/.flags' || printf '%s\n' '$(BUILT_WITH)' > '$(OUT)/.flags'; })
+endif
+
+$(OUT)/libibverbs.so.1: $(SOURCES) $(OUT)/.flags | $(OUT)
 	$(CC) $(ALL_CFLAGS) -shared -Wl,-soname,libibverbs.so.1 -Wl,--version-script=$(SRC)libibverbs.map \
 		-o $@ $(VERBS_SRC) -lpthread -ldl
 
 # libefa.so.1 holds only the efadv calls and passes each to libibverbs.so.1 (efadv.c), so the two share one state.
-$(OUT)/libefa.so.1: $(SOURCES) | $(OUT)
+$(OUT)/libefa.so.1: $(SOURCES) $(OUT)/.flags | $(OUT)
 	$(CC) $(ALL_CFLAGS) -shared -Wl,-soname,libefa.so.1 -Wl,--version-script=$(SRC)libefa.map \
 		-o $@ $(SRC)efadv.c -ldl
 

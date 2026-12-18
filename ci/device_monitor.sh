@@ -15,6 +15,7 @@ set -euo pipefail
 # shellcheck source=ci/efa_device_env.sh
 . "$(dirname "$0")/efa_device_env.sh" "$1"
 RUNS=${RUNS:-5}
+TIMEOUT=${TIMEOUT:-120}
 MON="python3 $ROOT/tools/device_monitor.py"
 
 for t in msg_order destroy_queued; do
@@ -26,9 +27,12 @@ build() {
     make -C "$ROOT/src/device" OUT="$WORK/$1" MUTATION="$2" > "$WORK/$1.log" 2>&1 || { cat "$WORK/$1.log"; exit 1; }
 }
 # runs DEVICE WORKLOAD EXPECT SIGNATURE [MONITOR_FLAG]: RUNS runs of WORKLOAD on DEVICE, each checked by the
-# monitor; EXPECT pass means every run must pass, fail that every run must fail with a line matching SIGNATURE.
+# monitor on the log it wrote, whether or not the workload finished: the stand-in writes each event as it
+# happens, so a run cut short by the timeout leaves the events up to that point. EXPECT pass means every run
+# must finish and pass; fail means the monitor must find, in every run, a violation matching SIGNATURE. A run
+# that times out or fails without that violation counts against the control: a stall is not a detection.
 runs() {
-    local device=$1 w=$2 expect=$3 sig=$4 flag=${5:-} i ok=0 bad=0 st log ev
+    local device=$1 w=$2 expect=$3 sig=$4 flag=${5:-} i ok=0 bad=0 st mst log ev why
     for i in $(seq 1 "$RUNS"); do
         ev="$WORK/events-$device-$w-$i.ndjson"; log="$WORK/monitor-$device-$w-$i.log"; rm -f "$ev"
         case $w in
@@ -37,37 +41,42 @@ runs() {
         esac
         st=0
         SRDSIM_DEVICE_EVENTS="$ev" LD_LIBRARY_PATH="$WORK/$device:$WORK/libfabric/lib" \
-            timeout 120 "$WORK/$w" "${args[@]}" > "$WORK/$w-$device-$i.out" 2>&1 || st=$?
-        if [ "$st" -ne 0 ]; then
-            # Only the first failing run is shown; the count says how many there were.
-            [ "$bad" -gt 0 ] || { echo "  run $i: $w on $device exited $st:"; tail -5 "$WORK/$w-$device-$i.out"; }
-            bad=$((bad + 1)); continue
-        fi
-        st=0
+            timeout -k 5 "$TIMEOUT" "$WORK/$w" "${args[@]}" > "$WORK/$w-$device-$i.out" 2>&1 || st=$?
+        mst=0
         # shellcheck disable=SC2086
-        $MON $flag "$ev" > "$log" 2>&1 || st=$?
-        if [ "$expect" = pass ] && [ "$st" -eq 0 ]; then ok=$((ok + 1))
-        elif [ "$expect" = fail ] && [ "$st" -eq 1 ] && grep -qE -- "$sig" "$log"; then ok=$((ok + 1))
-        else [ "$bad" -gt 0 ] || { echo "  run $i: monitor exited $st:"; head -4 "$log"; }; bad=$((bad + 1)); fi
+        $MON $flag "$ev" > "$log" 2>&1 || mst=$?
+        why=""
+        if [ "$expect" = pass ]; then
+            [ "$st" -eq 0 ] || why="$w exited $st"
+            [ "$mst" -eq 0 ] || why="${why:+$why; }monitor exited $mst"
+        elif [ "$mst" -ne 1 ] || ! grep -qE -- "$sig" "$log"; then
+            why="no violation matching '$sig' (monitor exited $mst, $w exited $st)"
+        fi
+        if [ -z "$why" ]; then ok=$((ok + 1)); continue; fi
+        # Only the first wrong run is shown; the count says how many there were.
+        if [ "$bad" -eq 0 ]; then
+            echo "  run $i: $why:"; tail -3 "$WORK/$w-$device-$i.out"; head -4 "$log"
+        fi
+        bad=$((bad + 1))
     done
     echo "$ok of $RUNS runs of $w on $device as expected ($expect): $(head -1 "$log" | cut -c1-200)"
     [ "$ok" -eq "$RUNS" ]
 }
-build device-mon ""
-build device-ack-after-completion -DSD_MUTATION_ACK_AFTER_COMPLETION
-build device-drop-on-destroy -DSD_MUTATION_DROP_ON_DESTROY
+build device-monitor ""
+build device-monitor-ack-after-completion -DSD_MUTATION_ACK_AFTER_COMPLETION
+build device-monitor-drop-on-destroy -DSD_MUTATION_DROP_ON_DESTROY
 
-if runs device-mon msg_order pass "" --require-ack && runs device-mon destroy_queued pass ""; then
+if runs device-monitor msg_order pass "" --require-ack && runs device-monitor destroy_queued pass ""; then
     echo "PASS the device contract holds on every run of both workloads"
 else
     echo "FAIL the device contract does not hold"; fail=1
 fi
-if runs device-ack-after-completion msg_order fail "before it acknowledged it" --require-ack; then
+if runs device-monitor-ack-after-completion msg_order fail "before it acknowledged it" --require-ack; then
     echo "PASS the monitor catches a stand-in that acknowledges after the receive completion, on every run"
 else
     echo "FAIL the monitor missed a stand-in that acknowledges after the receive completion"; fail=1
 fi
-if runs device-drop-on-destroy destroy_queued fail "never ended"; then
+if runs device-monitor-drop-on-destroy destroy_queued fail "never ended"; then
     echo "PASS the monitor catches a stand-in that throws queued writes away at a destroy, on every run"
 else
     echo "FAIL the monitor missed a stand-in that throws queued writes away at a destroy"; fail=1
