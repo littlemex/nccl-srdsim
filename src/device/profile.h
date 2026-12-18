@@ -48,8 +48,14 @@
  * is posted meanwhile, and answers RNR otherwise. Recorded on p6-b200 (EFA installer 1.52.0, tests/device/
  * rnr_time.c, #81): after the first send to a peer, the send completes with RNR in a median of 0.084 to 0.113 ms
  * for rnr_retry 0 to 6, growing by about 5 us per resend, so the hold does not depend on rnr_retry here.
+ * The first send of a QP to a destination takes much longer to be answered: 33.1 to 40.2 ms, median 38.9 ms,
+ * in the first round of each of 8 runs (rnr_retry 0 to 6 and 3 again, each a new process and endpoint pair,
+ * #81). So a QP holds the messages of a requester for SD_RNR_FIRST_HOLD_US until it has answered that requester
+ * with RNR once. Whether the long first answer belongs to the requester QP, to the pair or to the destination is
+ * not recorded; the stand-in keys it on the pair.
  */
 #define SD_RNR_RETRY_INFINITE	7
 #define SD_RNR_HOLD_US		80
+#define SD_RNR_FIRST_HOLD_US	38900
 
 #endif

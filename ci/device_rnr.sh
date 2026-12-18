@@ -8,6 +8,8 @@
 #    mutation control, a stand-in that holds every such message whatever the rnr_retry fails the first check.
 #  - The time to an RNR answer, with resource management off so the provider reports it, is compared with the
 #    record of real EFA: a median of 0.084 to 0.113 ms on p6-b200 (#81). The stand-in's must be under RNR_MAX_MS.
+#    The first send to the peer, which real EFA answered in 33.1 to 40.2 ms (#81), must take from FIRST_MIN_MS
+#    (the hold cannot end early) to FIRST_MAX_MS (a loaded runner may answer late).
 #
 #   ci/device_rnr.sh WORK
 #
@@ -19,6 +21,8 @@ set -euo pipefail
 COUNT=256
 IDLE_MS=500
 RNR_MAX_MS=1
+FIRST_MIN_MS=33
+FIRST_MAX_MS=80
 
 for t in rnr_answer rnr_time; do
     cc -O2 -Wall -Wextra -Werror -I"$WORK/libfabric/include" "$ROOT/tests/device/$t.c" \
@@ -62,5 +66,11 @@ if [ "$st" -eq 0 ] && awk -v m="${median:-x}" -v max="$RNR_MAX_MS" 'BEGIN {exit 
     echo "PASS a send to a peer with no receive is answered with RNR in a median of $median ms (real EFA 0.084 to 0.113)"
 else
     echo "FAIL rnr_time exited $st with a median of ${median:-none} ms, not under $RNR_MAX_MS"; cat "$WORK/rnr-time.log"; fail=1
+fi
+first=$(awk '/^round 1:/ {print $3}' "$WORK/rnr-time.log")
+if awk -v m="${first:-x}" -v lo="$FIRST_MIN_MS" -v hi="$FIRST_MAX_MS" 'BEGIN {exit !(m + 0 == m && m >= lo && m < hi)}'; then
+    echo "PASS the first send to the peer is answered with RNR in $first ms (real EFA 33.1 to 40.2)"
+else
+    echo "FAIL the first send to the peer took ${first:-none} ms, not $FIRST_MIN_MS to $FIRST_MAX_MS"; cat "$WORK/rnr-time.log"; fail=1
 fi
 exit "$fail"

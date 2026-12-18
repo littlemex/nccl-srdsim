@@ -49,6 +49,8 @@ enum sd_frame_type {
 #define SD_FF_IMM 1u
 /* The requester's QP resends a message without a receive a limited number of times (rnr_retry below 7). */
 #define SD_FF_RNR_LIMITED 4u
+/* ... and has not yet been answered with RNR by this destination (SD_RNR_FIRST_HOLD_US). */
+#define SD_FF_RNR_FIRST 8u
 #define SD_MORE 1
 /* How long a QP being destroyed waits for full destinations to take what was posted to it. */
 #define SD_ORPHAN_SEND_MS 2000
@@ -623,6 +625,30 @@ static int send_frame(struct sd_qp *from, int dev, uint32_t dst_qpn, struct sd_f
 	return err == ECONNREFUSED || err == ENOENT ? SD_ST_REMOTE_BAD_DEST_QPN : SD_ST_LOCAL_UNREACH_REMOTE;
 }
 
+/* Whether dev/qpn/qkey has answered a message of qp with RNR; then its next one is held SD_RNR_HOLD_US only. */
+static bool rnr_answered(const struct sd_qp *qp, int dev, uint32_t qpn, uint32_t qkey)
+{
+	for (size_t i = 0; i < qp->n_rnr_answered; i++)
+		if (qp->rnr_answered[i].dev == dev && qp->rnr_answered[i].qpn == qpn && qp->rnr_answered[i].qkey == qkey)
+			return true;
+	return false;
+}
+
+/* Under ctx->lock: records that dev/qpn/qkey answered a message of qp with RNR. Without memory it is not
+ * recorded, and that destination's next RNR takes SD_RNR_FIRST_HOLD_US again. */
+static void note_rnr_answer(struct sd_qp *qp, int dev, uint32_t qpn, uint32_t qkey)
+{
+	struct sd_dest *d;
+
+	if (rnr_answered(qp, dev, qpn, qkey))
+		return;
+	d = realloc(qp->rnr_answered, (qp->n_rnr_answered + 1) * sizeof(*d));
+	if (!d)
+		return;
+	qp->rnr_answered = d;
+	d[qp->n_rnr_answered++] = (struct sd_dest){ .dev = dev, .qpn = qpn, .qkey = qkey };
+}
+
 static void frame_init(struct sd_frame *f, struct sd_context *ctx, struct sd_qp *from, uint8_t type,
 		       uint32_t dst_qpn, uint64_t op_id)
 {
@@ -690,6 +716,8 @@ static int pump_op(struct sd_context *ctx, struct sd_op *op)
 		break;
 	}
 	f->qkey = op->qkey;
+	if ((f->flags & SD_FF_RNR_LIMITED) && !rnr_answered(op->qp, dev, op->dst_qpn, op->qkey))
+		f->flags |= SD_FF_RNR_FIRST;
 	f->rkey = op->rkey;
 	f->raddr = op->raddr + off;
 	f->total = op->len;
@@ -1038,7 +1066,8 @@ static uint64_t mono_ns(void)
 
 /*
  * A send or a write with immediate data that finds no receive is held until one is posted. A requester whose
- * rnr_retry is limited is answered with RNR if none is posted within SD_RNR_HOLD_US, and resends it itself. Under
+ * rnr_retry is limited is answered with RNR if none is posted within SD_RNR_HOLD_US, or SD_RNR_FIRST_HOLD_US until
+ * this QP has answered that requester with RNR once, and resends it itself. Under
  * SRDSIM_MODE=inorder nothing is answered with RNR: the resend would arrive after later messages, and that mode is
  * the device that never changes the order.
  */
@@ -1048,7 +1077,8 @@ static void no_receive(struct sd_qp *qp, const struct sd_frame *f, size_t size, 
 
 #ifndef SD_MUTATION_RNR_HOLD
 	if ((f->flags & SD_FF_RNR_LIMITED) && sd_ctx(qp->ex.qp_base.context)->agent->reorder)
-		h->rnr_at_ns = mono_ns() + SD_RNR_HOLD_US * 1000ull;
+		h->rnr_at_ns = mono_ns() +
+			       ((f->flags & SD_FF_RNR_FIRST) ? SD_RNR_FIRST_HOLD_US : SD_RNR_HOLD_US) * 1000ull;
 #else
 	(void)h;
 #endif
@@ -1304,6 +1334,8 @@ static void handle(struct sd_context *ctx, struct sd_qp *qp, struct sd_frame *f,
 		return;
 	case SD_F_ACK:
 		op = inflight_take(ag, qp, f);
+		if (op && f->status == SD_ST_REMOTE_RNR)
+			note_rnr_answer(op->qp, op->dst_dev, op->dst_qpn, op->qkey);
 		if (op)
 			complete_op(op, (enum sd_status)f->status);
 		return;
