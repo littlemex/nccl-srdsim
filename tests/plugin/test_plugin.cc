@@ -185,26 +185,36 @@ void i1_holds(Rank& R) {
     }
 }
 
-// The negative control for i1_holds: under violate-i1 the sender's one proxy iteration releases the
-// signal and the first chunks, and holds the rest until the target has looked. That needs the put to span
-// several progress calls, so the case runs with SRDSIM_RELEASE_BYTES_PER_CALL at 64 KiB (at most seven of the
-// put's 128 chunks per call, each charged its header). With the default of 4 MiB one call releases the whole
-// put and its signal, and the control then fires only when the target happens to look before the rest lands.
+// The negative control for i1_holds, made on the link: with SRDSIM_SIGNAL_FIRST_EVERY=1 the sender holds a signalled
+// put's placements back, sends its signal when the schedule releases it, and sends the placements in the next progress
+// call. The case runs in modes that keep I1, so the schedule does nothing wrong, and the target must see the signal
+// with part of its put missing. The sender steps its proxy one iteration at a time until the plugin reports a signal
+// sent ahead of held placements, and only then lets the target look; a control the plugin never applied is
+// inconclusive, and fails as such, rather than passing or being blamed on the check.
 void violate_control(Rank& R) {
     constexpr size_t n = (1 << 20) - 256 + 13, src = 4099, dst = (1 << 20) + kGuard;
+    constexpr int kMaxSteps = 64;
     if (g_rank == 0) {
         fill(R.at(src), n, 0, 3);
         R.pause();
         const Ticket* t = R.issue(put_signal(0, 1, src, n, dst, 2, false));
-        R.run_steps(1);
+        int steps = 0;
+        while (R.rma.witness("signals_ahead") == 0 and steps < kMaxSteps) { R.run_steps(1); ++ steps; }
+        const uint64_t ahead = R.rma.witness("signals_ahead");
+        if (ahead == UINT64_MAX) fail("inconclusive", "no-witness", "%s", "the plugin exports no srdsim_witness");
+        if (ahead == 0)
+            fail("inconclusive", "control-not-applied", "no signal went ahead of its put in %d proxy iterations (%llu held)",
+                 steps, static_cast<unsigned long long>(R.rma.witness("placements_held")));
+        set_flag(1);
         wait_flag(0, "target-looked");
         R.resume();
         R.wait_retired(t, "put-with-signal");
     } else {
+        wait_flag(1, "signal-sent-ahead");
         R.wait_peer([&] { return R.signal_word(2) >= 1; }, "signal-word");
         const size_t bad = mismatches(R.at(dst), n, 0, 3);
         set_flag(0);
-        if (bad == 0) fail("assert", "control-missed", "%s", "the signal arrived with its whole put");
+        if (bad == 0) fail("assert", "control-missed", "%s", "the signal went ahead of its put, and the check saw the whole put");
         R.wait_peer([&] { return mismatches(R.at(dst), n, 0, 3) == 0; }, "put-complete");
         expect_guards(R, dst, n);
         expect_signals(R, {{2, 1}});
@@ -853,7 +863,7 @@ const std::vector<Scenario>& scenarios() {
         {"strong_signal_other_context_01", strong_signal_other_context_01, 2, {"reverse-ops"}, {1}, "SRDSIM_RELEASE_BYTES_PER_CALL=65536"},
         {"strong_signal_other_context_10", strong_signal_other_context_10, 2, {"reverse-ops"}, {1}, "SRDSIM_RELEASE_BYTES_PER_CALL=65536"},
         {"i1_holds", i1_holds, 2, kKeepI1, {1, 2, 3}, nullptr},
-        {"violate_control", violate_control, 2, {"violate-i1"}, {1, 2, 3}, "SRDSIM_RELEASE_BYTES_PER_CALL=65536"},
+        {"violate_control", violate_control, 2, kKeepI1, {1, 2, 3}, "SRDSIM_SIGNAL_FIRST_EVERY=1"},
         {"get_completes_with_data", get_completes_with_data, 2, {"srd"}, {1}, nullptr},
         {"get_owner_idle", get_owner_idle, 2, {"srd"}, {1}, nullptr},
         {"get_owner_idle_large", get_owner_idle_large, 2, {"srd"}, {1}, nullptr},
