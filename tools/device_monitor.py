@@ -133,7 +133,7 @@ def check(events, require_ack=False, require_queued_destroy=False):
         bad.append("no receive completion was pushed, so the acknowledgement rule was not exercised")
     if require_queued_destroy and not queued_at_destroy:
         bad.append("no QP was destroyed with ops still queued, so the rule at a destroy was not exercised")
-    whys = collections.Counter(es[0].get("why") or "completed" for es in ends.values())
+    whys = collections.Counter((es[0].get("why") or f"completed st={es[0].get('st')}") for es in ends.values())
     summary = (f"{len(accepted)} ops from {len({k[0] for k in accepted})} processes, "
                f"{visible} receive completions, {queued_at_destroy} ops queued at a destroy, {lost} receive completions lost, {len(held)} frames still held; ends: "
                + ", ".join(f"{n} {w}" for w, n in sorted(whys.items())))

@@ -166,7 +166,7 @@ run() {
                    SRDSIM_GPU_STATS="$WORK/runs/$t.$RUN_TAG.stats" SRDSIM_DEVICE_STATS="$WORK/runs/$t.$RUN_TAG.device"
                    SRDSIM_GDR_STATS="$WORK/runs/$t.$RUN_TAG.gdr"
                    NCCL_DEBUG=INFO ${PROTO:+OFI_NCCL_PROTOCOL=$PROTO}
-                   ${SRDSIM_DEVICE_EVENTS:+SRDSIM_DEVICE_EVENTS=$SRDSIM_DEVICE_EVENTS.$t.$RUN_TAG} "$@")
+                   ${SRDSIM_DEVICE_EVENTS:+SRDSIM_DEVICE_EVENTS=$SRDSIM_DEVICE_EVENTS.$t.$RUN_TAG} ${RUN_EXTRA_ENV:-} "$@")
     local -a xs=()
     local e
     for e in "${envs[@]}"; do xs+=(-x "$e"); done
