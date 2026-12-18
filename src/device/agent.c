@@ -1067,6 +1067,25 @@ static bool qp_accepts(const struct sd_qp *qp, uint32_t qkey)
 	return qp->ex.qp_base.state >= IBV_QPS_RTR && qp->ex.qp_base.state <= IBV_QPS_SQD && qkey == qp->qkey;
 }
 
+/*
+ * Whether qp's PD has an address handle for the frame's sender. An RDMA write or read lands only at a target
+ * that has one (efa_errno.h, status 14: "No valid address handle at remote side (required for RDMA
+ * operations)"); on real EFA, an efa-direct write to a live QP whose side never inserted the sender fails with
+ * it, while a send does not need one. The QP is checked first and the memory region after: on real EFA a
+ * write to a closed QP from an unknown sender ends with status 9, and one to a deregistered region with 14.
+ */
+static bool knows_sender(struct sd_context *ctx, struct ibv_pd *pd, const struct sd_frame *f)
+{
+	union ibv_gid gid;
+
+#ifdef SD_MUTATION_ANY_SENDER
+	/* Wrong on purpose, for ci/device_peer_errors.sh's control: RDMA from any sender lands. */
+	return true;
+#endif
+	sd_gid_of((int)f->src_dev, &gid);
+	return sd_ahn_of(ctx, pd, &gid) != 0xffff;
+}
+
 /* Under ctx->lock: one frame that arrived on qp's socket. */
 static void handle(struct sd_context *ctx, struct sd_qp *qp, struct sd_frame *f, size_t size)
 {
@@ -1116,6 +1135,8 @@ static void handle(struct sd_context *ctx, struct sd_qp *qp, struct sd_frame *f,
 		}
 		if (!w->status && !qp_accepts(qp, f->qkey))
 			w->status = SD_ST_REMOTE_BAD_DEST_QPN;	/* assumed */
+		if (!w->status && !knows_sender(ctx, pd, f))
+			w->status = SD_ST_REMOTE_UNKNOWN_PEER;
 		if (!w->status) {
 			uint64_t raddr = f->raddr;
 			unsigned char *dst;
@@ -1171,6 +1192,8 @@ static void handle(struct sd_context *ctx, struct sd_qp *qp, struct sd_frame *f,
 
 		if (!qp_accepts(qp, f->qkey))
 			st = SD_ST_REMOTE_BAD_DEST_QPN;	/* assumed */
+		else if (!knows_sender(ctx, pd, f))
+			st = SD_ST_REMOTE_UNKNOWN_PEER;
 		else if (f->total > SD_EFA_MAX_RDMA_SIZE ||
 			 !mr_range(ctx, pd, f->rkey, f->raddr, f->total, IBV_ACCESS_REMOTE_READ))
 			st = SD_ST_REMOTE_BAD_ADDRESS;
