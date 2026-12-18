@@ -167,6 +167,9 @@ struct sd_qp {
 	struct ibv_qp_ex ex;
 	struct sd_qp *next;		/* in ctx->qps */
 	int fd;				/* its socket */
+#ifdef SD_TEST_ACK_QUEUED_AT_DESTROY
+	bool test_hold_rx;		/* test build: the agent leaves the socket unread, a destroy has begun */
+#endif
 	uint32_t qkey;
 	bool sq_sig_all;
 	bool unsolicited_write_recv;
@@ -209,6 +212,10 @@ void wake(struct sd_context *ctx);
 int agent_watch(struct sd_context *ctx, int fd, bool add);
 void tx_append(struct sd_context *ctx, struct sd_op *op);
 void tx_forget_qp(struct sd_context *ctx, struct sd_qp *qp);
+#ifdef SD_TEST_ACK_QUEUED_AT_DESTROY
+/* Under ctx->lock, in that test build only: how many of qp's ops are still waiting for the agent to send them. */
+unsigned sd_agent_unsent(struct sd_context *ctx, struct sd_qp *qp);
+#endif
 void chunks_free(struct sd_chunks *c);
 
 #endif

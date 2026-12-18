@@ -10,6 +10,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef SD_TEST_ACK_QUEUED_AT_DESTROY
+#include <poll.h>
+#endif
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
@@ -603,6 +606,29 @@ EXPORT int ibv_destroy_qp(struct ibv_qp *ibqp)
 	struct sd_qp **p;
 
 	dlog("destroy_qp qpn %u", ibqp->qp_num);
+#ifdef SD_TEST_ACK_QUEUED_AT_DESTROY
+	/*
+	 * A test build, for ci/device_monitor.sh. The destroy first tells the agent to leave the QP's socket
+	 * unread, so an acknowledgement that reaches it from here on stays there. A post only puts the op on the
+	 * agent's list, and the agent still sends, so the destroy then waits until every op of the QP has been sent
+	 * (an op still on the list can have no acknowledgement on its way), and then for a frame on the socket. The
+	 * destroy so begins with an acknowledgement queued on the socket, on every round whose write had not been
+	 * acknowledged before the destroy was called. Each wait gives up after 2 s, and the monitor's
+	 * --require-drained-destroy then fails a run with none.
+	 */
+	pthread_mutex_lock(&ctx->lock);
+	qp->test_hold_rx = true;
+	for (int i = 0; sd_agent_unsent(ctx, qp) != 0 && i < 20000; i++) {
+		pthread_mutex_unlock(&ctx->lock);
+		usleep(100);
+		pthread_mutex_lock(&ctx->lock);
+	}
+	{
+		struct pollfd w = { .fd = qp->fd, .events = POLLIN };
+
+		(void)poll(&w, 1, 2000);
+	}
+#endif
 	/* The name goes first, so that a frame sent from here on fails at its sender (no QP of that number),
 	 * and tx_forget_qp answers every one that arrived before. */
 	{
@@ -611,7 +637,9 @@ EXPORT int ibv_destroy_qp(struct ibv_qp *ibqp)
 		qp_name(ctx->device->index, ibqp->qp_num, &a);
 		unlink(a.sun_path);
 	}
+#ifndef SD_TEST_ACK_QUEUED_AT_DESTROY
 	pthread_mutex_lock(&ctx->lock);
+#endif
 	for (p = &ctx->qps; *p; p = &(*p)->next)
 		if (*p == qp) {
 			*p = qp->next;

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Checks the device stand-in's contract on the event logs it wrote under SRDSIM_DEVICE_EVENTS.
 
-    tools/device_monitor.py [--require-ack] [--require-queued-destroy] LOG...
+    tools/device_monitor.py [--require-ack] [--require-queued-destroy] [--require-drained-destroy] LOG...
 
 Each LOG is a file of JSON objects, one per line, as src/device/trace.c describes. The lines of one context are
 in the order its steps happened; lines of different processes or contexts are not ordered against each other,
@@ -15,12 +15,17 @@ and nothing here relies on that. The contract:
      completion it pushes (visible), the acknowledgement of that operation left before it, or was queued for
      a full destination before it (deferred).
   3. Nothing completes at a QP after the QP's destroy: an operation accepted before its QP was destroyed may
-     be dropped, but not completed, once the destroy has begun.
+     be dropped, but not completed, once the destroy has begun. The destroy's event marks the point after the
+     device has taken the frames that had already reached the QP, as a real device takes a packet when it
+     arrives: an acknowledgement that arrived before the destroy completes its operation before that event,
+     and the event's "drained" counts such completions.
 
 A run with no logs, no lines, or no accepted operation fails: a monitor that saw nothing proved nothing. With
 --require-ack, a run in which no target pushed a receive completion fails too, for a check of rule 2 that
 must have something to check. With --require-queued-destroy, a run in which no QP was destroyed while ops of
-its were still queued fails, for the same reason about rule 1 at a destroy.
+its were still queued fails, for the same reason about rule 1 at a destroy. With --require-drained-destroy, a
+run in which no destroy completed an operation from a frame already queued on the QP's socket fails, for the
+same reason about rule 3.
 
 Exits 0 when the contract holds, 1 when it does not, 2 on a malformed log.
 """
@@ -53,7 +58,7 @@ def load(paths):
     return events
 
 
-def check(events, require_ack=False, require_queued_destroy=False):
+def check(events, require_ack=False, require_queued_destroy=False, require_drained_destroy=False):
     """The violations, as lines, and a one-line summary of what was checked."""
     bad = []
     accepted = {}                    # (pid, dev, op) -> (qpn, kind, index)
@@ -63,6 +68,7 @@ def check(events, require_ack=False, require_queued_destroy=False):
     last_seen = {}                   # (pid, dev, qpn) -> the last event at that QP
     visible = 0
     queued_at_destroy = 0
+    drained_at_destroy = 0
     for i, e in enumerate(events):
         pid, ev = e["pid"], e["ev"]
         if "dev" in e and "qpn" in e:
@@ -87,6 +93,7 @@ def check(events, require_ack=False, require_queued_destroy=False):
         elif ev == "destroy":
             destroyed[(pid, e["dev"], e["qpn"])] = i
             queued_at_destroy += e.get("queued", 0)
+            drained_at_destroy += e.get("drained", 0)
         elif ev == "ack" and not e.get("st"):
             # an acknowledgement with a status (an RNR answer) did not place the operation
             acked.add((pid, e["dev"], e["qpn"], e["from"], e["op"]))
@@ -112,15 +119,19 @@ def check(events, require_ack=False, require_queued_destroy=False):
         bad.append("no receive completion was pushed, so the acknowledgement rule was not exercised")
     if require_queued_destroy and not queued_at_destroy:
         bad.append("no QP was destroyed with ops still queued, so the rule at a destroy was not exercised")
+    if require_drained_destroy and not drained_at_destroy:
+        bad.append("no destroy completed an op from a frame already queued on its QP's socket, so the order of "
+                   "a destroy and its drain was not exercised")
     whys = collections.Counter(es[0].get("why") or "completed" for es in ends.values())
     summary = (f"{len(accepted)} ops from {len({k[0] for k in accepted})} processes, "
-               f"{visible} receive completions, {queued_at_destroy} ops queued at a destroy; ends: "
+               f"{visible} receive completions, {queued_at_destroy} ops queued at a destroy, "
+               f"{drained_at_destroy} completed by a destroy's drain; ends: "
                + ", ".join(f"{n} {w}" for w, n in sorted(whys.items())))
     return bad, summary
 
 
 def main(argv):
-    flags = {"--require-ack", "--require-queued-destroy"}
+    flags = {"--require-ack", "--require-queued-destroy", "--require-drained-destroy"}
     unknown = [a for a in argv[1:] if a.startswith("--") and a not in flags]
     if unknown:
         print(f"unknown option {unknown[0]}", file=sys.stderr)
@@ -133,7 +144,8 @@ def main(argv):
     if not events:
         print("FAIL the event logs are empty: the stand-in wrote no events")
         return 1
-    bad, summary = check(events, "--require-ack" in argv, "--require-queued-destroy" in argv)
+    bad, summary = check(events, "--require-ack" in argv, "--require-queued-destroy" in argv,
+                         "--require-drained-destroy" in argv)
     if bad:
         print(f"FAIL the device contract does not hold ({len(bad)} violations; {summary})")
         for b in bad[:40]:
