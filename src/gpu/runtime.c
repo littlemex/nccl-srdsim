@@ -25,10 +25,16 @@
 #define SG_STR(x) SG_STR_(x)
 #define SG_TABLES_FILE SG_STR(gen/cuda-CUDA_VERSION_NUMBER.h)
 #include SG_TABLES_FILE
+#include "register.h"
 
 static __thread int cur_dev;
 static __thread int bound = -1;
 static __thread cudaError_t last;
+
+void sg_rt_set_last_error(int e)
+{
+	last = (cudaError_t)e;
+}
 
 static cudaError_t ret(CUresult r)
 {

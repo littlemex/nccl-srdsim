@@ -20,8 +20,8 @@ PTX is the input because it is the one form NVIDIA documents ([PTX ISA](https://
 ## Design
 
 - **A separate library behind a versioned contract.** The engine is `libgpuexec.so`, loaded by the L1 stand-in through a contract named `gpuexec/1`. Neither side reaches into the other's internals, so either can change while the contract holds, and the L1 stand-in keeps working without the engine for everything that launches no kernel.
-- **Warps in lockstep.** A warp's 32 threads run one instruction at a time together. When they diverge, the threads at the lowest program counter run first, which is the order that `bar.sync`, `shfl.sync` and `vote.sync` need from threads that meet again.
-- **Every form checked before anything runs.** At module load, each instruction form in the PTX is checked against a census of the forms the engine implements. A form it does not know fails the load (`GX_E_UNKNOWN_FORM`) instead of failing later inside a kernel.
+- **Threads scheduled independently, run in groups.** Each thread has its own program counter and call stack, as sm_70 and later define it. Threads of a warp at the same instruction run together in one step, so a converged warp costs one step per instruction. A `.sync` operation waits for the lanes of its mask, and a block barrier for its expected count. A thread that spins on memory is never parked, since its writer may be outside the engine (NCCL's proxy, another process, the device stand-in).
+- **Every function checked before it runs.** A function is read when a call first reaches it. Its instruction forms are checked against those the engine implements before its first instruction runs, and an unknown form refuses it (`GX_E_UNKNOWN_FORM`). Checking every module at load was rejected: `ncclDevFuncTable` makes every device function reachable, so the first ring kernel would need every protocol's forms.
 - **Memory as the host's memory.** Loads and stores are relaxed and keep their exact width; 16-byte accesses use SSE. `fence.acq_rel.sys` is a full fence. A store to a mapped device register (`st.mmio`) calls the device stand-in synchronously, which is the hook for GPU-initiated EFA (EFA-GDA) from emulated GPU threads.
 - **Streams as worker threads.** Each stream is a host thread that runs its kernels in order, asynchronously to the caller, as on a GPU. A kernel that spins without progress for longer than a bound fails with `GX_E_SPIN_STALL` instead of hanging the run.
 - **Versions as data.** `lanes.toml` lists the NCCL and CUDA versions the engine is built and checked against. For each lane, the tables of imports, instruction forms, kernel entries and the digest of the PTX (`imports.tsv`, `census.tsv`, `entries.tsv`, `ptx.lock`) are generated, not written, so a new NCCL version shows up as a difference in those tables.
@@ -31,13 +31,48 @@ PTX is the input because it is the one form NVIDIA documents ([PTX ISA](https://
 | Slice | What it adds | State |
 |---|---|---|
 | S1a | Reading the fatbinary: `src/gpuexec/fatbin.{h,c}` and the `gx-fatbin` tool, which list a binary's entries and extract its PTX, uncompressed (LZ4 and zstd) | this page's first slice; checked in CI against `cuobjdump` |
-| S1b | The census of NCCL's PTX, the parser and decoder, registration and launch through L1, and conformance kernels for each control (`GX_E_UNKNOWN_FORM`, `GX_E_NO_PTX`, `GX_E_FAULT`, `GX_E_SPIN_STALL`) | next |
+| S1b-1 | Reading the relocatable device code: `src/gpuexec/ptxindex.{h,c}`, `ptxclosure.c` and the `gx-index` tool, which index the PTX of every module in `__nv_relfatbin`, link it by the PTX ISA's linkage rules, and give the closure of a kernel with its census; the L1 runtime's registration entry points (`src/gpu/register.c`) | this change; checked in CI against `cuobjdump` and NCCL's wheel |
+| S1b-2 to S1b-4 | The parser and decoder for the census, the executor, launch through L1, and conformance kernels for each control (`GX_E_UNKNOWN_FORM`, `GX_E_NO_PTX`, `GX_E_FAULT`, `GX_E_SPIN_STALL`) | next |
 | S2 | NCCL's intra-node AllReduce on the engine | after S1b |
 | S3 | NCCL's network path through the real aws-ofi-nccl plugin, with the kernels on the engine | after S2 |
 
 ## Measured on the pinned versions
 
 NCCL 2.32.6, built from source with `CUDARTLIB=cudart` and `compute_90` PTX, keeps 56 PTX entries in its fatbinary (21 MB of PTX, 166 kernel entries) and imports 75 symbols from the shared runtime. Its PTX uses 278 distinct instruction forms, with no indirect calls. NCCL's build compresses every entry (`-Xfatbin -compress-all`); the released wheel's 56 PTX entries target `compute_120`. In both, the PTX that `gx-fatbin` extracts is byte-identical to what `cuobjdump -xptx all` extracts.
+
+## Reading NCCL's relocatable device code
+
+NCCL compiles its classic kernels (`ncclDevKernel_*`, the ring and tree algorithms) with `-dc` and device-links them, so the fatbinary NCCL registers holds their linked SASS only. Their PTX is in the per-object relocatable fatbinaries, which a device-linked library keeps in its `__nv_relfatbin` section and hands to `__cudaRegisterFatBinary` in a version-2 wrapper: the linked image, and a null-terminated array of the objects' relocatable fatbinaries.
+
+`gx-index` reads that section from a binary on disk:
+
+```bash
+gx-index -m libnccl.so.2
+gx-index -e ncclDevKernel_AllReduce_f32_RING -t ncclDevFuncTable -f '^_Z[0-9]+ncclDevFunc_AllReduce_Sum_f32_RING_(LL|SIMPLE)v$' libnccl.so.2
+```
+
+The first form lists the modules. The second prints the closure of the kernel: the functions and variables it reaches, following of `ncclDevFuncTable` only the functions the expression keeps, then each instruction form with its count, the special registers, the built-ins (`vprintf`, `__assertfail`, `malloc`, `free`) and any name that resolves to nothing (exit 5). The index reads declarations only, and a function body only when the closure reaches it. A body is read one statement at a time (`src/gpuexec/ptxstmt.{h,c}`, the one reading of a body the decoder will share): labels, the declarations `.reg`, `.local`, `.param`, `.shared`, `.const` and `.global`, the directives `.pragma`, `.callprototype`, `.calltargets`, `.branchtargets` and `.loc` (which ends at its line, not at a `;`), scopes and instructions. Any other directive in a body is refused with its module and line (`GX_E_PTX`) rather than skipped, since a statement skipped without being understood could hide instructions from the census. It links by the PTX ISA's rules: a definition without a linkage directive is local to its module and wins there, a second `.visible` definition is an error (`GX_E_LINK`), `.weak` takes the first module's, `.common` merges into the largest, (of equal sizes, the first with an initializer), and an unsized `.extern .shared` array is dynamic shared memory. The engine reads one ISA for one target, so modules that differ in `.version`, `.target` or `.address_size`, or that carry PTX of different architectures, are refused; `-a` chooses the architecture when an image carries several.
+
+The L1 runtime records what each registration hands over (`src/gpu/register.c`). With `SRDSIM_GPU_REGISTRATIONS=FILE`, it appends, for each registration, the process id, the wrapper version, the size and FNV-1a of each relocatable module in order, and the kernel names, each registration in one `write`. After `__cudaUnregisterFatBinary` a registration keeps its counts and names but no longer points into the unloaded library. A launch through the runtime is refused by name and records `cudaErrorNotSupported` as the last error, until the engine runs kernels.
+
+Measured on the NCCL 2.32.6 wheel for CUDA 13 (`nvidia-nccl-cu13`), whose relocatable modules carry `compute_120` PTX at ISA 9.5. The wheel links the CUDA runtime statically, so its own registrations never reach the L1 runtime; the registration record is checked on a device-linked program instead.
+
+| What | Count |
+|---|---|
+| Relocatable modules in `__nv_relfatbin` | 129 |
+| Symbols indexed (defined) | 2,914 (1,833): 59 entries, 1,473 functions, 1,130 global and 252 shared variables |
+| `ncclDevFuncTable` entries | 673 |
+| Closure of `ncclDevKernel_AllReduce_f32_RING` with Sum f32 RING LL and SIMPLE | 3 functions, 6 variables, 8,978 instructions, 154 forms, 1 indirect call, every name resolved |
+| Closure of the same kernel with every table entry | 674 functions, 879 variables, 4,642,405 instructions, 286 forms, every name resolved |
+| Time and memory of `gx-index` for the first closure, index included | 0.46 s, 222 MB |
+
+### Checking the index
+
+```bash
+tests/gpuexec/index_check.sh /tmp/gx-index "$CUDA_HOME/include" /path/to/libnccl.so.2
+```
+
+It needs `nvcc`, `cuobjdump`, `objcopy`, `python3`, `sha256sum` and the headers of liblz4 and libzstd. It runs the index's own tests on PTX written by hand (`tests/gpuexec/test_ptxindex.c`, one rule per check). It then builds a device-linked program of two translation units, and requires gx-index's PTX to be identical to `cuobjdump`'s and the closure of its kernel to cross into the second unit and resolve every name. The census must equal the one `tests/gpuexec/ptx_census.py` counts independently (by lines, not by tokens), and building the program with `-lineinfo`, which adds `.loc` lines, must leave the closure and the census unchanged. Run against the stand-in's runtime, the program's version-2 registration must list the same modules, bytes and order, that gx-index read from the file, and its kernel launch must be refused with `cudaErrorNotSupported` returned once by `cudaGetLastError`. For each library given, it requires the same PTX as `cuobjdump`, and a closure of `NCCL_ENTRY` through `ncclDevFuncTable` that resolves every name, both for `NCCL_FUNCS` and for every function of the table, with the independent census. With `NCCL_CENSUS=FILE`, the first library's closure and census must equal FILE; CI passes `tests/gpuexec/census/nccl-cu13-<NCCL_WHEEL>.txt` and checks the wheel against `NCCL_WHEEL_SHA256`, so a new NCCL version shows up as a difference in that file. The controls are a binary without `__nv_relfatbin` (exit 2) and a damaged image (exit 3).
 
 ## Checking the fatbinary reader
 
