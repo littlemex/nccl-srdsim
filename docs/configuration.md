@@ -47,6 +47,7 @@ Read once, the first time the plugin needs each, except `SRDSIM_LOCAL_IP`, which
 | `SRDSIM_PAGEABLE_STAGING` | flag | off | Stages through pageable instead of pinned host memory, and waits for every copy. A reproduction mode |
 | `SRDSIM_SIGNAL_KERNEL` | flag | off | Applies signals to device memory with a kernel launch instead of a store of the running total the plugin keeps |
 | `SRDSIM_RELEASE_BYTES_PER_CALL` | count | `4194304` (4 MiB) | The most one `rmaProgress` call releases, over every plugin context, counting each unit's payload and its 56-byte frame header. The first unit of a call is released whatever its size, and once a unit does not fit the call releases nothing more. A small value spreads an operation over many calls |
+| `SRDSIM_READ_THREADS` | count | `4` | In a build with GDRCopy, the number of threads, the calling proxy thread included, that read one `rmaProgress` call's device sources through the mapping. One thread reads about 0.6 GB/s from the mapping and separate threads add up, so a call's reads are split among these and the frames are then sent in the order they were released. `1` reads every source on the calling thread, one after another. At most `64` |
 | `SRDSIM_PROGRESS_ONE_CONTEXT` | flag | off | Advances only the context NCCL passes to `rmaProgress`, instead of every context of the communicator |
 | `SRDSIM_LOCAL_IP` | address | the address of the default route | The address this rank publishes for its peers' connections |
 
