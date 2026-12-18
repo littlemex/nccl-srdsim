@@ -54,6 +54,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 namespace srdsim {
@@ -1022,6 +1023,58 @@ private:
 // One stream per peer. Writes are serialised per peer so that the order the scheduler chose is the
 // order that reaches the peer; that serialisation is the whole reason the simulator's control over
 // ordering survives the wire.
+// A payload buffer the transport takes without copying it. A sender fills one from `PayloadPool`, hands it to
+// `send_placement`, and the outbox keeps it until the socket has taken its bytes, then gives it back to the pool.
+// The bytes are not initialised: a buffer is only ever handed on once it has been filled.
+class Payload {
+public:
+    Payload() = default;
+    explicit Payload(size_t n) : p_(new char[n == 0 ? 1 : n]), cap_(n), len_(n) {}
+    char* data() { return p_.get(); }
+    const char* data() const { return p_.get(); }
+    size_t size() const { return len_; }
+    size_t capacity() const { return cap_; }
+    void resize(size_t n) { len_ = std::min(n, cap_); }
+    explicit operator bool() const { return p_ != nullptr; }
+private:
+    std::unique_ptr<char[]> p_;
+    size_t cap_ = 0, len_ = 0;
+};
+
+// Buffers the outboxes have finished with, for the next payload. Bounded, so a burst does not keep its peak
+// in memory for the rest of the run; a buffer that does not fit is freed.
+class PayloadPool {
+public:
+    static PayloadPool& instance() { static PayloadPool p; return p; }
+    Payload take(size_t n) {
+        {
+            std::lock_guard<std::mutex> g(mu_);
+            for (size_t i = free_.size(); i-- > 0;)
+                if (free_[i].capacity() >= n) {
+                    Payload b = std::move(free_[i]);
+                    free_.erase(free_.begin() + static_cast<long>(i));
+                    held_ -= b.capacity();
+                    b.resize(n);
+                    return b;
+                }
+        }
+        return Payload(n);
+    }
+    void give(Payload&& b) {
+        if (not b) return;
+        std::lock_guard<std::mutex> g(mu_);
+        if (free_.size() >= kMaxBuffers or held_ + b.capacity() > kMaxBytes) return;
+        held_ += b.capacity();
+        free_.push_back(std::move(b));
+    }
+private:
+    static constexpr size_t kMaxBuffers = 256;
+    static constexpr size_t kMaxBytes = size_t(256) << 20;
+    std::mutex mu_;
+    std::vector<Payload> free_;
+    size_t held_ = 0;
+};
+
 class SendLinks;
 // Set on a thread that appends several frames and then pushes each outbox it appended to once (`DeferDrain`):
 // the flag, and the (links, peer) pairs whose outbox holds a deferred frame.
@@ -1047,8 +1100,7 @@ public:
         if (i >= outboxes_.size()) return;
         const size_t left = outboxes_[i].size();
         if (left == 0) return;
-        outboxes_[i].bytes.clear();
-        outboxes_[i].sent = 0;
+        outboxes_[i].clear();
         queued_total_.fetch_sub(left, std::memory_order_relaxed);
         discarded_bytes_ += left;
         ++ discarded_links_;
@@ -1097,6 +1149,19 @@ public:
         h.length = length;
         h.op_id = op_id;
         return send_framed(peer, h, src, length, reserved);
+    }
+
+    // The same, taking `payload` instead of copying it into the outbox. A placement refused (the peer is gone, or
+    // its outbox is over budget) gives the buffer back to the pool.
+    bool send_placement(int peer, uint32_t window_id, uint64_t offset, Payload&& payload, uint64_t op_id,
+                        WireKind kind = WireKind::Placement, bool reserved = false) {
+        WireHeader h{};
+        h.kind = static_cast<uint32_t>(kind);
+        h.window_id = window_id;
+        h.offset = offset;
+        h.length = payload.size();
+        h.op_id = op_id;
+        return send_framed(peer, h, payload.data(), payload.size(), reserved, &payload);
     }
 
     // Pushes whatever is queued for a peer, as far as the socket will take it, and returns. Called from
@@ -1354,7 +1419,14 @@ private:
     // `reserved`: the caller holds a reservation for this frame (`reserve`), which it consumes; such a frame is
     // never refused for budget. Any other frame is refused when it would not fit beside what is queued and what
     // is reserved.
-    bool send_framed(int peer, const WireHeader& h, const void* payload, uint64_t length, bool reserved = false) {
+    // `owned`, when given, holds the payload's bytes and is moved into the outbox rather than copied; on a refusal it
+    // goes back to the pool.
+    bool send_framed(int peer, const WireHeader& h, const void* payload, uint64_t length, bool reserved = false,
+                     Payload* owned = nullptr) {
+        struct GiveBack {
+            Payload* p;
+            ~GiveBack() { if (p) PayloadPool::instance().give(std::move(*p)); }
+        } give_back{owned};
         std::mutex* lock = nullptr;
         {
             std::lock_guard<std::mutex> g(mu_);
@@ -1395,8 +1467,12 @@ private:
             const auto* hb = reinterpret_cast<const char*>(&h);
             ++ out.frames;
             out.append(hb, sizeof(h));
-            if (length > 0)
+            if (owned != nullptr and length > 0) {
+                out.append_owned(std::move(*owned));
+                give_back.p = nullptr;
+            } else if (length > 0) {
                 out.append(static_cast<const char*>(payload), static_cast<size_t>(length));
+            }
             queued_total_.fetch_add(incoming, std::memory_order_relaxed);
         }
         if (t_defer_drain) {   // the caller pushes this outbox once it has appended its frames
@@ -1414,8 +1490,8 @@ private:
     bool drain_locked(int peer) {
         for (;;) {
             int fd = -1;
-            const char* p = nullptr;
-            size_t n = 0;
+            iovec iov[kIovMax];
+            size_t niov = 0;
             {
                 std::lock_guard<std::mutex> g(mu_);
                 if (static_cast<size_t>(peer) >= fds_.size()) return true;
@@ -1423,13 +1499,17 @@ private:
                 if (static_cast<size_t>(peer) < outboxes_.size()) {
                     auto& out = outboxes_[static_cast<size_t>(peer)];
                     if (out.size() == 0) return true;
-                    p = out.front();
-                    n = out.size();
+                    niov = out.gather(iov, kIovMax);
                 }
             }
             if (fd < 0) return false;
-            if (n == 0) return true;
-            const ssize_t sent = ::send(fd, p, n, 0);
+            if (niov == 0) return true;
+            // The segments stay where they are while this runs: appends to this outbox and its consumption both
+            // need the peer's send lock, which the caller holds.
+            msghdr m{};
+            m.msg_iov = iov;
+            m.msg_iovlen = niov;
+            const ssize_t sent = ::sendmsg(fd, &m, 0);
             if (sent > 0) {
                 std::lock_guard<std::mutex> g(mu_);
                 auto& ob = outboxes_[static_cast<size_t>(peer)];
@@ -1470,10 +1550,8 @@ private:
     WhereFn where_ = nullptr;
     mutable std::mutex mu_;
     std::vector<int> fds_;
-    // One outbox per peer, holding whole frames in the order they were submitted. A vector with a
-    // consumed offset rather than a deque, because `send` needs a contiguous run of bytes and a deque
-    // has none. The offset is compacted away once it dominates, so a long run does not keep bytes it
-    // has already sent.
+    // One outbox per peer, holding whole frames in the order they were submitted, as segments that one
+    // `sendmsg` per push hands to the socket (`Outbox`).
     // How long teardown will keep trying to push a peer's queue, and what it gave up on. Reported rather
     // than hidden: a transport that drops data on the way out has to say so, or the next reader of the
     // logs concludes that everything arrived.
@@ -1481,25 +1559,71 @@ private:
     uint64_t discarded_bytes_ = 0;
     uint64_t discarded_links_ = 0;
 
+    // How many segments one push hands to the socket at most.
+    static constexpr size_t kIovMax = 64;
+    // A copied segment is closed once it holds this much, so that one large copied payload does not make every
+    // later header append move it.
+    static constexpr size_t kCopiedSegmentMax = size_t(1) << 20;
+
+    // One run of bytes of an outbox: copied there (headers, and payloads not handed over), or a payload taken
+    // whole from its sender.
+    struct Segment {
+        std::vector<char> copied;
+        Payload owned;
+        size_t off = 0;   // bytes the socket has taken
+        const char* data() const { return owned ? owned.data() : copied.data(); }
+        size_t size() const { return owned ? owned.size() : copied.size(); }
+    };
+
     struct Outbox {
-        std::vector<char> bytes;
-        size_t sent = 0;
+        std::deque<Segment> segments;   // a deque: appending does not move the segments a push is sending from
+        size_t queued = 0;      // bytes not yet taken by the socket
         uint64_t frames = 0;    // frames appended
         uint64_t pushed = 0;    // bytes the socket accepted
         uint64_t blocked = 0;   // times the socket refused
-        size_t size() const { return bytes.size() - sent; }
-        const char* front() const { return bytes.data() + sent; }
+        size_t size() const { return queued; }
+        void append(const char* p, size_t n) {
+            if (n == 0) return;
+            if (segments.empty() or segments.back().owned or segments.back().copied.size() >= kCopiedSegmentMax)
+                segments.emplace_back();
+            auto& v = segments.back().copied;
+            v.insert(v.end(), p, p + n);
+            queued += n;
+        }
+        void append_owned(Payload&& b) {
+            const size_t n = b.size();
+            segments.emplace_back();
+            segments.back().owned = std::move(b);
+            queued += n;
+        }
+        size_t gather(iovec* iov, size_t max) const {
+            size_t k = 0;
+            for (const Segment& sg : segments) {
+                if (k == max) break;
+                iov[k].iov_base = const_cast<char*>(sg.data() + sg.off);
+                iov[k].iov_len = sg.size() - sg.off;
+                ++ k;
+            }
+            return k;
+        }
         void consume(size_t n) {
-            sent += n;
-            if (sent == bytes.size()) { bytes.clear(); sent = 0; }
-            else if (sent > (1u << 20) and sent * 2 > bytes.size()) {
-                bytes.erase(bytes.begin(), bytes.begin() + static_cast<long>(sent));
-                sent = 0;
+            queued -= n;
+            while (n > 0) {
+                Segment& sg = segments.front();
+                const size_t left = sg.size() - sg.off;
+                if (n < left) { sg.off += n; return; }
+                n -= left;
+                PayloadPool::instance().give(std::move(sg.owned));
+                segments.pop_front();
             }
         }
-        void append(const char* p, size_t n) { bytes.insert(bytes.end(), p, p + n); }
+        void clear() {
+            for (Segment& sg : segments) PayloadPool::instance().give(std::move(sg.owned));
+            segments.clear();
+            queued = 0;
+        }
     };
-    std::vector<Outbox> outboxes_;
+    std::deque<Outbox> outboxes_;   // a deque: growing it does not move (copy) the outboxes, which hold buffers
     size_t outbox_budget_ = 64u << 20;              // 64 MB per peer
     std::vector<size_t> reserved_;                  // per peer: room held for frames not yet appended (`reserve`)
     std::atomic<uint64_t> refused_for_budget_{0};
