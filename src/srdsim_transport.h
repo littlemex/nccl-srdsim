@@ -1511,8 +1511,20 @@ private:
 // each outbox that received one, once, and returns those whose push failed (a broken link). The bytes on each
 // stream are the same; only the number of system calls changes, from at least one per frame to at least one per
 // peer. Nests: an inner guard restores the outer one's state.
+//
+// Pushing is the kernel copying the bytes into the socket and sending them, CPU work on the calling thread. With a
+// runner installed (`set_runner`), `finish` pushes the outboxes of different peers on several threads at once and
+// returns when all are pushed, so what it returns and the state it leaves are the same as pushing them one after
+// another: each push holds its peer's send lock, as every push does, and no two pushes are for the same peer.
 class DeferDrain {
 public:
+    // Runs fn(arg, 0) .. fn(arg, n - 1), on several threads or not, and returns when all have returned.
+    using Runner = void (*)(size_t n, void (*fn)(void* arg, size_t i), void* arg);
+    static void set_runner(Runner r) { runner_.store(r, std::memory_order_release); }
+    // Calls of `finish` that pushed at least one peer, and the peers they pushed, since the process started.
+    static uint64_t finishes() { return finishes_.load(std::memory_order_relaxed); }
+    static uint64_t peers_pushed() { return peers_pushed_.load(std::memory_order_relaxed); }
+
     DeferDrain() : prev_flag_(t_defer_drain), prev_list_(t_deferred) {
         t_defer_drain = true;
         t_deferred = &list_;
@@ -1526,8 +1538,23 @@ public:
         std::sort(list_.begin(), list_.end());
         list_.erase(std::unique(list_.begin(), list_.end()), list_.end());
         std::vector<std::pair<SendLinks*, int>> failed;
-        for (const auto& d : list_)
-            if (not d.first->flush(d.second)) failed.push_back(d);
+        if (not list_.empty()) {
+            finishes_.fetch_add(1, std::memory_order_relaxed);
+            peers_pushed_.fetch_add(list_.size(), std::memory_order_relaxed);
+        }
+        std::vector<char> ok(list_.size(), 0);
+        const Runner run = runner_.load(std::memory_order_acquire);
+        if (run != nullptr and list_.size() >= 2) {
+            struct Pushes { std::vector<std::pair<SendLinks*, int>>* list; std::vector<char>* ok; } p{&list_, &ok};
+            run(list_.size(), [](void* arg, size_t i) {
+                auto* q = static_cast<Pushes*>(arg);
+                (*q->ok)[i] = (*q->list)[i].first->flush((*q->list)[i].second) ? 1 : 0;
+            }, &p);
+        } else {
+            for (size_t i = 0; i < list_.size(); ++ i) ok[i] = list_[i].first->flush(list_[i].second) ? 1 : 0;
+        }
+        for (size_t i = 0; i < list_.size(); ++ i)
+            if (not ok[i]) failed.push_back(list_[i]);
         list_.clear();
         return failed;
     }
@@ -1543,6 +1570,8 @@ private:
     std::vector<std::pair<SendLinks*, int>>* prev_list_;
     std::vector<std::pair<SendLinks*, int>> list_;
     bool restored_ = false;
+    static inline std::atomic<Runner> runner_{nullptr};
+    static inline std::atomic<uint64_t> finishes_{0}, peers_pushed_{0};
 };
 
 }   // namespace srdsim

@@ -854,6 +854,77 @@ void test_flush_all_pushes_what_the_socket_refused() {
     ::close(sv[1]);
 }
 
+// T14 `DeferDrain::finish` with a runner pushes several peers' outboxes on several threads. Every peer's stream must
+// still be its frames, whole and in the order they were appended, and a peer whose link broke must be returned, as
+// when the outboxes are pushed one after another.
+std::atomic<size_t> g_runner_tasks{0};
+// One thread per push, all started before any is joined, so the pushes overlap.
+void thread_runner(size_t n, void (*fn)(void*, size_t), void* arg) {
+    g_runner_tasks += n;
+    std::vector<std::thread> ts;
+    for (size_t i = 0; i < n; ++ i) ts.emplace_back([=] { fn(arg, i); });
+    for (auto& t : ts) t.join();
+}
+
+void test_a_parallel_push_keeps_each_stream() {
+    constexpr int kPeers = 8, kBroken = 5;
+    constexpr size_t kFrames = 64, kBytes = 40 * 1024;
+    int sv[kPeers][2];
+    srdsim::SendLinks links;
+    for (int p = 0; p < kPeers; ++ p) {
+        expect(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv[p]) == 0, "T14 a socket pair was created");
+        links.set(p, sv[p][0]);
+    }
+    ::close(sv[kBroken][1]);   // nobody reads this peer: its push must fail and be reported
+    std::vector<std::vector<char>> payload(kPeers * kFrames, std::vector<char>(kBytes));
+    for (size_t f = 0; f < payload.size(); ++ f)
+        for (size_t i = 0; i < kBytes; ++ i) payload[f][i] = static_cast<char>((f * 131 + i * 7) & 0xff);
+    std::vector<std::string> fails(kPeers);
+    std::vector<std::thread> readers;
+    for (int p = 0; p < kPeers; ++ p) {
+        if (p == kBroken) continue;
+        readers.emplace_back([&, p] {
+            for (size_t k = 0; k < kFrames; ++ k) {
+                srdsim::WireHeader h{};
+                std::vector<char> got(kBytes);
+                if (not srdsim::read_all(sv[p][1], &h, sizeof(h)) or h.length != kBytes or
+                    not srdsim::read_all(sv[p][1], got.data(), kBytes)) { fails[p] = ctx("frame %zu cut", k); return; }
+                const size_t f = static_cast<size_t>(p) * kFrames + k;
+                if (h.op_id != f + 1) { fails[p] = ctx("frame %zu has op %llu, not %zu", k, (unsigned long long)h.op_id, f + 1); return; }
+                if (got != payload[f]) { fails[p] = ctx("frame %zu payload differs", k); return; }
+            }
+        });
+    }
+    srdsim::DeferDrain::set_runner(thread_runner);
+    std::vector<std::pair<srdsim::SendLinks*, int>> broken;
+    {
+        srdsim::DeferDrain defer;
+        for (size_t k = 0; k < kFrames; ++ k)
+            for (int p = 0; p < kPeers; ++ p) {
+                const size_t f = static_cast<size_t>(p) * kFrames + k;
+                links.send_placement(p, 0, k * kBytes, payload[f].data(), kBytes, f + 1);
+            }
+        broken = defer.finish();
+    }
+    srdsim::DeferDrain::set_runner(nullptr);
+    for (int i = 0; i < 20000; ++ i) {   // what the sockets refused is pushed by later flushes, as without a runner
+        bool empty = true;
+        for (int p = 0; p < kPeers; ++ p) if (p != kBroken and not links.outbox_empty(p)) empty = false;
+        if (empty) break;
+        links.flush_all();
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+    for (auto& t : readers) t.join();
+    for (int p = 0; p < kPeers; ++ p)
+        if (p != kBroken) expect(fails[p].empty(), ctx("T14 peer %d's stream is its frames in order: %s", p, fails[p].c_str()));
+    expect(g_runner_tasks.load() == kPeers, ctx("T14 finish handed the runner %zu push(es), one per peer (%d)", g_runner_tasks.load(), kPeers));
+    bool reported = false;
+    for (const auto& b : broken) reported = reported or (b.first == &links and b.second == kBroken);
+    expect(reported and broken.size() == 1, ctx("T14 finish returned the broken peer and only it (%zu returned)", broken.size()));
+    links.shutdown_all();
+    for (int p = 0; p < kPeers; ++ p) if (p != kBroken) ::close(sv[p][1]);
+}
+
 int main() {
     test_the_four_silent_losses();
     test_a_finished_connection_releases_its_number();
@@ -865,6 +936,7 @@ int main() {
     test_bad_descriptors_are_refused();
     test_a_signal_word_orders_the_bytes_before_it();
     test_flush_all_pushes_what_the_socket_refused();
+    test_a_parallel_push_keeps_each_stream();
 
     std::printf("%s: %d checks, %d failures\n", g_failures == 0 ? "PASS" : "FAIL", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
