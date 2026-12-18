@@ -158,6 +158,11 @@ struct sd_held {
 	unsigned char frame[];
 };
 
+struct sd_dest {
+	int dev;
+	uint32_t qpn, qkey;
+};
+
 struct sd_qp {
 	struct ibv_qp_ex ex;
 	struct sd_qp *next;		/* in ctx->qps */
@@ -167,6 +172,9 @@ struct sd_qp {
 	bool unsolicited_write_recv;
 	/* IBV_QP_RNR_RETRY: how often the device resends a message the target has no receive for, 7 without limit */
 	uint8_t rnr_retry;
+	/* the destinations (device, QP number, qkey) that have answered a message of this QP with RNR */
+	struct sd_dest *rnr_answered;
+	size_t n_rnr_answered;
 	struct ibv_qp_cap cap;
 	uint32_t sq_outstanding;	/* posted and not completed */
 	struct sd_op *batch, **batch_tail;	/* between wr_start and wr_complete */

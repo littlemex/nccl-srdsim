@@ -644,6 +644,7 @@ EXPORT int ibv_destroy_qp(struct ibv_qp *ibqp)
 		use(&((struct sd_cq *)ibqp->recv_cq)->users, -1);
 	pthread_mutex_destroy(&ibqp->mutex);
 	pthread_cond_destroy(&ibqp->cond);
+	free(qp->rnr_answered);
 	free(qp);
 	return 0;
 }
