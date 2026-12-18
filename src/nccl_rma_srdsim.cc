@@ -548,6 +548,9 @@ struct CollComm {
     std::mutex parked_mu;
     std::map<int, std::deque<Parked>> parked;
     std::map<std::pair<const RmaCtx*, uint64_t>, int> parked_ops;   // (owner, operation) -> units parked
+    // Placements the negative control SRDSIM_SIGNAL_FIRST_EVERY holds until their operation's signal has been sent,
+    // per (owner, operation). Counted in `parked_ops` too, so their operation does not complete while they wait.
+    std::map<std::pair<const RmaCtx*, uint64_t>, std::vector<Parked>> held_for_signal;
     uint64_t units_to_freeze_peer = 0;                 // units sent to `impair.freeze_peer` so far
     std::chrono::steady_clock::time_point frozen_until{};
     bool freeze_done = false;
@@ -2092,6 +2095,40 @@ bool send_unit(CollComm* cc, const srdsim::Unit& u, [[maybe_unused]] RmaCtx* own
                                  /*reserved=*/true);
 }
 
+// Deliberate contract violations, for negative controls. Every other impairment in this project slows the
+// transport down without breaking its promise; these break it on purpose, the way `violate-i1` breaks the
+// ordering promise. They exist because a verification that has never been shown to fail is not known to
+// verify anything: a check passing on a correct backend says nothing until it is also seen to fail on a
+// backend that corrupts or loses a placement.
+//
+//   SRDSIM_CORRUPT_EVERY=N       flip one byte in the middle of every Nth placement applied on this rank
+//   SRDSIM_DROP_EVERY=N          report every Nth placement as applied without writing it
+//   SRDSIM_SIGNAL_FIRST_EVERY=N  on the link, send the signal of a signalled put ahead of its own placements
+//
+// The first two are counted per rank, over device placements only. Each is announced once so a run cannot carry it
+// unnoticed, and each counts what it did, so a test can require that it acted (`srdsim_witness`).
+struct NegativeControl {
+    uint64_t corrupt_every = env_size("SRDSIM_CORRUPT_EVERY", 0);
+    uint64_t drop_every = env_size("SRDSIM_DROP_EVERY", 0);
+    // SRDSIM_GET_LANDED_EARLY: count a get's last reply frame as landed without waiting for its copy into a device
+    // window, as this plugin once did, so a test can show it catches a flush that completes too early.
+    bool get_landed_early = env_size("SRDSIM_GET_LANDED_EARLY", 0) != 0;
+    std::atomic<bool> get_early_announced{false};
+    std::atomic<uint64_t> placements{0};
+    std::atomic<uint64_t> corrupted{0};
+    std::atomic<uint64_t> dropped{0};
+    std::atomic<bool> announced{false};
+    // SRDSIM_SIGNAL_FIRST_EVERY: breaks I1 on the link rather than in the schedule. The schedule still releases a put's
+    // placements before its signal; the sender holds the placements of every signalled put whose operation id is a
+    // multiple of N, sends the signal when it is released, and sends the held placements in the next progress call. So
+    // the signal reaches the target ahead of its data in every delivery mode, by the transport the target receives on.
+    uint64_t signal_first_every = env_size("SRDSIM_SIGNAL_FIRST_EVERY", 0);
+    std::atomic<uint64_t> placements_held{0};
+    std::atomic<uint64_t> signals_ahead{0};   // signals sent while at least one placement of their put was held
+    std::atomic<bool> signal_first_announced{false};
+};
+NegativeControl g_negative;
+
 // The receiving side's writers. Host windows are handled inside the agent; these are installed for
 // device windows, and they are the only CUDA in the plugin.
 #ifdef SRDSIM_WITH_CUDA
@@ -2203,30 +2240,6 @@ void probe_device_health(bool* idle, bool* busy) {
     g_first_device_error.note(rc, "cuStreamQuery from the report");
 }
 
-
-// Deliberate contract violations, for negative controls. Every other impairment in this project slows the
-// transport down without breaking its promise; these two break it on purpose, the way `violate-i1` breaks the
-// ordering promise. They exist because a verification that has never been shown to fail is not known to
-// verify anything: a check passing on a correct backend says nothing until it is also seen to fail on a
-// backend that corrupts or loses a placement.
-//
-//   SRDSIM_CORRUPT_EVERY=N   flip one byte in the middle of every Nth placement applied on this rank
-//   SRDSIM_DROP_EVERY=N      report every Nth placement as applied without writing it
-//
-// Counted per rank, over device placements only, and announced once so a run cannot carry them unnoticed.
-struct NegativeControl {
-    uint64_t corrupt_every = env_size("SRDSIM_CORRUPT_EVERY", 0);
-    uint64_t drop_every = env_size("SRDSIM_DROP_EVERY", 0);
-    // SRDSIM_GET_LANDED_EARLY: count a get's last reply frame as landed without waiting for its copy into a device
-    // window, as this plugin once did, so a test can show it catches a flush that completes too early.
-    bool get_landed_early = env_size("SRDSIM_GET_LANDED_EARLY", 0) != 0;
-    std::atomic<bool> get_early_announced{false};
-    std::atomic<uint64_t> placements{0};
-    std::atomic<uint64_t> corrupted{0};
-    std::atomic<uint64_t> dropped{0};
-    std::atomic<bool> announced{false};
-};
-NegativeControl g_negative;
 
 // A thread's receive ring: its group's slots in turn, each with an event recorded after the copy out of it.
 // A slot is waited for only when it comes round again, so a thread has up to `ring` copies outstanding.
@@ -4236,7 +4249,10 @@ void release_reservation(CollComm* cc, const srdsim::Unit& u) {
 bool send_unit(CollComm* cc, const srdsim::Unit& u, RmaCtx* owner, const void* staged);
 
 // Whether this communicator holds units back at all: a delay, a burst, a signal lag or a frozen link is set.
-bool parks(const CollComm* cc) { return cc->delayer != nullptr or (cc->impair.freeze_peer >= 0 and cc->impair.freeze_ms != 0); }
+bool parks(const CollComm* cc) {
+    return cc->delayer != nullptr or (cc->impair.freeze_peer >= 0 and cc->impair.freeze_ms != 0) or
+           g_negative.signal_first_every != 0;
+}
 
 // The frozen-link impairment counts units actually sent to the frozen peer, and starts its clock at the last one.
 // Called with `parked_mu` held.
@@ -4277,6 +4293,57 @@ bool park_if_delayed(CollComm* cc, const srdsim::Unit& u, RmaCtx* owner) {
     return true;
 }
 
+// The negative control SRDSIM_SIGNAL_FIRST_EVERY: whether `u` belongs to a signalled put it acts on.
+bool signal_first_chosen(const srdsim::Unit& u) {
+    const uint64_t n = g_negative.signal_first_every;
+    return n != 0 and u.op_has_signal and not u.is_get_response and u.kind != srdsim::Unit::Kind::GetRequest and
+           u.op_id % n == 0;
+}
+
+// Holds a placement of a chosen put until its signal has been sent. Returns false when `u` is not one.
+bool hold_for_signal(CollComm* cc, const srdsim::Unit& u, RmaCtx* owner) {
+    if (u.kind != srdsim::Unit::Kind::Placement or not signal_first_chosen(u)) return false;
+    if (not g_negative.signal_first_announced.exchange(true))
+        lifecycle("NEGATIVE CONTROL ACTIVE: SRDSIM_SIGNAL_FIRST_EVERY=%llu sends a signalled put's signal ahead of its "
+                  "placements. Results are wrong by construction.",
+                  static_cast<unsigned long long>(g_negative.signal_first_every));
+    std::lock_guard<std::mutex> g(cc->parked_mu);
+    cc->held_for_signal[{owner, u.op_id}].push_back({u, owner, {}});
+    ++ cc->parked_ops[{owner, u.op_id}];
+    ++ g_negative.placements_held;
+    return true;
+}
+
+// Moves the held placements of `owner` (every owner, with nullptr) or of one operation to the back of their peer's
+// queue, due now, so the next `send_due_parked` sends them. Called with `parked_mu` held.
+void release_held_for_signal_locked(CollComm* cc, const RmaCtx* owner, uint64_t op_id = 0) {
+    const auto now = std::chrono::steady_clock::now();
+    for (auto it = cc->held_for_signal.begin(); it != cc->held_for_signal.end();) {
+        if ((owner != nullptr and it->first.first != owner) or (op_id != 0 and it->first.second != op_id)) { ++ it; continue; }
+        for (auto& p : it->second) { p.due = now; cc->parked[p.u.peer].push_back(p); }
+        it = cc->held_for_signal.erase(it);
+    }
+}
+
+// Sends the signal of a chosen put at once, ahead of its held placements and of anything queued for its peer, then
+// lets the placements go in the next progress call. Returns false when `u` is not such a signal; otherwise `*sent`
+// says whether the signal went.
+bool send_signal_ahead(CollComm* cc, const srdsim::Unit& u, RmaCtx* owner, bool* sent) {
+    if (u.kind != srdsim::Unit::Kind::Signal or not signal_first_chosen(u)) return false;
+    std::lock_guard<std::mutex> g(cc->parked_mu);
+    const auto it = cc->held_for_signal.find({owner, u.op_id});
+    const size_t held = it == cc->held_for_signal.end() ? 0 : it->second.size();
+    *sent = send_unit(cc, u, owner, nullptr);
+    if (*sent and held != 0) {
+        const uint64_t k = ++ g_negative.signals_ahead;
+        if ((k & (k - 1)) == 0)   // at 1, 2, 4, 8, ...
+            lifecycle("negative control: %llu signal(s) sent ahead of their put, this one ahead of %zu placement(s)",
+                      static_cast<unsigned long long>(k), held);
+    }
+    release_held_for_signal_locked(cc, owner, u.op_id);
+    return true;
+}
+
 // Sends every held unit that is due (or every one, with `all`), in order per peer, but nothing to a peer while it
 // is frozen. Returns how many failed to send.
 size_t send_due_parked(CollComm* cc, bool all = false) {
@@ -4307,8 +4374,12 @@ bool parked_holds(const RmaCtx* owner, uint64_t op_id);
 // Units held back for a context that is going away: sent at once, since their operations may already have been
 // reported done, and only what cannot be sent is removed with its room returned.
 void drop_parked(CollComm* cc, const RmaCtx* owner) {
-    if (owner == nullptr) send_due_parked(cc, /*all=*/true);
+    if (owner == nullptr) {
+        { std::lock_guard<std::mutex> g(cc->parked_mu); release_held_for_signal_locked(cc, nullptr); }
+        send_due_parked(cc, /*all=*/true);
+    }
     std::lock_guard<std::mutex> g(cc->parked_mu);
+    release_held_for_signal_locked(cc, owner);
     for (auto& [peer, q] : cc->parked)
         for (auto it = q.begin(); it != q.end();)
             if (owner == nullptr or it->owner == owner) { release_reservation(cc, it->u); it = q.erase(it); } else ++ it;
@@ -4321,6 +4392,7 @@ void drop_parked(CollComm* cc, const RmaCtx* owner) {
 void send_parked_of(CollComm* cc, const RmaCtx* owner) {
     std::vector<CollComm::Parked> failures;
     std::unique_lock<std::mutex> g(cc->parked_mu);
+    release_held_for_signal_locked(cc, owner);
     for (auto& [peer, q] : cc->parked) {
         size_t last = 0;
         bool any = false;
@@ -4545,6 +4617,18 @@ ncclResult_t srdsim_progress(void* rmaCtx) {
         }
         for (size_t i = 0; i < batch.size(); ++ i) {
             const auto& u = batch[i];
+            if (CollComm* oc = owners[i]->coll; oc and g_negative.signal_first_every != 0) {
+                if (hold_for_signal(oc, u, owners[i])) continue;   // sent once its signal has gone
+                bool sent = false;
+                if (send_signal_ahead(oc, u, owners[i], &sent)) {
+                    if (sent) { note_sent_for_freeze(oc, u.peer); continue; }
+                    release_reservation(oc, u);
+                    ++ failed;
+                    noted[i] = true;
+                    note_send_failure(owners[i], u);
+                    continue;
+                }
+            }
             if (CollComm* oc = owners[i]->coll; oc and parks(oc) and park_if_delayed(oc, u, owners[i]))
                 continue;   // sent by a later call, once due
             if (send_unit(owners[i]->coll, u, owners[i], staged[i])) {
@@ -4954,5 +5038,18 @@ ncclRma_v15_t ncclRmaPlugin_v15 = build_newer_op_table<ncclRma_v15_t>();
 #if defined(RMA_V16_H_)
 ncclRma_v16_t ncclRmaPlugin_v16 = build_v16_op_table();
 #endif
+
+// What a negative control has done in this process, by name, so a test can require evidence that the control acted
+// rather than read a pass into a control that never fired: "placements_held" and "signals_ahead" for
+// SRDSIM_SIGNAL_FIRST_EVERY, "corrupted" and "dropped" for SRDSIM_CORRUPT_EVERY and SRDSIM_DROP_EVERY. UINT64_MAX
+// for a name it does not know. NCCL does not look this symbol up.
+uint64_t srdsim_witness(const char* name) {
+    const std::string n = name ? name : "";
+    if (n == "placements_held") return g_negative.placements_held.load();
+    if (n == "signals_ahead") return g_negative.signals_ahead.load();
+    if (n == "corrupted") return g_negative.corrupted.load();
+    if (n == "dropped") return g_negative.dropped.load();
+    return UINT64_MAX;
+}
 
 }   // extern "C"

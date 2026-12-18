@@ -47,6 +47,14 @@ public:
 
     bool hasRmaProperties() const { return HAS_V16(); }
 
+    // What a negative control of the loaded plugin has done in this process (`srdsim_witness` in the plugin), or
+    // UINT64_MAX when the plugin does not export the symbol or does not know `name`.
+    uint64_t witness(const char* name) const {
+        using Fn = uint64_t (*)(const char*);
+        const auto fn = reinterpret_cast<Fn>(lib_ ? dlsym(lib_, "srdsim_witness") : nullptr);
+        return fn ? fn(name) : UINT64_MAX;
+    }
+
     // Every call below goes to the same field of whichever table was loaded.
 #define SRDSIM_TABLE_CALL(expr) \
     (v14_ ? (v14_->expr) : v15_ ? (v15_->expr) : V16(expr))

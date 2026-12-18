@@ -190,6 +190,10 @@ struct Unit {
     // locally-scoped id, so the requester can match it to the right outstanding get().
     bool     is_get_response = false;
     uint64_t get_response_token = 0;
+    // Whether this unit's operation carries a signal, on its placements as well as on the signal unit itself. The
+    // scheduler only carries it; the transport's negative control SRDSIM_SIGNAL_FIRST_EVERY uses it to hold a
+    // signalled put's placements back behind their signal (`nccl_rma_srdsim.cc`).
+    bool     op_has_signal = false;
     // Get: only meaningful when `kind == GetRequest`. `window`/`window_offset` above name where on the
     // peer to read; these name where, in this rank's own numbering, the reply must land, and which
     // rank is asking.
@@ -384,6 +388,7 @@ public:
             }
             u.op_id = p.op.id;
             u.peer = p.op.peer;
+            u.op_has_signal = p.op.has_signal;
             if (opt_.trace)
                 std::fprintf(stderr, "[srdsim] op %llu %s chunk %d/%d\n",
                              static_cast<unsigned long long>(u.op_id),

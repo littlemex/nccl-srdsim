@@ -70,7 +70,7 @@ These change what is reported, or check something at a cost; they leave the data
 
 ## Settings that change the data
 
-Each can change the bytes a run delivers, on purpose. Read once; the three negative controls (`SRDSIM_CORRUPT_EVERY`, `SRDSIM_DROP_EVERY` and `SRDSIM_GET_LANDED_EARLY`) are read when the library is loaded.
+Each can change the bytes a run delivers, on purpose. Read once; the four negative controls (`SRDSIM_CORRUPT_EVERY`, `SRDSIM_DROP_EVERY`, `SRDSIM_GET_LANDED_EARLY` and `SRDSIM_SIGNAL_FIRST_EVERY`) are read when the library is loaded.
 
 | Variable | Type | Default | Effect |
 |---|---|---|---|
@@ -79,6 +79,7 @@ Each can change the bytes a run delivers, on purpose. Read once; the three negat
 | `SRDSIM_CORRUPT_EVERY` | count | off | Negative control: flips one byte in the middle of every Nth device placement this rank applies. Does nothing on host windows or in a build without CUDA. Announced on stderr when active |
 | `SRDSIM_DROP_EVERY` | count | off | Negative control: reports every Nth device placement as applied without writing it. Same scope and announcement |
 | `SRDSIM_GET_LANDED_EARLY` | flag | off | Negative control: counts a get as landed when its last frame's copy into device memory has been queued, not when it has completed, so a flush can complete before the data is there. Does nothing in a build without CUDA, on host windows, with GDRCopy, or with copies waited for. Announced on stderr when active |
+| `SRDSIM_SIGNAL_FIRST_EVERY` | count | off | Negative control: breaks I1 on the link, in every delivery mode. For every signalled put whose operation id is a multiple of N, the sender holds its placements, sends its signal as soon as the schedule releases it, and sends the placements in the next progress call, so the target can see the signal before its data. The put does not complete until its placements have been sent. Announced on stderr when active; what it did is counted for tests (`srdsim_witness`, see [architecture](architecture.md)) |
 
 ## Impairments
 
