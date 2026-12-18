@@ -32,8 +32,8 @@ $(OUT)/libcuda.so.1: $(DRIVER_SRC) $(HEADERS) | $(OUT)
 	$(CC) $(ALL_CFLAGS) $(LDFLAGS_LIB) -Wl,-soname,libcuda.so.1 -o $@ $(DRIVER_SRC) -ldl -lpthread
 	ln -sf libcuda.so.1 $(OUT)/libcuda.so
 
-$(OUT)/libcudart.so.$(CUDART_MAJOR): $(SRC)runtime.c $(HEADERS) $(OUT)/libcuda.so.1
-	$(CC) $(ALL_CFLAGS) $(LDFLAGS_LIB) -Wl,-soname,libcudart.so.$(CUDART_MAJOR) -o $@ $(SRC)runtime.c \
+$(OUT)/libcudart.so.$(CUDART_MAJOR): $(SRC)runtime.c $(SRC)register.c $(SRC)register.h $(HEADERS) $(OUT)/libcuda.so.1
+	$(CC) $(ALL_CFLAGS) $(LDFLAGS_LIB) -Wl,-soname,libcudart.so.$(CUDART_MAJOR) -o $@ $(SRC)runtime.c $(SRC)register.c \
 		-L$(OUT) -l:libcuda.so.1 -Wl,-rpath,'$$ORIGIN'
 	ln -sf libcudart.so.$(CUDART_MAJOR) $(OUT)/libcudart.so
 

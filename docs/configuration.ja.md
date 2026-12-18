@@ -141,6 +141,7 @@ GPU の代役 (`src/gpu` の `libcuda.so.1`、`libcudart.so.13`、`libnvidia-ml.
 | `SRDSIM_GPU_DRIVER_VERSION` | 個数 | ビルドに使ったヘッダの `CUDA_VERSION` | `cuDriverGetVersion` が答える版 |
 | `SRDSIM_GPU_LOG` | フラグ | 無し | 呼び出しを stderr に記録する。値によらず、設定されていれば有効 |
 | `SRDSIM_GPU_STATS` | パス | 無し | プロセスの終了時に、このファイルへ JSON を 1 行追記する: 呼び出しとそれを呼んだライブラリ、実装の無い入口の呼び出し |
+| `SRDSIM_GPU_REGISTRATIONS` | パス | 無し | `__cudaRegisterFatBinaryEnd` のたびに、このファイルへ 1 つの塊を追記する。ラッパーの版、イメージの大きさと FNV-1a、デバイスリンクしたライブラリではその再配置可能なモジュールそれぞれの大きさと FNV-1a を登録の順に、そして登録されたカーネルの名前 (`src/gpu/register.c`) |
 
 ## ホストのトポロジーの代役
 

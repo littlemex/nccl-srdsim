@@ -410,7 +410,7 @@ jobs:
   # reader on binaries nvcc builds with each compression, and on inputs it must refuse.
   gpuexec-fatbin:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     needs: versions
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -431,6 +431,23 @@ jobs:
         run: |
           export PATH="/usr/local/cuda-${CUDA_PKG/-/.}/bin:$PATH"
           tests/gpuexec/fatbin_check.sh "$RUNNER_TEMP/gx"
+      - name: Check gx-index, and the runtime's registration record, on a device-linked program and NCCL's wheel
+        env:
+          CUDA_PKG: ${{ needs.versions.outputs.cuda_default }}
+        run: |
+          export PATH="/usr/local/cuda-${CUDA_PKG/-/.}/bin:$PATH"
+          . ./versions.env
+          python3 -m venv "$RUNNER_TEMP/v"
+          "$RUNNER_TEMP/v/bin/pip" -q download --no-deps "nvidia-nccl-cu13==$NCCL_WHEEL" -d "$RUNNER_TEMP/w"
+          echo "$NCCL_WHEEL_SHA256  $RUNNER_TEMP/w/$NCCL_WHEEL_FILE" | sha256sum -c
+          (cd "$RUNNER_TEMP/w" && python3 -m zipfile -e "$NCCL_WHEEL_FILE" x)
+          lib=$(find "$RUNNER_TEMP/w/x" -name 'libnccl.so*' -type f | head -1)
+          make -s -C src/gpuexec OUT="$RUNNER_TEMP/asan" CFLAGS="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all" all "$RUNNER_TEMP/asan/test-ptxindex"
+          "$RUNNER_TEMP/asan/test-ptxindex"
+          "$RUNNER_TEMP/asan/gx-index" -e ncclDevKernel_AllReduce_f32_RING -t ncclDevFuncTable -f . "$lib" > "$RUNNER_TEMP/asan.all"
+          grep '^closure ' "$RUNNER_TEMP/asan.all"
+          NCCL_CENSUS="tests/gpuexec/census/nccl-cu13-$NCCL_WHEEL.txt" \
+            tests/gpuexec/index_check.sh "$RUNNER_TEMP/gi" "/usr/local/cuda-${CUDA_PKG/-/.}/include" "$lib"
 
   # The libfabric provider, built inside a pinned libfabric that also builds its own efa provider, so the
   # preferred form of FI_PROVIDER_PATH is shown to win over the built-in provider of the same name.

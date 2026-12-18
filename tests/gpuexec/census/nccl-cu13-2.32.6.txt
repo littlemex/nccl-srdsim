@@ -1,0 +1,171 @@
+modules 129 arch 120 version 9.5 target sm_120 symbols 2914 defined 1833 entry 59 func 1473 global 1130 shared 252 const 0 local 0
+closure functions 3 variables 6 instructions 8978 forms 154 direct-calls 1 indirect-calls 1 table-entries 673 table-kept 2 builtins 1 unresolved 0
+function entry module 35 _Z32ncclDevKernel_AllReduce_f32_RING24ncclDevKernelArgsStorageILm4096EE
+function func module 35 _Z37ncclDevFunc_AllReduce_Sum_f32_RING_LLv
+function func module 35 _Z41ncclDevFunc_AllReduce_Sum_f32_RING_SIMPLEv
+variable shared module 0 bytes 36832 ncclShmem
+variable shared module 0 bytes 0 ncclShmemPerWarp
+variable global module 127 bytes 5392 ncclDevFuncTable
+variable global module 35 bytes 538 __unnamed_8
+variable global module 35 bytes 17 $str$1
+variable global module 35 bytes 32 $str
+form add.f32 131
+form add.s16 2
+form add.s32 543
+form add.s64 1246
+form and.b16 49
+form and.b32 368
+form and.b64 110
+form and.pred 23
+form bar.sync 9
+form bar.warp.sync 55
+form barrier.red.or.pred 1
+form barrier.sync.aligned 39
+form bfind.shiftamt.u32 4
+form bra 866
+form bra.uni 182
+form brev.b32 4
+form call 1
+form call.uni 1
+form cvt.s32.s16 1
+form cvt.s64.s32 121
+form cvt.u16.u32 16
+form cvt.u16.u64 4
+form cvt.u32.u16 1
+form cvt.u32.u64 128
+form cvt.u64.u16 6
+form cvt.u64.u32 122
+form cvta.global.u64 3
+form cvta.shared.u64 1
+form cvta.to.global.u64 105
+form cvta.to.shared.u64 8
+form div.s32 5
+form div.s64 3
+form div.u32 3
+form fence.acq_rel.sys 8
+form ld.b32 21
+form ld.b64 46
+form ld.global.b64 1
+form ld.param.b32 1
+form ld.param.b64 3
+form ld.param.v2.b32 2
+form ld.param.v2.b64 2
+form ld.relaxed.gpu.u64 4
+form ld.shared.b16 1
+form ld.shared.b32 106
+form ld.shared.b64 229
+form ld.shared.b8 82
+form ld.shared.v2.b64 6
+form ld.v2.b64 2
+form ld.v2.u64 2
+form ld.volatile.b32 31
+form ld.volatile.b64 15
+form ld.volatile.b8 4
+form ld.volatile.global.b16 32
+form ld.volatile.global.b32 171
+form ld.volatile.global.b64 8
+form ld.volatile.global.b8 64
+form ld.volatile.global.s64 10
+form ld.volatile.global.u64 12
+form ld.volatile.global.v2.b64 81
+form ld.volatile.global.v2.u64 4
+form ld.volatile.global.v4.u32 8
+form ld.volatile.shared.v2.u64 4
+form mad.lo.s32 62
+form mad.lo.s64 12
+form max.s32 20
+form min.s32 9
+form min.s64 15
+form min.u64 4
+form mov.b16 12
+form mov.b32 435
+form mov.b64 248
+form mov.pred 150
+form mov.u32 7
+form mov.u64 5
+form mul.hi.s32 20
+form mul.lo.s32 31
+form mul.lo.s64 34
+form mul.wide.s32 53
+form mul.wide.u32 24
+form multimem.ld_reduce.acquire.sys.global.min.u64 12
+form neg.s16 4
+form neg.s32 4
+form neg.s64 2
+form not.b32 8
+form not.b64 1
+form not.pred 35
+form or.b16 1
+form or.b32 27
+form or.b64 18
+form or.pred 40
+form popc.b32 8
+form popc.b64 1
+form red.global.add.u64 2
+form ret 3
+form selp.b16 16
+form selp.b32 144
+form selp.b64 6
+form selp.s32 1
+form setp.eq.b16 29
+form setp.eq.b32 323
+form setp.eq.b64 79
+form setp.ge.s32 19
+form setp.ge.s64 3
+form setp.ge.u32 18
+form setp.ge.u64 38
+form setp.gt.s32 73
+form setp.gt.u32 23
+form setp.gt.u64 7
+form setp.le.u32 3
+form setp.le.u64 11
+form setp.lt.s32 135
+form setp.lt.s64 6
+form setp.lt.u32 21
+form setp.lt.u64 24
+form setp.ne.b16 37
+form setp.ne.b32 155
+form setp.ne.b64 18
+form setp.ne.s32 1
+form shl.b16 6
+form shl.b32 186
+form shl.b64 128
+form shr.s32 90
+form shr.s64 3
+form shr.u16 11
+form shr.u32 105
+form shr.u64 18
+form st.b32 12
+form st.b64 28
+form st.global.b16 32
+form st.global.b32 146
+form st.global.b64 8
+form st.global.b8 64
+form st.global.v2.b64 74
+form st.param.b32 1
+form st.param.b64 4
+form st.relaxed.sys.global.u64 10
+form st.shared.b16 2
+form st.shared.b32 39
+form st.shared.b64 85
+form st.shared.b8 8
+form st.shared.v2.b32 2
+form st.shared.v2.b64 2
+form st.shared.v2.u64 2
+form st.volatile.b64 20
+form st.volatile.b8 4
+form st.volatile.global.v4.u32 16
+form st.volatile.shared.v2.u64 4
+form sub.s16 1
+form sub.s32 202
+form sub.s64 34
+form vote.sync.all.pred 8
+form vote.sync.any.pred 1
+form vote.sync.ballot.b32 1
+form xor.b32 3
+special %ctaid.x
+special %globaltimer
+special %ntid.x
+special %tid.x
+builtin __assertfail
+every-table-function closure functions 674 variables 879 instructions 4642405 forms 286 direct-calls 820 indirect-calls 1 table-entries 673 table-kept 673 builtins 1 unresolved 0

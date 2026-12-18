@@ -141,6 +141,7 @@ Read by the GPU stand-in (`libcuda.so.1`, `libcudart.so.13` and `libnvidia-ml.so
 | `SRDSIM_GPU_DRIVER_VERSION` | count | `CUDA_VERSION` of the headers it was built with | The version `cuDriverGetVersion` reports |
 | `SRDSIM_GPU_LOG` | flag | unset | Logs calls to stderr; set at all, any value turns it on |
 | `SRDSIM_GPU_STATS` | path | unset | Appends one JSON line per process at exit to this file: the calls made, by the library that made them, and the calls of entry points it does not implement |
+| `SRDSIM_GPU_REGISTRATIONS` | path | unset | Appends one block to this file at each `__cudaRegisterFatBinaryEnd`: the wrapper's version, the image's size and FNV-1a, for a device-linked library each relocatable module's size and FNV-1a in registration order, and the registered kernel names (`src/gpu/register.c`) |
 
 ## Host topology stand-in
 
