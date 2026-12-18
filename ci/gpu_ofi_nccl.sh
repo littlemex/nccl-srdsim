@@ -165,7 +165,8 @@ run() {
                    SRDSIM_SYSFS_ROOT="$WORK/host-sysfs" SRDSIM_SYSFS_STATS="$WORK/runs/$t.$RUN_TAG.sysfs"
                    SRDSIM_GPU_STATS="$WORK/runs/$t.$RUN_TAG.stats" SRDSIM_DEVICE_STATS="$WORK/runs/$t.$RUN_TAG.device"
                    SRDSIM_GDR_STATS="$WORK/runs/$t.$RUN_TAG.gdr"
-                   NCCL_DEBUG=INFO ${PROTO:+OFI_NCCL_PROTOCOL=$PROTO} "$@")
+                   NCCL_DEBUG=INFO ${PROTO:+OFI_NCCL_PROTOCOL=$PROTO}
+                   ${SRDSIM_DEVICE_EVENTS:+SRDSIM_DEVICE_EVENTS=$SRDSIM_DEVICE_EVENTS.$t.$RUN_TAG} "$@")
     local -a xs=()
     local e
     for e in "${envs[@]}"; do xs+=(-x "$e"); done
@@ -339,6 +340,7 @@ for dmabuf in 0 1; do
     done
 done
 
+[ -z "${STOP_AFTER_TESTS:-}" ] || exit $fail
 # Controls, each of which must fail, and for its own reason.
 # The allowance for the known warning holds only for it, once: a passing run's records with the warning twice, or
 # with another count in its text, must fail the check.
