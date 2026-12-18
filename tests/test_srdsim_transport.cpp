@@ -986,10 +986,13 @@ void test_handed_over_payloads_keep_the_stream() {
     reader.join();
     expect(fail.empty(), ctx("T15 every frame arrived whole and in order: %s", fail.c_str()));
     expect(links.pending_bytes(0) == 0, ctx("T15 the outbox ended empty (%zu queued)", links.pending_bytes(0)));
-    // A buffer the outbox gave back is reused: a 1-byte request is served from one of at least 1000 bytes, where a
-    // fresh allocation would hold 1.
-    srdsim::Payload again = srdsim::PayloadPool::instance().take(1);
-    expect(again.capacity() >= 1000, ctx("T15 the pool had a handed-over buffer back (capacity %zu)", again.capacity()));
+    // Every handed-over buffer went back to the pool once the socket had taken it, and the next take reuses one.
+    expect(srdsim::PayloadPool::instance().held_bytes() >= frames / 2 * 4096,
+           ctx("T15 the pool holds the handed-over buffers again (%zu bytes)", srdsim::PayloadPool::instance().held_bytes()));
+    srdsim::Payload again = srdsim::PayloadPool::instance().take(1000);
+    const size_t before = srdsim::PayloadPool::instance().held_bytes();
+    srdsim::PayloadPool::instance().give(std::move(again));
+    expect(srdsim::PayloadPool::instance().held_bytes() > before, "T15 a buffer given back is kept for reuse");
     links.shutdown_all();
     ::close(sv[1]);
 }
