@@ -414,6 +414,8 @@ void progress_rate_after_close(Rank& R) {
         set_flag(0);
     } else {
         wait_flag(0, "sender-done");
+        // A put retires at the sender before it lands here; its signal arrives after its data.
+        R.wait_peer([&] { return R.signal_word(13) == kPuts; }, "signals");
         if (size_t bad = mismatches(R.at(dst), n, 0, 37)) fail("assert", "data", "%zu bytes", bad);
         // a line that counts the placements, so the close below removes a count the monitor has seen
         std::this_thread::sleep_for(std::chrono::milliseconds(1200));
