@@ -36,16 +36,19 @@ build() {
 # must finish and pass; fail means the monitor must find, in every run, a violation matching SIGNATURE. A run
 # that times out or fails without that violation counts against the control: a stall is not a detection.
 runs() {
-    local device=$1 w=$2 expect=$3 sig=$4 flag=${5:-} i ok=0 bad=0 st mst log ev why
+    local device=$1 w=$2 expect=$3 sig=$4 flag=${5:-} vt=draw i ok=0 bad=0 st mst log ev why
     for i in $(seq 1 "$RUNS"); do
         ev="$WORK/events-$device-$w-$i.ndjson"; log="$WORK/monitor-$device-$w-$i.log"; rm -f "$ev"
         case $w in
             msg_order) args=(200) ;;
             destroy_queued) args=(64); flag="--require-queued-destroy" ;;
-            destroy_acked) args=(20); flag="--require-drained-destroy" ;;
+            # The verb wait is off here: during destroy_qp's wait the device would send the queued writes and read
+            # their acknowledgement, which the test build holds back so that it is still queued when the destroy
+            # begins.
+            destroy_acked) args=(20); flag="--require-drained-destroy"; vt=off ;;
         esac
         st=0
-        SRDSIM_DEVICE_EVENTS="$ev" LD_LIBRARY_PATH="$WORK/$device:$WORK/libfabric/lib" \
+        SRDSIM_VERB_TIME=$vt SRDSIM_DEVICE_EVENTS="$ev" LD_LIBRARY_PATH="$WORK/$device:$WORK/libfabric/lib" \
             timeout -k 5 "$TIMEOUT" "$WORK/$w" "${args[@]}" > "$WORK/$w-$device-$i.out" 2>&1 || st=$?
         mst=0
         # shellcheck disable=SC2086
