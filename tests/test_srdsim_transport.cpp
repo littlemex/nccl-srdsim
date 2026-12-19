@@ -925,6 +925,78 @@ void test_a_parallel_push_keeps_each_stream() {
     for (int p = 0; p < kPeers; ++ p) if (p != kBroken) ::close(sv[p][1]);
 }
 
+// T15. A payload handed to the outbox whole (`Payload`) and one copied into it are one stream to the receiver. The
+// frames alternate between the two, the socket is small so every push takes part of a segment, and the reader
+// checks each frame's header and bytes in order. The pool must have the handed-over buffers back at the end, or
+// every placement would allocate one.
+void test_handed_over_payloads_keep_the_stream() {
+    int sv[2];
+    expect(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "T15 a socket pair was created");
+    const int small = 4096;
+    ::setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &small, sizeof(small));
+    ::setsockopt(sv[1], SOL_SOCKET, SO_RCVBUF, &small, sizeof(small));
+    srdsim::SendLinks links;
+    links.set(0, sv[0]);
+    const size_t frames = 64;
+    auto size_of = [](size_t i) { return size_t(1000) + (i * 7919) % 70000; };
+    auto byte_of = [](size_t i, size_t k) { return static_cast<char>((i * 31 + k * 7) & 0xff); };
+    std::string fail;
+    std::thread reader([&] {
+        for (size_t i = 0; i < frames and fail.empty(); ++ i) {
+            srdsim::WireHeader h{};
+            std::vector<char> body(size_of(i));
+            auto read_all = [&](char* p, size_t n) {
+                while (n > 0) {
+                    const ssize_t r = ::read(sv[1], p, n);
+                    if (r <= 0) return false;
+                    p += r;
+                    n -= static_cast<size_t>(r);
+                }
+                return true;
+            };
+            if (not read_all(reinterpret_cast<char*>(&h), sizeof(h)) or h.op_id != i + 1 or h.length != body.size()) {
+                fail = ctx("frame %zu: header op %llu length %llu", i, (unsigned long long)h.op_id,
+                           (unsigned long long)h.length);
+                break;
+            }
+            if (not read_all(body.data(), body.size())) { fail = ctx("frame %zu: short body", i); break; }
+            for (size_t k = 0; k < body.size(); ++ k)
+                if (body[k] != byte_of(i, k)) { fail = ctx("frame %zu: byte %zu differs", i, k); break; }
+        }
+    });
+    for (size_t i = 0; i < frames; ++ i) {
+        const size_t n = size_of(i);
+        bool ok;
+        if (i % 2 == 0) {
+            srdsim::Payload b = srdsim::PayloadPool::instance().take(n);
+            for (size_t k = 0; k < n; ++ k) b.data()[k] = byte_of(i, k);
+            ok = links.send_placement(0, 0, 0, std::move(b), uint64_t(i) + 1);
+        } else {
+            std::vector<char> c(n);
+            for (size_t k = 0; k < n; ++ k) c[k] = byte_of(i, k);
+            ok = links.send_placement(0, 0, 0, c.data(), n, uint64_t(i) + 1);
+        }
+        expect(ok, ctx("T15 frame %zu was accepted", i));
+        links.flush_all();
+    }
+    for (int i = 0; i < 20000 and links.pending_bytes(0) > 0; ++ i) {
+        links.flush_all();
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+    reader.join();
+    expect(fail.empty(), ctx("T15 every frame arrived whole and in order: %s", fail.c_str()));
+    expect(links.pending_bytes(0) == 0, ctx("T15 the outbox ended empty (%zu queued)", links.pending_bytes(0)));
+    // Every handed-over buffer went back to the pool once the socket had taken it, and the next take reuses one.
+    expect(srdsim::PayloadPool::instance().held_bytes() >= frames / 2 * 4096,
+           ctx("T15 the pool holds the handed-over buffers again (%zu bytes)", srdsim::PayloadPool::instance().held_bytes()));
+    srdsim::Payload again = srdsim::PayloadPool::instance().take(1000);
+    const size_t before = srdsim::PayloadPool::instance().held_bytes();
+    srdsim::PayloadPool::instance().give(std::move(again));
+    expect(srdsim::PayloadPool::instance().held_bytes() > before, "T15 a buffer given back is kept for reuse");
+    links.shutdown_all();
+    ::close(sv[1]);
+}
+
 int main() {
     test_the_four_silent_losses();
     test_a_finished_connection_releases_its_number();
@@ -937,6 +1009,7 @@ int main() {
     test_a_signal_word_orders_the_bytes_before_it();
     test_flush_all_pushes_what_the_socket_refused();
     test_a_parallel_push_keeps_each_stream();
+    test_handed_over_payloads_keep_the_stream();
 
     std::printf("%s: %d checks, %d failures\n", g_failures == 0 ? "PASS" : "FAIL", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
