@@ -6,12 +6,14 @@
  *
  *   gx-index [-a ARCH] [-m] [-x DIR] FILE
  *   gx-index [-a ARCH] -e ENTRY [-e ENTRY...] [-t TABLE -f ERE] FILE
+ *   gx-index [-a ARCH] -E [-t TABLE -f ERE] FILE
  *
  *   -a ARCH   the PTX architecture to read, as 120, compute_120 or sm_120 (default: the only one present;
  *             refused when there are several)
  *   -m        one line per module: index, size of its fatbinary image, FNV-1a of the image, PTX bytes
  *   -x DIR    writes each module's PTX as DIR/<index>.ptx
  *   -e ENTRY  a root of the closure: a symbol name, or a substring that matches exactly one .entry
+ *   -E        every defined .entry is a root: the census of all the code a launch can reach
  *   -t TABLE  a variable whose initializer lists functions (NCCL: ncclDevFuncTable); of those, follow only
  *   -f ERE    the names that match this POSIX extended regular expression
  *
@@ -52,20 +54,6 @@ static int keep(const char *name, void *arg)
 }
 
 /* 120, compute_120 or sm_120; 0 when s is none of them. */
-static unsigned parse_arch(const char *s)
-{
-	char *end;
-	unsigned long v;
-
-	if (!strncmp(s, "compute_", 8))
-		s += 8;
-	else if (!strncmp(s, "sm_", 3))
-		s += 3;
-	errno = 0;
-	v = strtoul(s, &end, 10);
-	return *s >= '0' && *s <= '9' && !*end && !errno && v && v < 10000 ? (unsigned)v : 0;
-}
-
 static const char *kind_name(enum gx_sym_kind k)
 {
 	static const char *const n[] = { "entry", "func", "global", "shared", "const", "local" };
@@ -77,20 +65,22 @@ int main(int argc, char **argv)
 {
 	const char *table = NULL, *filter = NULL, *why = NULL, *dir = NULL, *entries[64];
 	unsigned arch = 0, nentries = 0, nmods = 0;
-	int c, fd, list = 0, rc = 0;
+	int c, fd, list = 0, rc = 0, every = 0;
 	struct gx_relfatbin_module *mods;
 	struct gx_ptx_module *pm;
 	struct gx_ptx_index *ix;
 	const unsigned char *m;
 	struct stat st;
 
-	while ((c = getopt(argc, argv, "a:me:t:f:x:")) != -1) {
-		if (c == 'a' && (arch = parse_arch(optarg)))
+	while ((c = getopt(argc, argv, "a:me:Et:f:x:")) != -1) {
+		if (c == 'a' && (arch = gx_arch_parse(optarg)))
 			continue;
 		if (c == 'm')
 			list = 1;
 		else if (c == 'e' && nentries < sizeof(entries) / sizeof(entries[0]))
 			entries[nentries++] = optarg;
+		else if (c == 'E')
+			every = 1;
 		else if (c == 't')
 			table = optarg;
 		else if (c == 'f')
@@ -100,8 +90,8 @@ int main(int argc, char **argv)
 		else
 			optind = argc + 1;	/* usage */
 	}
-	if (optind != argc - 1 || (!table != !filter)) {
-		fprintf(stderr, "usage: gx-index [-a ARCH] [-m] [-x DIR] [-e ENTRY]... [-t TABLE -f ERE] FILE\n");
+	if (optind != argc - 1 || (!table != !filter) || (every && nentries)) {
+		fprintf(stderr, "usage: gx-index [-a ARCH] [-m] [-x DIR] [-e ENTRY... | -E] [-t TABLE -f ERE] FILE\n");
 		return 1;
 	}
 	fd = open(argv[optind], O_RDONLY);
@@ -162,8 +152,11 @@ int main(int argc, char **argv)
 			return 1;
 		}
 	}
-	if (nentries) {
-		long roots[64];
+	if (nentries || every) {
+		long *roots = calloc(gx_ptx_nsyms(ix) + 1, sizeof(*roots));
+
+		if (!roots)
+			abort();
 		regex_t re;
 		struct gx_closure cl;
 
@@ -191,6 +184,9 @@ int main(int argc, char **argv)
 			}
 			roots[e] = found;
 		}
+		for (size_t i = 0; every && i < gx_ptx_nsyms(ix); i++)
+			if (gx_ptx_sym_at(ix, i)->kind == GX_SYM_ENTRY && gx_ptx_sym_at(ix, i)->defined)
+				roots[nentries++] = (long)i;
 		if (filter && regcomp(&re, filter, REG_EXTENDED | REG_NOSUB)) {
 			fprintf(stderr, "gx-index: -f %s is not an extended regular expression\n", filter);
 			return 1;
@@ -224,6 +220,7 @@ int main(int argc, char **argv)
 		if (cl.nunresolved && !rc)
 			rc = 5;
 		gx_closure_free(&cl);
+		free(roots);
 		if (filter)
 			regfree(&re);
 	}

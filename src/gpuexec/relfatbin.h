@@ -31,4 +31,7 @@ int gx_relfatbin_read(const void *elf, size_t len, unsigned arch, struct gx_relf
 		      const char **why);
 void gx_relfatbin_free(struct gx_relfatbin_module *mods, unsigned n);
 
+/* A PTX architecture as the tools take it (90, sm_90, compute_90): its number, 0 when s is not one. */
+unsigned gx_arch_parse(const char *s);
+
 #endif
