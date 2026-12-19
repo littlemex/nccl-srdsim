@@ -32,7 +32,8 @@ PTX is the input because it is the one form NVIDIA documents ([PTX ISA](https://
 |---|---|---|
 | S1a | Reading the fatbinary: `src/gpuexec/fatbin.{h,c}` and the `gx-fatbin` tool, which list a binary's entries and extract its PTX, uncompressed (LZ4 and zstd) | this page's first slice; checked in CI against `cuobjdump` |
 | S1b-1 | Reading the relocatable device code: `src/gpuexec/ptxindex.{h,c}`, `ptxclosure.c` and the `gx-index` tool, which index the PTX of every module in `__nv_relfatbin`, link it by the PTX ISA's linkage rules, and give the closure of a kernel with its census; the L1 runtime's registration entry points (`src/gpu/register.c`) | this change; checked in CI against `cuobjdump` and NCCL's wheel |
-| S1b-2 to S1b-4 | The parser and decoder for the census, the executor, launch through L1, and conformance kernels for each control (`GX_E_UNKNOWN_FORM`, `GX_E_NO_PTX`, `GX_E_FAULT`, `GX_E_SPIN_STALL`) | next |
+| S1b-2a | The table of instruction forms (`src/gpuexec/forms.tsv`, `tools/gx_forms.py`): one row per form string of NCCL's code, with its decoded attributes and a status, checked in CI against the census of every `ncclDevFuncTable` entry | this change |
+| S1b-2b to S1b-4 | The decoder and `gx-check`, the executor, launch through L1, and conformance kernels for each control (`GX_E_UNKNOWN_FORM`, `GX_E_NO_PTX`, `GX_E_FAULT`, `GX_E_SPIN_STALL`) | next |
 | S2 | NCCL's intra-node AllReduce on the engine | after S1b |
 | S3 | NCCL's network path through the real aws-ofi-nccl plugin, with the kernels on the engine | after S2 |
 
@@ -73,6 +74,25 @@ tests/gpuexec/index_check.sh /tmp/gx-index "$CUDA_HOME/include" /path/to/libnccl
 ```
 
 It needs `nvcc`, `cuobjdump`, `objcopy`, `python3`, `sha256sum` and the headers of liblz4 and libzstd. It runs the index's own tests on PTX written by hand (`tests/gpuexec/test_ptxindex.c`, one rule per check). It then builds a device-linked program of two translation units, and requires gx-index's PTX to be identical to `cuobjdump`'s and the closure of its kernel to cross into the second unit and resolve every name. The census must equal the one `tests/gpuexec/ptx_census.py` counts independently (by lines, not by tokens), and building the program with `-lineinfo`, which adds `.loc` lines, must leave the closure and the census unchanged. Run against the stand-in's runtime, the program's version-2 registration must list the same modules, bytes and order, that gx-index read from the file, and its kernel launch must be refused with `cudaErrorNotSupported` returned once by `cudaGetLastError`. For each library given, it requires the same PTX as `cuobjdump`, and a closure of `NCCL_ENTRY` through `ncclDevFuncTable` that resolves every name, both for `NCCL_FUNCS` and for every function of the table, with the independent census. With `NCCL_CENSUS=FILE`, the first library's closure and census must equal FILE; CI passes `tests/gpuexec/census/nccl-cu13-<NCCL_WHEEL>.txt` and checks the wheel against `NCCL_WHEEL_SHA256`, so a new NCCL version shows up as a difference in that file. The controls are a binary without `__nv_relfatbin` (exit 2) and a damaged image (exit 3).
+
+## The table of instruction forms
+
+`src/gpuexec/forms.tsv` lists every instruction form the engine knows, one row per form string as the census spells it (`ld.volatile.global.v4.u32`, `setp.ne.s32`). A row holds what the string means, decoded once by `tools/gx_forms.py`: the opcode, the opcode's own words (`hi`, `wide`, `satfinite`), the operand types in order, the state space, the memory order and scope, the vector count, the rounding and the comparison. The engine reads these columns and parses no modifier itself.
+
+Each modifier is classified by its kind, and a modifier the grammar does not know is an error (exit 4). So a new NCCL version that emits a new modifier fails at the grammar instead of decoding to the nearest known form.
+
+A row's status says what the engine does with the form:
+- `exec`: it runs the form.
+- `trap`: a module that uses the form loads, and a thread that reaches it stops the launch with `GX_E_UNKNOWN_FORM`. This is for paths a host does not take, such as `multimem` without NVLS.
+- `decode`: a module that uses the form is refused at load.
+
+Every row is `decode` until the executor runs its form.
+
+```bash
+tests/gpuexec/forms_check.sh CENSUS
+```
+
+CENSUS is `gx-index -e ncclDevKernel_AllReduce_f32_RING -t ncclDevFuncTable -f . libnccl.so.2`, the closure of every table entry: 286 forms for NCCL 2.32.6. The check requires that every row is what the grammar decodes its string to, and that every form of the census has a row; a missing form is named, with exit 6 (`GX_E_UNKNOWN_FORM`). Its controls require that an unknown modifier, a table without one of the census's forms, and a row whose attributes differ from its string each fail. CI runs it on the census of the pinned wheel.
 
 ## Checking the fatbinary reader
 

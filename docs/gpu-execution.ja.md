@@ -32,7 +32,8 @@ L2 は NCCL のデバイス側、つまり NCCL が起動するカーネルと�
 |---|---|---|
 | S1a | fatbinary の読み取り。`src/gpuexec/fatbin.{h,c}` と `gx-fatbin` で、バイナリの中身を一覧にし、PTX を展開して (LZ4 と zstd) 取り出す | 最初の区切り。CI で `cuobjdump` と照らす |
 | S1b-1 | 再配置可能なデバイスコードの読み取り: `src/gpuexec/ptxindex.{h,c}`、`ptxclosure.c` と `gx-index`。`__nv_relfatbin` のすべてのモジュールの PTX を索引にし、PTX ISA の結合の規則でつなぎ、カーネルの閉包とそのセンサスを出す。L1 のランタイムの登録の入口 (`src/gpu/register.c`) | この変更。CI で `cuobjdump` と NCCL の wheel に照らして確かめる |
-| S1b-2〜S1b-4 | センサスに対するパーサとデコーダ、実行器、L1 を通した起動、各失敗 (`GX_E_UNKNOWN_FORM`、`GX_E_NO_PTX`、`GX_E_FAULT`、`GX_E_SPIN_STALL`) を確かめるカーネル | 次 |
+| S1b-2a | 命令の形の表 (`src/gpuexec/forms.tsv`、`tools/gx_forms.py`)。NCCL のコードに現れる形の文字列ごとに 1 行で、読み解いた属性と状態を持つ。CI で `ncclDevFuncTable` の全項目のセンサスと照らし合わせる | この変更 |
+| S1b-2b〜S1b-4 | デコーダと `gx-check`、実行器、L1 を通した起動、各失敗 (`GX_E_UNKNOWN_FORM`、`GX_E_NO_PTX`、`GX_E_FAULT`、`GX_E_SPIN_STALL`) を確かめるカーネル | 次 |
 | S2 | エンジンの上の NCCL のノード内 AllReduce | S1b のあと |
 | S3 | カーネルをエンジンで動かし、本物の aws-ofi-nccl プラグインを通す NCCL のネットワークの道 | S2 のあと |
 
@@ -73,6 +74,25 @@ tests/gpuexec/index_check.sh /tmp/gx-index "$CUDA_HOME/include" /path/to/libnccl
 ```
 
 `nvcc`、`cuobjdump`、`objcopy`、`python3`、`sha256sum` と、liblz4 と libzstd のヘッダが要る。まず手で書いた PTX で索引そのものの試験 (`tests/gpuexec/test_ptxindex.c`、1 つの確かめに 1 つの規則) を流す。次に 2 つの翻訳単位からなるデバイスリンクしたプログラムを作り、gx-index の PTX が `cuobjdump` のものと同じであること、カーネルの閉包が 2 つ目の単位まで届いてすべての名前が解決することを求める。命令の数と形は、`tests/gpuexec/ptx_census.py` が別の読み方 (字句ではなく行) で数えたものと一致しなければならない。`.loc` 行が入る `-lineinfo` 付きでビルドしても、閉包と数は変わってはならない。代役のランタイムで動かしたそのプログラムの版 2 の登録が、gx-index がファイルから読んだのと同じモジュールを、同じ大きさと順で並べること、そしてカーネルの起動が拒まれ、`cudaGetLastError` が `cudaErrorNotSupported` を 1 回だけ返すことも求める。渡した各ライブラリには、`cuobjdump` と同じ PTX と、`ncclDevFuncTable` を通した `NCCL_ENTRY` の閉包がすべての名前を解決することを、`NCCL_FUNCS` と表の全関数の両方で、別の読み方の数と合わせて求める。`NCCL_CENSUS=FILE` を付けると、1 つ目のライブラリの閉包と数が FILE と一致しなければならない。CI は `tests/gpuexec/census/nccl-cu13-<NCCL_WHEEL>.txt` を渡し、wheel を `NCCL_WHEEL_SHA256` と照らすので、NCCL の新しい版はこのファイルの差分として現れる。対照は、`__nv_relfatbin` の無いバイナリ (終了コード 2) と、壊したイメージ (終了コード 3) である。
+
+## 命令の形の表
+
+`src/gpuexec/forms.tsv` は、エンジンが知っている命令の形を、センサスが書く形の文字列 (`ld.volatile.global.v4.u32`、`setp.ne.s32`) ごとに 1 行で並べたものである。各行は、その文字列が何を意味するかを持つ。`tools/gx_forms.py` が一度だけ読み解いたもので、命令の名前、その命令だけの語 (`hi`、`wide`、`satfinite`)、オペランドの型を順に、状態空間、メモリの順序と範囲、ベクトルの数、丸め、比較である。エンジンはこの列を読み、修飾子を自分では解釈しない。
+
+修飾子はそれぞれ種類で分けられ、文法が知らない修飾子は誤りになる (終了コード 4)。新しい版の NCCL が新しい修飾子を出したときは、いちばん近い既知の形として読まれるのではなく、文法のところで失敗する。
+
+行の状態は、エンジンがその形をどう扱うかを表す:
+- `exec`: その形を実行する。
+- `trap`: その形を使うモジュールは読み込める。スレッドがその形に達すると、起動を `GX_E_UNKNOWN_FORM` で止める。NVLS の無い `multimem` のように、そのホストでは通らない道のための状態である。
+- `decode`: その形を使うモジュールを、読み込みの時点で断る。
+
+実行器がその形を実行するまで、どの行も `decode` である。
+
+```bash
+tests/gpuexec/forms_check.sh CENSUS
+```
+
+CENSUS は `gx-index -e ncclDevKernel_AllReduce_f32_RING -t ncclDevFuncTable -f . libnccl.so.2` で、表の全項目の閉包である。NCCL 2.32.6 では 286 の形になる。確かめるのは次の 2 つである。どの行も、その文字列を文法が読み解いたとおりであること。センサスのどの形にも行があること。行の無い形は名前を挙げ、終了コード 6 (`GX_E_UNKNOWN_FORM`) で失敗する。対照として、知らない修飾子、センサスの形を 1 つ欠いた表、属性が文字列と食い違う行が、それぞれ失敗することも確かめる。CI は固定した wheel のセンサスでこれを流す。
 
 ## fatbinary の読み取りを確かめる
 
