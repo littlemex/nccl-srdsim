@@ -204,6 +204,7 @@ int sd_req_notify_cq(struct ibv_cq *ibcq, int solicited)
 
 static struct ibv_cq_ex *create_cq(struct ibv_context *c, struct ibv_cq_init_attr_ex *attr)
 {
+	sd_verb_wait(SD_VERB_CREATE_CQ);
 	struct sd_cq *cq;
 
 	if (!attr->cqe || attr->cqe > SD_MAX_CQE) {
@@ -281,6 +282,7 @@ EXPORT int sd_efadv_query_cq(struct ibv_cq *cq, struct efadv_cq_attr *attr, uint
 
 EXPORT int ibv_destroy_cq(struct ibv_cq *ibcq)
 {
+	sd_verb_wait(SD_VERB_DESTROY_CQ);
 	struct sd_cq *cq = (struct sd_cq *)ibcq;
 
 	/* SD_MUTATION_CQ_IN_USE builds the stand-in wrong on purpose, for the CI's mutation control. */

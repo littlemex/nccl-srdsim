@@ -58,4 +58,38 @@
 #define SD_RNR_HOLD_US		80
 #define SD_RNR_FIRST_HOLD_US	38900
 
+/*
+ * How long each control verb takes on a real EFA device, as quantiles (p10, median, p90) in microseconds.
+ * Recorded on p6-b200 (rdma-core 65.0, libfabric 2.7.0amzn4.0, tests/device/verbprobe.c, 200 rounds of 1 MiB),
+ * on rdmap79s0, the device on the GPU's NUMA node. Registration of GPU memory, by address or by DMA-BUF, takes
+ * about what host memory takes. The stand-in waits for a time drawn from these quantiles before it does the verb,
+ * so that a verb's effect is seen no earlier than on the device (SRDSIM_VERB_TIME, device.c). Where in the call the
+ * device's effect lands is not recorded.
+ */
+enum sd_verb {
+	SD_VERB_CREATE_CQ,
+	SD_VERB_CREATE_QP,
+	SD_VERB_MODIFY_QP_INIT,
+	SD_VERB_MODIFY_QP_RTR,
+	SD_VERB_MODIFY_QP_RTS,
+	SD_VERB_REG_MR,
+	SD_VERB_REG_DMABUF_MR,
+	SD_VERB_DEREG_MR,
+	SD_VERB_DESTROY_QP,
+	SD_VERB_DESTROY_CQ,
+	SD_VERB_N
+};
+#define SD_VERB_TIME_US { \
+	[SD_VERB_CREATE_CQ]	 = { 214.2, 264.8, 286.6 },	/* observed */ \
+	[SD_VERB_CREATE_QP]	 = { 352.3, 383.7, 429.6 },	/* observed */ \
+	[SD_VERB_MODIFY_QP_INIT] = { 270.6, 331.6, 352.7 },	/* observed */ \
+	[SD_VERB_MODIFY_QP_RTR]	 = { 275.6, 287.4, 348.3 },	/* observed */ \
+	[SD_VERB_MODIFY_QP_RTS]	 = { 274.3, 286.7, 338.2 },	/* observed */ \
+	[SD_VERB_REG_MR]	 = { 287.2, 348.3, 379.4 },	/* observed */ \
+	[SD_VERB_REG_DMABUF_MR]	 = { 294.6, 315.9, 338.2 },	/* observed */ \
+	[SD_VERB_DEREG_MR]	 = { 282.7, 300.7, 361.7 },	/* observed */ \
+	[SD_VERB_DESTROY_QP]	 = { 390.6, 444.1, 494.0 },	/* observed */ \
+	[SD_VERB_DESTROY_CQ]	 = { 200.4, 261.3, 283.0 },	/* observed */ \
+}
+
 #endif

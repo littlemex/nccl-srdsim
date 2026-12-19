@@ -394,6 +394,7 @@ static int bind_qp(int device, uint32_t *qpn)
 
 static struct ibv_qp *create_qp(struct ibv_context *c, struct ibv_qp_init_attr_ex *attr, bool unsolicited)
 {
+	sd_verb_wait(SD_VERB_CREATE_QP);
 	struct sd_context *ctx = sd_ctx(c);
 	struct sd_qp *qp;
 	uint32_t qpn;
@@ -564,6 +565,9 @@ EXPORT struct ibv_qp_ex *ibv_qp_to_qp_ex(struct ibv_qp *qp)
 
 EXPORT int ibv_modify_qp(struct ibv_qp *ibqp, struct ibv_qp_attr *attr, int mask)
 {
+	if ((mask & IBV_QP_STATE) && attr->qp_state >= IBV_QPS_INIT && attr->qp_state <= IBV_QPS_RTS)
+		sd_verb_wait(attr->qp_state == IBV_QPS_INIT ? SD_VERB_MODIFY_QP_INIT :
+			     attr->qp_state == IBV_QPS_RTR ? SD_VERB_MODIFY_QP_RTR : SD_VERB_MODIFY_QP_RTS);
 	struct sd_qp *qp = qp_of(ibqp);
 	struct sd_context *ctx = sd_ctx(ibqp->context);
 
@@ -601,6 +605,7 @@ static void orphan_cqes(struct ibv_cq *ibcq, uint32_t qp_num)
 
 EXPORT int ibv_destroy_qp(struct ibv_qp *ibqp)
 {
+	sd_verb_wait(SD_VERB_DESTROY_QP);
 	struct sd_qp *qp = qp_of(ibqp);
 	struct sd_context *ctx = sd_ctx(ibqp->context);
 	struct sd_qp **p;

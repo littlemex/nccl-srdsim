@@ -100,6 +100,14 @@ static inline void use(atomic_int *n, int d)
 }
 bool sd_log_enabled(void);
 
+/*
+ * Waits, before a control verb does its work, for a time drawn from the device's recorded quantiles for that verb
+ * (SD_VERB_TIME_US). SRDSIM_VERB_TIME=off turns the wait off; SRDSIM_VERB_TIME=median waits the median every
+ * time; the default draws from the quantiles, with SRDSIM_SEED choosing the sequence. Called without any lock held,
+ * so that the wait blocks only the calling thread, as the device's own verbs do.
+ */
+void sd_verb_wait(enum sd_verb v);
+
 static inline struct sd_context *sd_ctx(struct ibv_context *c)
 {
 	return (struct sd_context *)((char *)c - offsetof(struct verbs_context, context));

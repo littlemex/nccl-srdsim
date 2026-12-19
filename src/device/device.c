@@ -25,6 +25,7 @@
 #include <string.h>
 #include <limits.h>
 #include <sys/eventfd.h>
+#include <time.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -589,9 +590,81 @@ EXPORT int ibv_dealloc_pd(struct ibv_pd *pd)
 	return 0;
 }
 
+enum { SD_VT_DRAW, SD_VT_MEDIAN, SD_VT_OFF };
+static int vt_mode = -1;
+static uint64_t vt_seed;
+static pthread_once_t vt_once = PTHREAD_ONCE_INIT;
+
+static void vt_init(void)
+{
+	const char *v = getenv("SRDSIM_VERB_TIME"), *seed = getenv("SRDSIM_SEED");
+
+	vt_mode = !v || !*v || !strcmp(v, "draw") ? SD_VT_DRAW : !strcmp(v, "median") ? SD_VT_MEDIAN :
+		  !strcmp(v, "off") ? SD_VT_OFF : -1;
+	if (vt_mode < 0) {
+		fprintf(stderr, "srdsim: SRDSIM_VERB_TIME=%s is not draw, median or off\n", v);
+		abort();
+	}
+	vt_seed = seed && *seed ? strtoull(seed, NULL, 0) : (uint64_t)getpid() * 0x9e3779b97f4a7c15ULL;
+}
+
+/* A value of the quantile function through (0.1, p10), (0.5, median) and (0.9, p90), flat outside them. */
+static double vt_quantile(const double q[3], double u)
+{
+	if (u <= 0.1)
+		return q[0];
+	if (u <= 0.5)
+		return q[0] + (q[1] - q[0]) * (u - 0.1) / 0.4;
+	if (u <= 0.9)
+		return q[1] + (q[2] - q[1]) * (u - 0.5) / 0.4;
+	return q[2];
+}
+
+void sd_verb_wait(enum sd_verb v)
+{
+	static const double times[SD_VERB_N][3] = SD_VERB_TIME_US;
+	static _Thread_local uint64_t state;
+	double us;
+
+	pthread_once(&vt_once, vt_init);
+	if (vt_mode == SD_VT_OFF)
+		return;
+	if (vt_mode == SD_VT_MEDIAN) {
+		us = times[v][1];
+	} else {
+		/* splitmix64, one sequence per thread from the seed and the thread's first draw's address */
+		if (!state)
+			state = vt_seed ^ (uint64_t)(uintptr_t)&state;
+		uint64_t z = (state += 0x9e3779b97f4a7c15ULL);
+		z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+		z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+		z ^= z >> 31;
+		us = vt_quantile(times[v], (double)(z >> 11) / 9007199254740992.0);
+	}
+	/*
+	 * Sleep to 100 us before the deadline and spin the rest: a sleep alone ends late by the thread's timer slack
+	 * (50 us by default), which is a sixth of a verb's time.
+	 */
+	struct timespec now, until;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	const int64_t end = (int64_t)now.tv_sec * 1000000000 + now.tv_nsec + (int64_t)(us * 1e3);
+	const int64_t wake = end - 100000;
+	if (wake > (int64_t)now.tv_sec * 1000000000 + now.tv_nsec) {
+		until.tv_sec = wake / 1000000000;
+		until.tv_nsec = wake % 1000000000;
+		while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &until, NULL) == EINTR)
+			;
+	}
+	do
+		clock_gettime(CLOCK_MONOTONIC, &now);
+	while ((int64_t)now.tv_sec * 1000000000 + now.tv_nsec < end);
+}
+
+
 EXPORT struct ibv_mr *ibv_reg_mr_iova2(struct ibv_pd *pd, void *addr, size_t length,
 				       uint64_t iova, unsigned int access)
 {
+	sd_verb_wait(SD_VERB_REG_MR);
 	struct sd_context *sc = ctx_of(pd->context);
 	struct sd_mr *m;
 
@@ -655,6 +728,7 @@ struct sd_mr *sd_mr_find(struct sd_context *ctx, uint32_t key)
 EXPORT struct ibv_mr *ibv_reg_dmabuf_mr(struct ibv_pd *pd, uint64_t offset, size_t length,
 					uint64_t iova, int fd, int access)
 {
+	sd_verb_wait(SD_VERB_REG_DMABUF_MR);
 	struct sd_context *sc = ctx_of(pd->context);
 	const char *on = getenv("SRDSIM_DEVICE_DMABUF");
 	unsigned char *host;
@@ -702,6 +776,7 @@ EXPORT struct ibv_mr *ibv_reg_dmabuf_mr(struct ibv_pd *pd, uint64_t offset, size
 
 EXPORT int ibv_dereg_mr(struct ibv_mr *mr)
 {
+	sd_verb_wait(SD_VERB_DEREG_MR);
 	struct sd_context *sc = ctx_of(mr->context);
 	struct sd_mr **p;
 
