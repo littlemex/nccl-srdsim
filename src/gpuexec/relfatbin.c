@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -176,4 +177,18 @@ void gx_relfatbin_free(struct gx_relfatbin_module *mods, unsigned n)
 	for (unsigned i = 0; i < n; i++)
 		free(mods[i].ptx);
 	free(mods);
+}
+
+unsigned gx_arch_parse(const char *s)
+{
+	char *end;
+	unsigned long v;
+
+	if (!strncmp(s, "compute_", 8))
+		s += 8;
+	else if (!strncmp(s, "sm_", 3))
+		s += 3;
+	errno = 0;
+	v = strtoul(s, &end, 10);
+	return *s >= '0' && *s <= '9' && !*end && !errno && v && v < 10000 ? (unsigned)v : 0;
 }

@@ -65,12 +65,14 @@ ld.global.b16	decode	ld		b16	global			1
 ld.global.b32	decode	ld		b32	global			1		
 ld.global.b64	decode	ld		b64	global			1		
 ld.global.b8	decode	ld		b8	global			1		
+ld.global.v2.b32	decode	ld		b32	global			2		
 ld.global.v2.b64	decode	ld		b64	global			2		
 ld.local.b16	decode	ld		b16	local			1		
 ld.local.b32	decode	ld		b32	local			1		
 ld.local.b64	decode	ld		b64	local			1		
 ld.param.b32	decode	ld		b32	param			1		
 ld.param.b64	decode	ld		b64	param			1		
+ld.param.s8	decode	ld		s8	param			1		
 ld.param.v2.b32	decode	ld		b32	param			2		
 ld.param.v2.b64	decode	ld		b64	param			2		
 ld.relaxed.gpu.u64	decode	ld		u64		relaxed	gpu	1		

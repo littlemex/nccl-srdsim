@@ -129,34 +129,6 @@ static char **bag_take(struct bag *b, size_t *n, unsigned long **counts)
 	return out;
 }
 
-static int special_reg(const char *s, size_t n)
-{
-	static const char *const S[] = {
-		"%tid", "%ntid", "%ctaid", "%nctaid", "%laneid", "%warpid", "%nwarpid", "%smid", "%nsmid", "%gridid",
-		"%lanemask_eq", "%lanemask_le", "%lanemask_lt", "%lanemask_ge", "%lanemask_gt", "%clock", "%clock64",
-		"%clock_hi", "%globaltimer", "%globaltimer_lo", "%globaltimer_hi", "%dynamic_smem_size",
-		"%total_smem_size", "%aggr_smem_size", "%is_explicit_cluster", "%clusterid", "%nclusterid",
-		"%cluster_ctaid", "%cluster_nctaid", "%cluster_ctarank", "%cluster_nctarank", "%current_graph_exec",
-		"%reserved_smem_offset_begin", "%reserved_smem_offset_end", "%reserved_smem_offset_cap",
-		"%reserved_smem_offset_0", "%reserved_smem_offset_1",
-	};
-	size_t base = n;
-
-	for (size_t i = 0; i < n; i++)
-		if (s[i] == '.') {
-			base = i;
-			break;
-		}
-	if (base >= 3 && !memcmp(s, "%pm", 3))
-		return 1;
-	if (base >= 7 && !memcmp(s, "%envreg", 7))
-		return 1;
-	for (size_t i = 0; i < sizeof(S) / sizeof(S[0]); i++)
-		if (strlen(S[i]) == base && !memcmp(S[i], s, base))
-			return 1;
-	return 0;
-}
-
 struct walk {
 	struct gx_ptx_index *ix;
 	const char *filter_var;
@@ -266,7 +238,7 @@ static void instruction(struct walk *w, const struct gx_ptx_sym *s, const struct
 		if (a.t != GX_T_WORD)
 			continue;
 		if (a.s[a.at] == '%') {
-			if (special_reg(a.s + a.at, a.n))
+			if (gx_special_index(a.s + a.at, a.n, NULL) >= 0)
 				bag_add(&w->special, a.s + a.at, a.n, 1);
 			if (is_call && !depth && !seen_target) {
 				seen_target = 1;

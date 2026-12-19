@@ -32,8 +32,9 @@ PTX is the input because it is the one form NVIDIA documents ([PTX ISA](https://
 |---|---|---|
 | S1a | Reading the fatbinary: `src/gpuexec/fatbin.{h,c}` and the `gx-fatbin` tool, which list a binary's entries and extract its PTX, uncompressed (LZ4 and zstd) | this page's first slice; checked in CI against `cuobjdump` |
 | S1b-1 | Reading the relocatable device code: `src/gpuexec/ptxindex.{h,c}`, `ptxclosure.c` and the `gx-index` tool, which index the PTX of every module in `__nv_relfatbin`, link it by the PTX ISA's linkage rules, and give the closure of a kernel with its census; the L1 runtime's registration entry points (`src/gpu/register.c`) | this change; checked in CI against `cuobjdump` and NCCL's wheel |
-| S1b-2a | The table of instruction forms (`src/gpuexec/forms.tsv`, `tools/gx_forms.py`): one row per form string of NCCL's code, with its decoded attributes and a status, checked in CI against the census of every `ncclDevFuncTable` entry | this change |
-| S1b-2b to S1b-4 | The decoder and `gx-check`, the executor, launch through L1, and conformance kernels for each control (`GX_E_UNKNOWN_FORM`, `GX_E_NO_PTX`, `GX_E_FAULT`, `GX_E_SPIN_STALL`) | next |
+| S1b-2a | The table of instruction forms (`src/gpuexec/forms.tsv`, `tools/gx_forms.py`): one row per form string of NCCL's code, with its decoded attributes and a status, checked in CI against the census of all the code an entry kernel can reach | done |
+| S1b-2b | The decoder (`src/gpuexec/ptxdecode.{h,c}`) and `gx-check`, which decodes every function of every module: each instruction names its row of the table, and each operand is one of a closed set of kinds | this change; `gx-check` passes on NCCL's wheel in CI |
+| S1b-2c to S1b-4 | The load check that refuses `decode` forms, the executor, launch through L1, and conformance kernels for each control (`GX_E_UNKNOWN_FORM`, `GX_E_NO_PTX`, `GX_E_FAULT`, `GX_E_SPIN_STALL`) | next |
 | S2 | NCCL's intra-node AllReduce on the engine | after S1b |
 | S3 | NCCL's network path through the real aws-ofi-nccl plugin, with the kernels on the engine | after S2 |
 
@@ -92,7 +93,36 @@ Every row is `decode` until the executor runs its form.
 tests/gpuexec/forms_check.sh CENSUS
 ```
 
-CENSUS is `gx-index -e ncclDevKernel_AllReduce_f32_RING -t ncclDevFuncTable -f . libnccl.so.2`, the closure of every table entry: 286 forms for NCCL 2.32.6. The check requires that every row is what the grammar decodes its string to, and that every form of the census has a row; a missing form is named, with exit 6 (`GX_E_UNKNOWN_FORM`). Its controls require that an unknown modifier, a table without one of the census's forms, and a row whose attributes differ from its string each fail. CI runs it on the census of the pinned wheel.
+CENSUS is `gx-index -E -t ncclDevFuncTable -f . libnccl.so.2`, the closure of every defined `.entry` and every table entry, which is all the code a launch can reach: 288 forms in 732 functions for NCCL 2.32.6. The check requires that every row is what the grammar decodes its string to, and that every form of the census has a row; a missing form is named, with exit 6 (`GX_E_UNKNOWN_FORM`). Its controls require that an unknown modifier, a table without one of the census's forms, and a row whose attributes differ from its string each fail. CI runs it on the census of the pinned wheel.
+
+## The decoder and gx-check
+
+`src/gpuexec/ptxdecode.{h,c}` reads one function's body once, through the same statement reader as the census (`ptxstmt.c`), into instructions the executor runs without looking at the text again. Each instruction points at its row of the form table, which the build generates from `forms.tsv` (`gx_forms.py c`): the form string is looked up whole, and the executor reads the row's columns, not the text. An instruction whose form has no row is `GX_E_UNKNOWN_FORM`. The decoder reads on past it to the end of the function, so a failure of another kind later in the same function is reported instead of hidden.
+
+Each operand is one of a closed set of kinds, each read by one rule:
+
+| Kind | Example | What the decoder keeps |
+|---|---|---|
+| register, predicate | `%r1`, `!%p1` | its slot in the function's register file and the width its `.reg` declares |
+| immediate | `-1`, `0x10`, `0f3F800000` | the value, or the bits of a `0f`/`0d` float |
+| special register | `%tid.x`, `%globaltimer`, `%pm3` | which one, and its component (`.x` to `.z` only where the register has them) or number |
+| address | `[%rd1+-8]`, `[gvar+16]`, `[param0]` | a register or symbol base and an offset |
+| symbol | `mov.u64 %rd1, gvar` | its space and offset, rebased at execution |
+| vector, list | `{%r1, _, %r3, %r4}`, `%p1\|%p2`, `(param0, param1)` | its elements; a list only in a call |
+| label, prototype | `$L__BB0_2`, `prototype_0` | the instruction, or the `.callprototype` (a `.branchtargets` or `.calltargets` list is refused; NCCL has none) |
+| function | `helper`, `vprintf` | the function, or the engine built-in |
+| sink | `_` | nothing |
+
+Decoding checks that every token is one of these kinds and that every name resolves in its scope. It does not check how many operands of which kind a form takes, because the form table does not say; the executor reads each form's operands by that form's rule and refuses what the rule does not take.
+
+Declarations are scoped by braces, so a call sequence's `param0` and `retval0`, redeclared in each sequence, are separate variables, and sibling call sequences reuse the same frame bytes. The frame holds the header's parameters first (return parameters, then the others, each with its own size and alignment; after `.ptr`, an `.align` is the pointee's and changes no layout), then the body's `.local` and `.param` variables, vectors and arrays included. Its size is that of the deepest nesting. A symbol is a space and an offset: `.global` and `.const` from the module instance, `.shared` from the block, `.local` and `.param` from the frame, so one decoded function serves every block and every instance of its module. A name the decoder cannot place (an undeclared register, a name that resolves to nothing, a name declared twice in one scope, a `.shared` variable inside a body) is `GX_E_PTX`, and so is a literal past 64 bits.
+
+```bash
+gx-check [-a ARCH] [-f] libnccl.so.2
+gx-check [-f] MODULE.ptx...
+```
+
+`gx-check` decodes every defined function of every module and prints one line per function it could not decode. It exits 0 when all decode, 6 when the only failures are forms without a row, and 4 for anything else; `-f` prints how many instructions use each form. `gx-check` decodes every defined function, which includes the functions the `-E` census reaches from the entries, so a form the census misses would fail here. On NCCL 2.32.6 it decodes 734 functions, 4,729,953 instructions, with no failure, in about 16 seconds under ASan. The decoder's own tests are `tests/gpuexec/test_ptxdecode.c` (PTX written by hand, one rule per check) and `tests/gpuexec/gx_check_controls.sh` (the exit statuses).
 
 ## Checking the fatbinary reader
 

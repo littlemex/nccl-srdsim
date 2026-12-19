@@ -131,3 +131,89 @@ void gx_stmt_declared(const char *text, const struct gx_stmt *st, void (*fn)(con
 			fn(l.s + l.at, l.n, arg);
 	}
 }
+
+/*
+ * The special registers: a scalar, one with components .x .y .z, or a numbered family (%pm0 to %pm7, %envreg0
+ * to %envreg31) whose number is written without a leading zero.
+ */
+enum { SR_SCALAR, SR_XYZ, SR_NUMBERED };
+static const struct { const char *name; unsigned char kind, max; } SPECIAL[] = {
+	{ "%tid", SR_XYZ, 0 }, { "%ntid", SR_XYZ, 0 }, { "%ctaid", SR_XYZ, 0 }, { "%nctaid", SR_XYZ, 0 },
+	{ "%laneid", SR_SCALAR, 0 }, { "%warpid", SR_SCALAR, 0 }, { "%nwarpid", SR_SCALAR, 0 },
+	{ "%smid", SR_SCALAR, 0 }, { "%nsmid", SR_SCALAR, 0 }, { "%gridid", SR_SCALAR, 0 },
+	{ "%lanemask_eq", SR_SCALAR, 0 }, { "%lanemask_le", SR_SCALAR, 0 }, { "%lanemask_lt", SR_SCALAR, 0 },
+	{ "%lanemask_ge", SR_SCALAR, 0 }, { "%lanemask_gt", SR_SCALAR, 0 }, { "%clock", SR_SCALAR, 0 },
+	{ "%clock64", SR_SCALAR, 0 }, { "%clock_hi", SR_SCALAR, 0 }, { "%globaltimer", SR_SCALAR, 0 },
+	{ "%globaltimer_lo", SR_SCALAR, 0 }, { "%globaltimer_hi", SR_SCALAR, 0 },
+	{ "%dynamic_smem_size", SR_SCALAR, 0 }, { "%total_smem_size", SR_SCALAR, 0 },
+	{ "%aggr_smem_size", SR_SCALAR, 0 }, { "%is_explicit_cluster", SR_SCALAR, 0 }, { "%clusterid", SR_XYZ, 0 },
+	{ "%nclusterid", SR_XYZ, 0 }, { "%cluster_ctaid", SR_XYZ, 0 }, { "%cluster_nctaid", SR_XYZ, 0 },
+	{ "%cluster_ctarank", SR_SCALAR, 0 }, { "%cluster_nctarank", SR_SCALAR, 0 },
+	{ "%current_graph_exec", SR_SCALAR, 0 }, { "%reserved_smem_offset_begin", SR_SCALAR, 0 },
+	{ "%reserved_smem_offset_end", SR_SCALAR, 0 }, { "%reserved_smem_offset_cap", SR_SCALAR, 0 },
+	{ "%reserved_smem_offset_0", SR_SCALAR, 0 }, { "%reserved_smem_offset_1", SR_SCALAR, 0 },
+	{ "%pm", SR_NUMBERED, 7 }, { "%envreg", SR_NUMBERED, 31 },
+};
+#define NSPECIAL (sizeof(SPECIAL) / sizeof(SPECIAL[0]))
+
+const char *gx_special_name(unsigned i)
+{
+	return i < NSPECIAL ? SPECIAL[i].name : NULL;
+}
+
+/* The number after a numbered family's prefix, up to max and without a leading zero; -1 otherwise. */
+static int number(const char *s, size_t n, int max)
+{
+	int v = 0;
+
+	if (!n || (s[0] == '0' && n > 1))
+		return -1;
+	for (size_t i = 0; i < n; i++) {
+		if (s[i] < '0' || s[i] > '9')
+			return -1;
+		v = v * 10 + (s[i] - '0');
+		if (v > max)
+			return -1;
+	}
+	return v;
+}
+
+int gx_special_index(const char *s, size_t n, int *component)
+{
+	size_t base = n;
+	int comp = -1;
+
+	for (size_t i = 0; i < n; i++)
+		if (s[i] == '.') {
+			base = i;
+			break;
+		}
+	if (base < n) {
+		if (n - base != 2 || s[base + 1] < 'x' || s[base + 1] > 'z')
+			return -1;
+		comp = s[base + 1] - 'x';
+	}
+	for (unsigned i = 0; i < NSPECIAL; i++) {
+		size_t k = strlen(SPECIAL[i].name);
+
+		if (SPECIAL[i].kind == SR_NUMBERED) {
+			int v;
+
+			if (comp < 0 && base > k && !memcmp(s, SPECIAL[i].name, k) &&
+			    (v = number(s + k, base - k, SPECIAL[i].max)) >= 0) {
+				if (component)
+					*component = v;
+				return (int)i;
+			}
+			continue;
+		}
+		if (k == base && !memcmp(SPECIAL[i].name, s, base)) {
+			if ((comp >= 0) != (SPECIAL[i].kind == SR_XYZ))
+				return -1;	/* %tid without a component, %clock.x */
+			if (component)
+				*component = comp;
+			return (int)i;
+		}
+	}
+	return -1;
+}

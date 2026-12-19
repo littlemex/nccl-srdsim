@@ -50,4 +50,14 @@ int gx_stmt_next(struct gx_lex *l, struct gx_stmt *st, const char **why);
 void gx_stmt_declared(const char *text, const struct gx_stmt *st, void (*fn)(const char *name, size_t n, void *arg),
 		      void *arg);
 
+/*
+ * Special registers (%tid.x, %globaltimer, %pm0, %envreg3, ...): the index of s's base name in
+ * gx_special_name(), or -1 when s is not one: %tid, %ntid, %ctaid, %nctaid and the cluster ids take exactly
+ * one of .x .y .z, the other registers none, %pmN takes N 0-7 and %envregN N 0-31, without a leading zero.
+ * *component, when not NULL, is set to .x .y .z as 0 1 2, to the N of %pmN and %envregN, and to -1 otherwise.
+ */
+int gx_special_index(const char *s, size_t n, int *component);
+/* The base name of special register i ("%tid"); NULL past the last. */
+const char *gx_special_name(unsigned i);
+
 #endif

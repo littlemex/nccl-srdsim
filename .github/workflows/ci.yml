@@ -442,11 +442,16 @@ jobs:
           echo "$NCCL_WHEEL_SHA256  $RUNNER_TEMP/w/$NCCL_WHEEL_FILE" | sha256sum -c
           (cd "$RUNNER_TEMP/w" && python3 -m zipfile -e "$NCCL_WHEEL_FILE" x)
           lib=$(find "$RUNNER_TEMP/w/x" -name 'libnccl.so*' -type f | head -1)
-          make -s -C src/gpuexec OUT="$RUNNER_TEMP/asan" CFLAGS="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all" all "$RUNNER_TEMP/asan/test-ptxindex"
+          make -s -C src/gpuexec OUT="$RUNNER_TEMP/asan" CFLAGS="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all" all "$RUNNER_TEMP/asan/test-ptxindex" "$RUNNER_TEMP/asan/test-ptxdecode"
           "$RUNNER_TEMP/asan/test-ptxindex"
           "$RUNNER_TEMP/asan/gx-index" -e ncclDevKernel_AllReduce_f32_RING -t ncclDevFuncTable -f . "$lib" > "$RUNNER_TEMP/asan.all"
           grep '^closure ' "$RUNNER_TEMP/asan.all"
-          tests/gpuexec/forms_check.sh "$RUNNER_TEMP/asan.all"
+          "$RUNNER_TEMP/asan/gx-index" -E -t ncclDevFuncTable -f . "$lib" > "$RUNNER_TEMP/asan.every"
+          grep '^closure ' "$RUNNER_TEMP/asan.every"
+          tests/gpuexec/forms_check.sh "$RUNNER_TEMP/asan.every"
+          "$RUNNER_TEMP/asan/test-ptxdecode"
+          "$RUNNER_TEMP/asan/gx-check" "$lib"
+          tests/gpuexec/gx_check_controls.sh "$RUNNER_TEMP/asan/gx-check"
           NCCL_CENSUS="tests/gpuexec/census/nccl-cu13-$NCCL_WHEEL.txt" \
             tests/gpuexec/index_check.sh "$RUNNER_TEMP/gi" "/usr/local/cuda-${CUDA_PKG/-/.}/include" "$lib"
 
