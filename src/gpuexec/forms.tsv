@@ -1,0 +1,287 @@
+# form	status	op	words	types	space	order	scope	vec	round	cmp
+add.bf16	decode	add		bf16				1		
+add.bf16x2	decode	add		bf16x2				1		
+add.f16	decode	add		f16				1		
+add.f16x2	decode	add		f16x2				1		
+add.f32	decode	add		f32				1		
+add.f64	decode	add		f64				1		
+add.s16	decode	add		s16				1		
+add.s32	decode	add		s32				1		
+add.s64	decode	add		s64				1		
+add.u64	decode	add		u64				1		
+and.b16	decode	and		b16				1		
+and.b32	decode	and		b32				1		
+and.b64	decode	and		b64				1		
+and.pred	decode	and		pred				1		
+atom.relaxed.gpu.shared.max.s64	decode	atom	max	s64	shared	relaxed	gpu	1		
+bar.sync	decode	bar	sync					1		
+bar.warp.sync	decode	bar	warp,sync					1		
+barrier.red.or.pred	decode	barrier	red,or	pred				1		
+barrier.sync.aligned	decode	barrier	sync,aligned					1		
+bfind.shiftamt.u32	decode	bfind	shiftamt	u32				1		
+bra	decode	bra						1		
+bra.uni	decode	bra	uni					1		
+brev.b32	decode	brev		b32				1		
+call	decode	call						1		
+call.uni	decode	call	uni					1		
+clz.b32	decode	clz		b32				1		
+cvt.rn.f16x2.e4m3x2	decode	cvt		f16x2,e4m3x2				1	rn	
+cvt.rn.f16x2.e5m2x2	decode	cvt		f16x2,e5m2x2				1	rn	
+cvt.rn.f32.u32	decode	cvt		f32,u32				1	rn	
+cvt.rn.satfinite.e4m3x2.f16x2	decode	cvt	satfinite	e4m3x2,f16x2				1	rn	
+cvt.rn.satfinite.e5m2x2.f16x2	decode	cvt	satfinite	e5m2x2,f16x2				1	rn	
+cvt.rzi.s32.f32	decode	cvt		s32,f32				1	rzi	
+cvt.s16.s8	decode	cvt		s16,s8				1		
+cvt.s32.s16	decode	cvt		s32,s16				1		
+cvt.s64.s16	decode	cvt		s64,s16				1		
+cvt.s64.s32	decode	cvt		s64,s32				1		
+cvt.u16.u32	decode	cvt		u16,u32				1		
+cvt.u16.u64	decode	cvt		u16,u64				1		
+cvt.u32.u16	decode	cvt		u32,u16				1		
+cvt.u32.u64	decode	cvt		u32,u64				1		
+cvt.u64.u16	decode	cvt		u64,u16				1		
+cvt.u64.u32	decode	cvt		u64,u32				1		
+cvta.global.u64	decode	cvta		u64	global			1		
+cvta.local.u64	decode	cvta		u64	local			1		
+cvta.shared.u64	decode	cvta		u64	shared			1		
+cvta.to.global.u64	decode	cvta	to	u64	global			1		
+cvta.to.local.u64	decode	cvta	to	u64	local			1		
+cvta.to.shared.u64	decode	cvta	to	u64	shared			1		
+div.rn.f32	decode	div		f32				1	rn	
+div.s16	decode	div		s16				1		
+div.s32	decode	div		s32				1		
+div.s64	decode	div		s64				1		
+div.u32	decode	div		u32				1		
+div.u64	decode	div		u64				1		
+fence.acq_rel.sys	decode	fence				acq_rel	sys	1		
+fma.rn.f32	decode	fma		f32				1	rn	
+fma.rn.f64	decode	fma		f64				1	rn	
+ld.acquire.cta.b32	decode	ld		b32		acquire	cta	1		
+ld.b16	decode	ld		b16				1		
+ld.b32	decode	ld		b32				1		
+ld.b64	decode	ld		b64				1		
+ld.b8	decode	ld		b8				1		
+ld.global.b16	decode	ld		b16	global			1		
+ld.global.b32	decode	ld		b32	global			1		
+ld.global.b64	decode	ld		b64	global			1		
+ld.global.b8	decode	ld		b8	global			1		
+ld.global.v2.b64	decode	ld		b64	global			2		
+ld.local.b16	decode	ld		b16	local			1		
+ld.local.b32	decode	ld		b32	local			1		
+ld.local.b64	decode	ld		b64	local			1		
+ld.param.b32	decode	ld		b32	param			1		
+ld.param.b64	decode	ld		b64	param			1		
+ld.param.v2.b32	decode	ld		b32	param			2		
+ld.param.v2.b64	decode	ld		b64	param			2		
+ld.relaxed.gpu.u64	decode	ld		u64		relaxed	gpu	1		
+ld.s32	decode	ld		s32				1		
+ld.shared.b16	decode	ld		b16	shared			1		
+ld.shared.b32	decode	ld		b32	shared			1		
+ld.shared.b64	decode	ld		b64	shared			1		
+ld.shared.b8	decode	ld		b8	shared			1		
+ld.shared.s32	decode	ld		s32	shared			1		
+ld.shared.v2.b32	decode	ld		b32	shared			2		
+ld.shared.v2.b64	decode	ld		b64	shared			2		
+ld.shared.v2.b8	decode	ld		b8	shared			2		
+ld.shared.v4.b32	decode	ld		b32	shared			4		
+ld.v2.b64	decode	ld		b64				2		
+ld.v2.u64	decode	ld		u64				2		
+ld.volatile.b32	decode	ld		b32		volatile		1		
+ld.volatile.b64	decode	ld		b64		volatile		1		
+ld.volatile.b8	decode	ld		b8		volatile		1		
+ld.volatile.global.b16	decode	ld		b16	global	volatile		1		
+ld.volatile.global.b32	decode	ld		b32	global	volatile		1		
+ld.volatile.global.b64	decode	ld		b64	global	volatile		1		
+ld.volatile.global.b8	decode	ld		b8	global	volatile		1		
+ld.volatile.global.s64	decode	ld		s64	global	volatile		1		
+ld.volatile.global.u64	decode	ld		u64	global	volatile		1		
+ld.volatile.global.v2.b64	decode	ld		b64	global	volatile		2		
+ld.volatile.global.v2.u64	decode	ld		u64	global	volatile		2		
+ld.volatile.global.v4.u32	decode	ld		u32	global	volatile		4		
+ld.volatile.shared.b32	decode	ld		b32	shared	volatile		1		
+ld.volatile.shared.v2.u64	decode	ld		u64	shared	volatile		2		
+mad.hi.u32	decode	mad	hi	u32				1		
+mad.lo.s16	decode	mad	lo	s16				1		
+mad.lo.s32	decode	mad	lo	s32				1		
+mad.lo.s64	decode	mad	lo	s64				1		
+mad.lo.u32	decode	mad	lo	u32				1		
+max.bf16	decode	max		bf16				1		
+max.bf16x2	decode	max		bf16x2				1		
+max.f16	decode	max		f16				1		
+max.f16x2	decode	max		f16x2				1		
+max.f32	decode	max		f32				1		
+max.f64	decode	max		f64				1		
+max.s32	decode	max		s32				1		
+max.s64	decode	max		s64				1		
+max.u32	decode	max		u32				1		
+max.u64	decode	max		u64				1		
+membar.sys	decode	membar					sys	1		
+min.bf16	decode	min		bf16				1		
+min.bf16x2	decode	min		bf16x2				1		
+min.f16	decode	min		f16				1		
+min.f16x2	decode	min		f16x2				1		
+min.f32	decode	min		f32				1		
+min.f64	decode	min		f64				1		
+min.relu.s32	decode	min	relu	s32				1		
+min.s32	decode	min		s32				1		
+min.s64	decode	min		s64				1		
+min.u32	decode	min		u32				1		
+min.u64	decode	min		u64				1		
+mov.b16	decode	mov		b16				1		
+mov.b32	decode	mov		b32				1		
+mov.b64	decode	mov		b64				1		
+mov.pred	decode	mov		pred				1		
+mov.u32	decode	mov		u32				1		
+mov.u64	decode	mov		u64				1		
+mul.bf16	decode	mul		bf16				1		
+mul.bf16x2	decode	mul		bf16x2				1		
+mul.f16	decode	mul		f16				1		
+mul.f16x2	decode	mul		f16x2				1		
+mul.f32	decode	mul		f32				1		
+mul.f64	decode	mul		f64				1		
+mul.hi.s32	decode	mul	hi	s32				1		
+mul.hi.s64	decode	mul	hi	s64				1		
+mul.hi.u16	decode	mul	hi	u16				1		
+mul.hi.u32	decode	mul	hi	u32				1		
+mul.hi.u64	decode	mul	hi	u64				1		
+mul.lo.s16	decode	mul	lo	s16				1		
+mul.lo.s32	decode	mul	lo	s32				1		
+mul.lo.s64	decode	mul	lo	s64				1		
+mul.wide.s16	decode	mul	wide	s16				1		
+mul.wide.s32	decode	mul	wide	s32				1		
+mul.wide.u16	decode	mul	wide	u16				1		
+mul.wide.u32	decode	mul	wide	u32				1		
+multimem.ld_reduce.acquire.sys.global.min.u64	decode	multimem	ld_reduce,min	u64	global	acquire	sys	1		
+multimem.ld_reduce.relaxed.sys.global.add.acc::f32.bf16x2	decode	multimem	ld_reduce,add,acc::f32	bf16x2	global	relaxed	sys	1		
+multimem.ld_reduce.relaxed.sys.global.add.acc::f32.f16x2	decode	multimem	ld_reduce,add,acc::f32	f16x2	global	relaxed	sys	1		
+multimem.ld_reduce.relaxed.sys.global.add.acc::f32.v4.bf16x2	decode	multimem	ld_reduce,add,acc::f32	bf16x2	global	relaxed	sys	4		
+multimem.ld_reduce.relaxed.sys.global.add.acc::f32.v4.f16x2	decode	multimem	ld_reduce,add,acc::f32	f16x2	global	relaxed	sys	4		
+multimem.ld_reduce.relaxed.sys.global.add.f32	decode	multimem	ld_reduce,add	f32	global	relaxed	sys	1		
+multimem.ld_reduce.relaxed.sys.global.add.f64	decode	multimem	ld_reduce,add	f64	global	relaxed	sys	1		
+multimem.ld_reduce.relaxed.sys.global.add.u32	decode	multimem	ld_reduce,add	u32	global	relaxed	sys	1		
+multimem.ld_reduce.relaxed.sys.global.add.u64	decode	multimem	ld_reduce,add	u64	global	relaxed	sys	1		
+multimem.ld_reduce.relaxed.sys.global.add.v4.f32	decode	multimem	ld_reduce,add	f32	global	relaxed	sys	4		
+multimem.ld_reduce.relaxed.sys.global.max.bf16x2	decode	multimem	ld_reduce,max	bf16x2	global	relaxed	sys	1		
+multimem.ld_reduce.relaxed.sys.global.max.f16x2	decode	multimem	ld_reduce,max	f16x2	global	relaxed	sys	1		
+multimem.ld_reduce.relaxed.sys.global.max.s32	decode	multimem	ld_reduce,max	s32	global	relaxed	sys	1		
+multimem.ld_reduce.relaxed.sys.global.max.s64	decode	multimem	ld_reduce,max	s64	global	relaxed	sys	1		
+multimem.ld_reduce.relaxed.sys.global.max.u32	decode	multimem	ld_reduce,max	u32	global	relaxed	sys	1		
+multimem.ld_reduce.relaxed.sys.global.max.u64	decode	multimem	ld_reduce,max	u64	global	relaxed	sys	1		
+multimem.ld_reduce.relaxed.sys.global.max.v4.bf16x2	decode	multimem	ld_reduce,max	bf16x2	global	relaxed	sys	4		
+multimem.ld_reduce.relaxed.sys.global.max.v4.f16x2	decode	multimem	ld_reduce,max	f16x2	global	relaxed	sys	4		
+multimem.ld_reduce.relaxed.sys.global.min.bf16x2	decode	multimem	ld_reduce,min	bf16x2	global	relaxed	sys	1		
+multimem.ld_reduce.relaxed.sys.global.min.f16x2	decode	multimem	ld_reduce,min	f16x2	global	relaxed	sys	1		
+multimem.ld_reduce.relaxed.sys.global.min.s32	decode	multimem	ld_reduce,min	s32	global	relaxed	sys	1		
+multimem.ld_reduce.relaxed.sys.global.min.s64	decode	multimem	ld_reduce,min	s64	global	relaxed	sys	1		
+multimem.ld_reduce.relaxed.sys.global.min.u32	decode	multimem	ld_reduce,min	u32	global	relaxed	sys	1		
+multimem.ld_reduce.relaxed.sys.global.min.u64	decode	multimem	ld_reduce,min	u64	global	relaxed	sys	1		
+multimem.ld_reduce.relaxed.sys.global.min.v4.bf16x2	decode	multimem	ld_reduce,min	bf16x2	global	relaxed	sys	4		
+multimem.ld_reduce.relaxed.sys.global.min.v4.f16x2	decode	multimem	ld_reduce,min	f16x2	global	relaxed	sys	4		
+multimem.st.global.b32	decode	multimem	st	b32	global			1		
+multimem.st.global.b64	decode	multimem	st	b64	global			1		
+multimem.st.global.v4.f32	decode	multimem	st	f32	global			4		
+neg.s16	decode	neg		s16				1		
+neg.s32	decode	neg		s32				1		
+neg.s64	decode	neg		s64				1		
+not.b16	decode	not		b16				1		
+not.b32	decode	not		b32				1		
+not.b64	decode	not		b64				1		
+not.pred	decode	not		pred				1		
+or.b16	decode	or		b16				1		
+or.b32	decode	or		b32				1		
+or.b64	decode	or		b64				1		
+or.pred	decode	or		pred				1		
+popc.b32	decode	popc		b32				1		
+popc.b64	decode	popc		b64				1		
+prmt.b32	decode	prmt		b32				1		
+prmt.b32.f4e	decode	prmt	f4e	b32				1		
+red.global.add.u64	decode	red	add	u64	global			1		
+rem.s32	decode	rem		s32				1		
+rem.s64	decode	rem		s64				1		
+rem.u32	decode	rem		u32				1		
+ret	decode	ret						1		
+selp.b16	decode	selp		b16				1		
+selp.b32	decode	selp		b32				1		
+selp.b64	decode	selp		b64				1		
+selp.f32	decode	selp		f32				1		
+selp.f64	decode	selp		f64				1		
+selp.s32	decode	selp		s32				1		
+setp.eq.b16	decode	setp		b16				1		eq
+setp.eq.b32	decode	setp		b32				1		eq
+setp.eq.b64	decode	setp		b64				1		eq
+setp.ge.s32	decode	setp		s32				1		ge
+setp.ge.s64	decode	setp		s64				1		ge
+setp.ge.u32	decode	setp		u32				1		ge
+setp.ge.u64	decode	setp		u64				1		ge
+setp.gt.s16	decode	setp		s16				1		gt
+setp.gt.s32	decode	setp		s32				1		gt
+setp.gt.s64	decode	setp		s64				1		gt
+setp.gt.u16	decode	setp		u16				1		gt
+setp.gt.u32	decode	setp		u32				1		gt
+setp.gt.u64	decode	setp		u64				1		gt
+setp.le.s32	decode	setp		s32				1		le
+setp.le.u32	decode	setp		u32				1		le
+setp.le.u64	decode	setp		u64				1		le
+setp.lt.s32	decode	setp		s32				1		lt
+setp.lt.s64	decode	setp		s64				1		lt
+setp.lt.u16	decode	setp		u16				1		lt
+setp.lt.u32	decode	setp		u32				1		lt
+setp.lt.u64	decode	setp		u64				1		lt
+setp.ne.b16	decode	setp		b16				1		ne
+setp.ne.b32	decode	setp		b32				1		ne
+setp.ne.b64	decode	setp		b64				1		ne
+setp.ne.s32	decode	setp		s32				1		ne
+shf.l.wrap.b32	decode	shf	l,wrap	b32				1		
+shf.r.wrap.b32	decode	shf	r,wrap	b32				1		
+shl.b16	decode	shl		b16				1		
+shl.b32	decode	shl		b32				1		
+shl.b64	decode	shl		b64				1		
+shr.s16	decode	shr		s16				1		
+shr.s32	decode	shr		s32				1		
+shr.s64	decode	shr		s64				1		
+shr.u16	decode	shr		u16				1		
+shr.u32	decode	shr		u32				1		
+shr.u64	decode	shr		u64				1		
+st.b16	decode	st		b16				1		
+st.b32	decode	st		b32				1		
+st.b64	decode	st		b64				1		
+st.b8	decode	st		b8				1		
+st.global.b16	decode	st		b16	global			1		
+st.global.b32	decode	st		b32	global			1		
+st.global.b64	decode	st		b64	global			1		
+st.global.b8	decode	st		b8	global			1		
+st.global.v2.b64	decode	st		b64	global			2		
+st.local.b16	decode	st		b16	local			1		
+st.local.b32	decode	st		b32	local			1		
+st.local.b64	decode	st		b64	local			1		
+st.local.b8	decode	st		b8	local			1		
+st.local.v2.b16	decode	st		b16	local			2		
+st.local.v2.b32	decode	st		b32	local			2		
+st.local.v2.b8	decode	st		b8	local			2		
+st.param.b32	decode	st		b32	param			1		
+st.param.b64	decode	st		b64	param			1		
+st.relaxed.sys.global.u64	decode	st		u64	global	relaxed	sys	1		
+st.release.cta.b32	decode	st		b32		release	cta	1		
+st.shared.b16	decode	st		b16	shared			1		
+st.shared.b32	decode	st		b32	shared			1		
+st.shared.b64	decode	st		b64	shared			1		
+st.shared.b8	decode	st		b8	shared			1		
+st.shared.v2.b32	decode	st		b32	shared			2		
+st.shared.v2.b64	decode	st		b64	shared			2		
+st.shared.v2.u64	decode	st		u64	shared			2		
+st.shared.v4.b32	decode	st		b32	shared			4		
+st.volatile.b64	decode	st		b64		volatile		1		
+st.volatile.b8	decode	st		b8		volatile		1		
+st.volatile.global.v2.u64	decode	st		u64	global	volatile		2		
+st.volatile.global.v4.u32	decode	st		u32	global	volatile		4		
+st.volatile.shared.v2.u64	decode	st		u64	shared	volatile		2		
+sub.s16	decode	sub		s16				1		
+sub.s32	decode	sub		s32				1		
+sub.s64	decode	sub		s64				1		
+trap	decode	trap						1		
+vote.sync.all.pred	decode	vote	sync,all	pred				1		
+vote.sync.any.pred	decode	vote	sync,any	pred				1		
+vote.sync.ballot.b32	decode	vote	sync,ballot	b32				1		
+xor.b16	decode	xor		b16				1		
+xor.b32	decode	xor		b32				1		
+xor.b64	decode	xor		b64				1		
