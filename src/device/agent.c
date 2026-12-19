@@ -366,6 +366,17 @@ static void refuse(struct sd_context *ctx, struct sd_qp *qp, const struct sd_fra
  * Under ctx->lock: drop everything queued for, waiting on, or arriving at qp, which is going away, and refuse
  * what is held at it for want of a receive.
  */
+#ifdef SD_TEST_ACK_QUEUED_AT_DESTROY
+unsigned sd_agent_unsent(struct sd_context *ctx, struct sd_qp *qp)
+{
+	unsigned n = 0;
+
+	for (struct sd_tx *x = ctx->agent->tx; x; x = x->next)
+		n += x->from == qp && x->kind == SD_TX_OP && x->op;
+	return n;
+}
+
+#endif
 void tx_forget_qp(struct sd_context *ctx, struct sd_qp *qp)
 {
 	struct sd_agent *ag = ctx->agent;
@@ -374,15 +385,25 @@ void tx_forget_qp(struct sd_context *ctx, struct sd_qp *qp)
 	struct sd_rxw **w = &ag->rxw;
 	ssize_t got;
 
-	if (dev_events_on()) {
-		/* How many of the QP's ops have not left the device: the witness that a destroy met queued work. */
-		unsigned queued = 0;
+	unsigned queued = 0;
+	uint32_t outstanding = qp->sq_outstanding;	/* each completion takes one off */
 
-		for (struct sd_tx *x = ag->tx; x; x = x->next)
-			queued += x->from == qp && x->kind == SD_TX_OP && x->op;
-		dev_event("\"ev\":\"destroy\",\"dev\":%d,\"qpn\":%u,\"queued\":%u", ctx->device->index,
-			  qp->ex.qp_base.qp_num, queued);
-	}
+	/*
+	 * The destroy's event is logged once the frames that had already reached the QP's socket are handled
+	 * (below): the device takes a packet as it arrives, so an acknowledgement that arrived before the destroy
+	 * completes its operation before the destroy, as on real EFA, and the log says so (tools/device_monitor.py
+	 * rule 3). Its two witnesses: "queued", the QP's ops that had not left the device, counted before
+	 * anything is handled; "drained", the ops those frames completed (the QP's sq_outstanding before less after).
+	 */
+	for (struct sd_tx *x = ag->tx; x; x = x->next)
+		queued += x->from == qp && x->kind == SD_TX_OP && x->op;
+#ifdef SD_MUTATION_DESTROY_MARK_FIRST
+	/* Wrong on purpose, for ci/device_monitor.sh's control: the destroy is logged before the frames that
+	 * reached the socket earlier are handled, as the stand-in did before #117 was settled. */
+	dev_event("\"ev\":\"destroy\",\"dev\":%d,\"qpn\":%u,\"queued\":%u", ctx->device->index,
+		  qp->ex.qp_base.qp_num, queued);
+	(void)outstanding;
+#endif
 
 	/*
 	 * Frames already queued on the socket had reached the device, which takes a packet as it arrives: they
@@ -391,6 +412,10 @@ void tx_forget_qp(struct sd_context *ctx, struct sd_qp *qp)
 	while ((got = recv_frame(qp->fd, ag->buf, sizeof(ag->buf))) >= 0)
 		if (got > 0)
 			handle(ctx, qp, (struct sd_frame *)ag->buf, (size_t)got);
+#ifndef SD_MUTATION_DESTROY_MARK_FIRST
+	dev_event("\"ev\":\"destroy\",\"dev\":%d,\"qpn\":%u,\"queued\":%u,\"drained\":%u", ctx->device->index,
+		  qp->ex.qp_base.qp_num, queued, outstanding - qp->sq_outstanding);
+#endif
 	for (struct sd_tx *x = ag->tx; x; x = x->next)
 		if (x->from == qp && x->kind != SD_TX_OP)
 			while (pump_reply(ctx, x) == SD_MORE)
@@ -1437,6 +1462,10 @@ static void *agent_main(void *arg)
 			qp = qp_by_fd(ctx, ev[i].data.fd);
 			if (!qp)
 				continue;
+#ifdef SD_TEST_ACK_QUEUED_AT_DESTROY
+			if (qp->test_hold_rx)
+				continue;
+#endif
 			while ((got = recv_frame(qp->fd, ag->buf, sizeof(ag->buf))) >= 0)
 				if (got > 0)
 					handle(ctx, qp, (struct sd_frame *)ag->buf, (size_t)got);

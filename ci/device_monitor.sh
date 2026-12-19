@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # The device contract (tools/device_monitor.py) on the stand-in's event log, and the controls that show the
-# monitor sees a broken stand-in. Two workloads: tests/device/msg_order.c, whose messages each raise a receive
-# completion, and tests/device/destroy_queued.c, which destroys a QP while writes are queued at it. Each runs
-# RUNS times (default 5) and the monitor must pass every run. As controls, a stand-in that acknowledges only
-# after the receive completion must fail the monitor on every msg_order run, one that throws queued writes away
-# at a destroy must fail it on every destroy_queued run, each for its own reason, and an empty log must fail.
+# monitor sees a broken stand-in. Three workloads: tests/device/msg_order.c, whose messages each raise a
+# receive completion; tests/device/destroy_queued.c, which destroys a QP while writes are queued at it; and
+# tests/device/destroy_acked.c, which destroys a QP while a write's acknowledgement is on its way, run on a
+# stand-in built with -DSD_TEST_ACK_QUEUED_AT_DESTROY so that the acknowledgement is queued on the QP's socket
+# when the destroy begins. Each runs RUNS times (default 5) and the monitor must pass every run. As controls, a
+# stand-in that acknowledges only after the receive completion must fail the monitor on every msg_order run,
+# one that throws queued writes away at a destroy must fail it on every destroy_queued run, one that logs a
+# destroy before handling the frames already queued on its socket must fail it on every destroy_acked run,
+# each for its own reason, and an empty log must fail.
 #
 #   ci/device_monitor.sh WORK
 #
@@ -18,7 +22,7 @@ RUNS=${RUNS:-5}
 TIMEOUT=${TIMEOUT:-120}
 MON="python3 $ROOT/tools/device_monitor.py"
 
-for t in msg_order destroy_queued; do
+for t in msg_order destroy_queued destroy_acked; do
     cc -O2 -Wall -Wextra -Werror -I"$WORK/libfabric/include" "$ROOT/tests/device/$t.c" \
         -L"$WORK/libfabric/lib" -lfabric -o "$WORK/$t"
 done
@@ -38,6 +42,7 @@ runs() {
         case $w in
             msg_order) args=(200) ;;
             destroy_queued) args=(64); flag="--require-queued-destroy" ;;
+            destroy_acked) args=(20); flag="--require-drained-destroy" ;;
         esac
         st=0
         SRDSIM_DEVICE_EVENTS="$ev" LD_LIBRARY_PATH="$WORK/$device:$WORK/libfabric/lib" \
@@ -65,9 +70,12 @@ runs() {
 build device-monitor ""
 build device-monitor-ack-after-completion -DSD_MUTATION_ACK_AFTER_COMPLETION
 build device-monitor-drop-on-destroy -DSD_MUTATION_DROP_ON_DESTROY
+build device-monitor-acked -DSD_TEST_ACK_QUEUED_AT_DESTROY
+build device-monitor-acked-mark-first "-DSD_TEST_ACK_QUEUED_AT_DESTROY -DSD_MUTATION_DESTROY_MARK_FIRST"
 
-if runs device-monitor msg_order pass "" --require-ack && runs device-monitor destroy_queued pass ""; then
-    echo "PASS the device contract holds on every run of both workloads"
+if runs device-monitor msg_order pass "" --require-ack && runs device-monitor destroy_queued pass "" &&
+   runs device-monitor-acked destroy_acked pass ""; then
+    echo "PASS the device contract holds on every run of the three workloads, an acknowledgement queued at every destroy_acked destroy"
 else
     echo "FAIL the device contract does not hold"; fail=1
 fi
@@ -80,6 +88,11 @@ if runs device-monitor-drop-on-destroy destroy_queued fail "never ended"; then
     echo "PASS the monitor catches a stand-in that throws queued writes away at a destroy, on every run"
 else
     echo "FAIL the monitor missed a stand-in that throws queued writes away at a destroy"; fail=1
+fi
+if runs device-monitor-acked-mark-first destroy_acked fail "after that QP's destroy"; then
+    echo "PASS the monitor catches a stand-in that logs a destroy before the frames already on its socket, on every run"
+else
+    echo "FAIL the monitor missed a stand-in that logs a destroy before the frames already on its socket"; fail=1
 fi
 : > "$WORK/events-empty.ndjson"
 if $MON "$WORK/events-empty.ndjson" > "$WORK/monitor-empty.log" 2>&1; then
