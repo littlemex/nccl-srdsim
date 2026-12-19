@@ -1265,6 +1265,14 @@ public:
         return outboxes_[static_cast<size_t>(peer)].size();
     }
 
+    // Copy buffers the outbox for `peer` has allocated so far; once its spare buffers cover the frames in flight,
+    // this stops growing.
+    uint64_t copy_buffer_allocations(int peer) const {
+        std::lock_guard<std::mutex> g(mu_);
+        if (static_cast<size_t>(peer) >= outboxes_.size()) return 0;
+        return outboxes_[static_cast<size_t>(peer)].copy_allocs;
+    }
+
     size_t peers() const {
         std::lock_guard<std::mutex> g(mu_);
         return fds_.size();
@@ -1576,9 +1584,6 @@ private:
 
     // How many segments one push hands to the socket at most.
     static constexpr size_t kIovMax = 64;
-    // A copied segment is closed once it holds this much, so that one large copied payload does not make every
-    // later header append move it.
-    static constexpr size_t kCopiedSegmentMax = size_t(1) << 20;
 
     // One run of bytes of an outbox: copied there (headers, and payloads not handed over), or a payload taken
     // whole from its sender.
@@ -1597,21 +1602,29 @@ private:
         uint64_t pushed = 0;    // bytes the socket accepted
         uint64_t blocked = 0;   // times the socket refused
         size_t size() const { return queued; }
-        // Copy buffers of segments the socket has taken, kept with their capacity so a header after a handed-over
-        // payload does not allocate (and grow) a new vector each time.
+        // Copy buffers of segments the socket has taken, kept with their capacity so that the next copied segment
+        // (a header after a handed-over payload, most often) takes one instead of allocating.
         std::vector<std::vector<char>> spare;
-        static constexpr size_t kSpareMax = 16;
+        uint64_t copy_allocs = 0;   // copy buffers this outbox had to allocate, for the steady-state test
+        static constexpr size_t kSpareMax = 64;
+        // A copied segment is sized by what is first appended to it, at least kCopiedFloor, and never grows: an
+        // append that does not fit starts the next segment. So every copy buffer keeps the capacity it was made
+        // with, and one taken back from `spare` fits the append it was taken for. Buffers up to kCopiedReserve are
+        // kept for reuse; a larger one (a single large copied payload) is freed with its segment.
+        static constexpr size_t kCopiedFloor = size_t(4) << 10;
         static constexpr size_t kCopiedReserve = size_t(64) << 10;
         void append(const char* p, size_t n) {
             if (n == 0) return;
-            if (segments.empty() or segments.back().owned or segments.back().copied.size() >= kCopiedSegmentMax) {
+            if (segments.empty() or segments.back().owned or
+                segments.back().copied.size() + n > segments.back().copied.capacity()) {
                 segments.emplace_back();
                 auto& c = segments.back().copied;
-                if (not spare.empty()) {
+                if (not spare.empty() and spare.back().capacity() >= n) {
                     c.swap(spare.back());
                     spare.pop_back();
                 } else {
-                    c.reserve(kCopiedReserve);
+                    c.reserve(std::max(n, kCopiedFloor));
+                    ++ copy_allocs;
                 }
             }
             auto& v = segments.back().copied;
@@ -1647,8 +1660,7 @@ private:
         }
         void recycle(Segment& sg) {
             PayloadPool::instance().give(std::move(sg.owned));
-            if (sg.copied.capacity() and sg.copied.capacity() <= kCopiedSegmentMax + kCopiedReserve and
-                spare.size() < kSpareMax) {
+            if (sg.copied.capacity() and sg.copied.capacity() <= kCopiedReserve and spare.size() < kSpareMax) {
                 sg.copied.clear();
                 spare.push_back(std::move(sg.copied));
             }

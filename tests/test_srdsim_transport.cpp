@@ -997,6 +997,58 @@ void test_handed_over_payloads_keep_the_stream() {
     ::close(sv[1]);
 }
 
+// T16: in steady state, sending frames whose payloads are handed over (each one a header copied into the outbox
+// beside a payload taken whole) allocates no copy buffer: the headers' buffers come back to the outbox's spares
+// once the socket has taken them, and the next batch takes them again.
+void test_steady_state_headers_allocate_nothing() {
+    int sv[2];
+    expect(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "T16 a socket pair was created");
+    srdsim::SendLinks links;
+    links.set(0, sv[0]);
+    const size_t batch = 48, batches = 20, n = 8192;
+    // A small send buffer and a reader that waits for the whole batch keep every header of a batch in the
+    // outbox at once, so a batch needs one copy buffer per header and the spares must hold that many.
+    const int small = 4096;
+    expect(::setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &small, sizeof small) == 0, "T16 the send buffer was made small");
+    std::atomic<bool> stop{false}, go{false};
+    std::thread reader([&] {
+        std::vector<char> sink(1 << 16);
+        while (not stop.load()) {
+            if (not go.load()) { std::this_thread::sleep_for(std::chrono::microseconds(50)); continue; }
+            const ssize_t r = ::read(sv[1], sink.data(), sink.size());
+            if (r <= 0) break;
+        }
+    });
+    uint64_t after_first = 0;
+    for (size_t b = 0; b < batches; ++ b) {
+        go = false;
+        for (size_t i = 0; i < batch; ++ i) {
+            srdsim::Payload p = srdsim::PayloadPool::instance().take(n);
+            std::memset(p.data(), static_cast<int>(i), n);
+            expect(links.send_placement(0, 0, 0, std::move(p), uint64_t(b * batch + i) + 1),
+                   ctx("T16 frame %zu of batch %zu was accepted", i, b));
+        }
+        expect(links.pending_bytes(0) > 0, ctx("T16 batch %zu was still queued when the reader started", b));
+        go = true;
+        for (int k = 0; k < 20000 and links.pending_bytes(0) > 0; ++ k) {
+            links.flush_all();
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
+        expect(links.pending_bytes(0) == 0, ctx("T16 batch %zu drained", b));
+        if (b == 0) after_first = links.copy_buffer_allocations(0);
+    }
+    const uint64_t total = links.copy_buffer_allocations(0);
+    expect(after_first > 0, ctx("T16 the first batch allocated its copy buffers (%llu)", (unsigned long long)after_first));
+    expect(total == after_first, ctx("T16 the %zu batches after the first allocated no copy buffer (%llu more)",
+                                     batches - 1, (unsigned long long)(total - after_first)));
+    links.shutdown_all();
+    stop = true;
+    go = true;
+    ::shutdown(sv[1], SHUT_RDWR);
+    reader.join();
+    ::close(sv[1]);
+}
+
 int main() {
     test_the_four_silent_losses();
     test_a_finished_connection_releases_its_number();
@@ -1010,6 +1062,7 @@ int main() {
     test_flush_all_pushes_what_the_socket_refused();
     test_a_parallel_push_keeps_each_stream();
     test_handed_over_payloads_keep_the_stream();
+    test_steady_state_headers_allocate_nothing();
 
     std::printf("%s: %d checks, %d failures\n", g_failures == 0 ? "PASS" : "FAIL", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
